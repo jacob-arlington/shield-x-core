@@ -4,7 +4,7 @@ Tags: security, firewall, malware scanner, login security, hardening
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.0.256
+Stable tag: 2.0.257
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -193,6 +193,10 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 
 == Changelog ==
 
+= 2.0.257 =
+
+* Keep active virtual patch decisions when only the expiry date moves forward.
+
 = 2.0.256 =
 
 * Avoid duplicate scheduled scan emails, report finding severity accurately and preserve digest settings during configuration transfers.
@@ -264,6 +268,10 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 * Scope multisite backups and protect legacy audit logs.
 
 == Upgrade Notice ==
+
+= 2.0.257 =
+
+Update before the next rule renewal. Review changed or expired rules.
 
 = 2.0.256 =
 

@@ -125,6 +125,39 @@ final class VirtualPatchRepository
     }
 
     /**
+     * A renewal may extend the lifetime of an approved rule, never its scope.
+     *
+     * @param array<string,mixed> $record
+     * @param array<string,mixed> $definition
+     */
+    private function canRetainDecision(array $record, array $definition): bool
+    {
+        $previous = $record['definition'] ?? null;
+        if (!is_array($previous)) {
+            return false;
+        }
+        $oldExpiry = strtotime((string) ($previous['expires_at'] ?? ''));
+        $newExpiry = strtotime((string) ($definition['expires_at'] ?? ''));
+        if (!$oldExpiry || !$newExpiry || $newExpiry <= $oldExpiry) {
+            return false;
+        }
+        // Do not resume enforcement after a lapse, even if no request has marked it expired yet.
+        if (in_array($record['state'] ?? '', ['block', 'challenge', 'expired-monitor'], true) && $oldExpiry <= time()) {
+            return false;
+        }
+
+        // Compare the signed content with only the incoming expiry substituted.
+        // Recheck the stored hash before carrying an administrator's decision forward.
+        $storedHash = strtolower((string) ($previous['definition_hash'] ?? ''));
+        if (!hash_equals($storedHash, VirtualPatchCanonicalizer::definitionHash($previous))) {
+            return false;
+        }
+        $definition['expires_at'] = $previous['expires_at'];
+
+        return hash_equals($storedHash, VirtualPatchCanonicalizer::definitionHash($definition));
+    }
+
+    /**
      * @param array<string,array<string,mixed>> $records
      * @param array<string,mixed> $bundle
      * @return array{installed:int,updated:int,revoked:int,superseded:int}
@@ -155,6 +188,14 @@ final class VirtualPatchRepository
             $changed = $isNew || $oldRevision !== $newRevision
                 || !hash_equals((string) ($existing['definition']['definition_hash'] ?? ''), (string) ($definition['definition_hash'] ?? ''));
             if (!$changed) {
+                continue;
+            }
+
+            if (!$isNew && $this->canRetainDecision($existing, $definition)) {
+                $records[$id]['definition'] = $definition;
+                $records[$id]['updated_at'] = $now;
+                $records[$id]['source_sequence'] = (int) ($bundle['sequence'] ?? 0);
+                $summary['updated']++;
                 continue;
             }
 

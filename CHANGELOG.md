@@ -4,6 +4,10 @@ The WordPress.org-formatted `readme.txt` remains the release-notes source used
 by WordPress. This file provides the same concise history for source-package
 reviewers.
 
+## 2.0.257
+
+An expiry extension for an unchanged virtual patch preserves the site's active decision. Changes to a rule or a lapse in enforcement require fresh review.
+
 ## 2.0.256
 
 Scheduled scan notifications now respect finding severity and avoid emailing recipients who already received the scheduled report. Configuration transfers preserve notification delivery and digest settings.
