@@ -879,7 +879,6 @@ final class Plugin
                 'browser' => $request['browser'] ?? 'Unknown',
                 'user_agent' => $request['user_agent'] ?? '',
             ]);
-            $request['ip'] = '0.0.0.0';
         }
 
         // Avoid constructing the challenge service on ordinary requests. The

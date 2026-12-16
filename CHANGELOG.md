@@ -4,6 +4,14 @@ The WordPress.org-formatted `readme.txt` remains the release-notes source used
 by WordPress. This file provides the same concise history for source-package
 reviewers.
 
+## 2.0.256
+
+Scheduled scan notifications now respect finding severity and avoid emailing recipients who already received the scheduled report. Configuration transfers preserve notification delivery and digest settings.
+
+## 2.0.255
+
+The firewall allows ordinary online status flags, Markdown separators, simple dotted placeholders and C99 searches. Requests without a usable IP address no longer share a global counter across unrelated pages. Sensitive endpoints retain separate limits using their configured or inherited policy.
+
 ## 2.0.254
 
 Cleanup now explains each health check, compares database allocation and removed data, and highlights large Elementor layouts and long revision histories. Administrators see a warning for large selections and can filter recovery archives by verification, expiry or failure.

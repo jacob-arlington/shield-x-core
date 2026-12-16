@@ -27,7 +27,7 @@ final class RateLimiter
     private const FALLBACK_LOCK_TTL_SECONDS = 5;
     private const FALLBACK_LOCK_RETRIES = 5;
     private const FALLBACK_LOCK_WAIT_MICROSECONDS = 10000;
-    private const STORAGE_FAILURE_BLOCK_PROFILES = ['login_post', 'xmlrpc_post', 'rest_user_enumeration', 'password_reset', 'comment_submission'];
+    private const SENSITIVE_PROFILES = ['login_post', 'xmlrpc_post', 'rest_user_enumeration', 'password_reset', 'comment_submission'];
 
     /** @var FileStorage */
     private $storage;
@@ -68,7 +68,13 @@ final class RateLimiter
             'burst_window_seconds' => $this->settings->burstWindowSeconds(),
         ];
 
-        $result = $this->assessBucket($request, $bucket, $configuration);
+        $ip = self::normalizeIp((string) ($request['ip'] ?? 'unknown'));
+        // Without a client address, never pool unrelated page views. Keep a separate
+        // counter per sensitive endpoint, using its configured or inherited limits.
+        if ($ip === 'unknown' && in_array($profile, self::SENSITIVE_PROFILES, true)) {
+            $bucket = $profile;
+        }
+        $result = $this->assessBucket($request, $bucket, $configuration, $ip);
 
         return $this->applyStorageFailurePolicy($result, $profile, $endpointEnabled);
     }
@@ -85,7 +91,7 @@ final class RateLimiter
     {
         if (
             !$endpointEnabled
-            || !in_array($profile, self::STORAGE_FAILURE_BLOCK_PROFILES, true)
+            || !in_array($profile, self::SENSITIVE_PROFILES, true)
             || !array_key_exists('storage_ready', $result)
             || $result['storage_ready'] !== false
         ) {
@@ -106,7 +112,7 @@ final class RateLimiter
      * @param array<string,mixed> $configuration
      * @return array<string,mixed>
      */
-    private function assessBucket(array $request, string $profile, array $configuration): array
+    private function assessBucket(array $request, string $profile, array $configuration, string $ip): array
     {
         $enabled = !empty($configuration['enabled']);
         $mode = (string) ($configuration['mode'] ?? 'log_only');
@@ -135,14 +141,13 @@ final class RateLimiter
             return $base;
         }
 
-        if (self::isSkippedRequest($request)) {
+        if (($ip === 'unknown' && !in_array($profile, self::SENSITIVE_PROFILES, true)) || self::isSkippedRequest($request)) {
             $base['skipped'] = true;
 
             return $base;
         }
 
         $now = time();
-        $ip = self::normalizeIp((string) ($request['ip'] ?? 'unknown'));
         $key = $profile === 'global'
             ? hash('sha256', $ip)
             : hash('sha256', $ip . '|' . $profile);
@@ -617,7 +622,7 @@ final class RateLimiter
     {
         $ip = trim($ip);
         $packed = @inet_pton($ip);
-        if ($packed === false) {
+        if ($packed === false || trim($packed, "\0") === '') {
             return 'unknown';
         }
 

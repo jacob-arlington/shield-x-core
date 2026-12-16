@@ -2,14 +2,14 @@
 # This file is distributed under the GPLv3.
 msgid ""
 msgstr ""
-"Project-Id-Version: Xerotact SHIELD-X Security 2.0.254\n"
+"Project-Id-Version: Xerotact SHIELD-X Security 2.0.256\n"
 "Report-Msgid-Bugs-To: https://wordpress.org/support/plugin/xerotact-shield-x-security\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"POT-Creation-Date: 2026-12-15T07:37:48+00:00\n"
+"POT-Creation-Date: 2026-12-16T03:11:49+00:00\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "X-Generator: WP-CLI 2.12.0\n"
 "X-Domain: xerotact-shield-x-security\n"
@@ -300,9 +300,9 @@ msgstr ""
 #: includes/Admin/AdminPage.php:16967
 #: includes/Admin/AdminPage.php:17215
 #: includes/Admin/AdminPage.php:25261
-#: includes/Core/Plugin.php:4590
-#: includes/Core/Plugin.php:4602
-#: includes/Core/Plugin.php:4614
+#: includes/Core/Plugin.php:4589
+#: includes/Core/Plugin.php:4601
+#: includes/Core/Plugin.php:4613
 #: assets/js/content-cleanup.js:783
 msgid "Disabled"
 msgstr ""
@@ -332,7 +332,7 @@ msgstr ""
 #: includes/Admin/AdminPage.php:6265
 #: includes/Admin/AdminPage.php:22867
 #: includes/Admin/AdminPage.php:24751
-#: includes/Core/NotificationManager.php:589
+#: includes/Core/NotificationManager.php:596
 #: includes/Privacy/PrivacyManager.php:273
 #: assets/js/content-cleanup.js:488
 #: assets/js/content-cleanup.js:517
@@ -644,7 +644,7 @@ msgstr ""
 #: includes/Admin/AdminPage.php:1849
 #: includes/Admin/AdminPage.php:2082
 #: includes/Admin/AdminPage.php:22874
-#: includes/Core/Plugin.php:4779
+#: includes/Core/Plugin.php:4778
 #: assets/js/content-cleanup.js:17
 msgid "Skipped"
 msgstr ""
@@ -668,7 +668,7 @@ msgstr ""
 #: includes/Admin/AdminPage.php:5612
 #: includes/Admin/AdminPage.php:18075
 #: includes/Admin/AdminPage.php:21459
-#: includes/Core/NotificationManager.php:574
+#: includes/Core/NotificationManager.php:581
 msgid "Mode"
 msgstr ""
 
@@ -960,7 +960,7 @@ msgstr ""
 #: includes/Admin/AdminPage.php:22018
 #: includes/Admin/AdminPage.php:22636
 #: includes/Admin/AdminPage.php:22868
-#: includes/Core/NotificationManager.php:583
+#: includes/Core/NotificationManager.php:590
 #: includes/Privacy/PrivacyManager.php:275
 msgid "Status"
 msgstr ""
@@ -1005,7 +1005,7 @@ msgstr ""
 #: includes/Admin/AdminPage.php:24754
 #: includes/Admin/ShadowReviewHistoryTable.php:90
 #: includes/Admin/VirtualPatchAdmin.php:105
-#: includes/Core/NotificationManager.php:573
+#: includes/Core/NotificationManager.php:580
 #: assets/js/content-cleanup.js:1004
 msgid "Action"
 msgstr ""
@@ -1466,7 +1466,7 @@ msgstr ""
 #: includes/Admin/AdminPage.php:15778
 #: includes/Admin/AdminPage.php:20262
 #: includes/Admin/AdminPage.php:22889
-#: includes/Core/NotificationManager.php:453
+#: includes/Core/NotificationManager.php:460
 #: includes/Privacy/PrivacyManager.php:274
 msgid "Severity"
 msgstr ""
@@ -1484,7 +1484,7 @@ msgstr ""
 #: includes/Admin/AdminPage.php:17995
 #: includes/Admin/AdminPage.php:22678
 #: includes/Admin/AdminPage.php:22891
-#: includes/Core/NotificationManager.php:579
+#: includes/Core/NotificationManager.php:586
 msgid "Path"
 msgstr ""
 
@@ -1524,8 +1524,8 @@ msgstr ""
 #: includes/Admin/AdminPage.php:5578
 #: includes/Admin/AdminPage.php:5614
 #: includes/Admin/AdminPage.php:25286
-#: includes/Core/Plugin.php:4692
-#: includes/Core/Plugin.php:4726
+#: includes/Core/Plugin.php:4691
+#: includes/Core/Plugin.php:4725
 msgid "Log only"
 msgstr ""
 
@@ -1692,7 +1692,7 @@ msgstr ""
 
 #: includes/Admin/AdminPage.php:2932
 #: includes/Admin/AdminPage.php:20260
-#: includes/Core/NotificationManager.php:580
+#: includes/Core/NotificationManager.php:587
 msgid "Rule"
 msgstr ""
 
@@ -2198,7 +2198,7 @@ msgstr ""
 #: includes/Admin/AdminPage.php:3554
 #: includes/Admin/AdminPage.php:5851
 #: includes/Admin/AdminPage.php:21922
-#: includes/Core/NotificationManager.php:575
+#: includes/Core/NotificationManager.php:582
 msgid "Reason"
 msgstr ""
 
@@ -2412,8 +2412,8 @@ msgstr ""
 #: includes/Admin/AdminPage.php:18820
 #: includes/Admin/AdminPage.php:20169
 #: includes/Admin/AdminPage.php:25192
-#: includes/Core/NotificationManager.php:713
-#: includes/Core/NotificationManager.php:714
+#: includes/Core/NotificationManager.php:720
+#: includes/Core/NotificationManager.php:721
 msgid "Unknown"
 msgstr ""
 
@@ -2673,7 +2673,7 @@ msgstr ""
 
 #: includes/Admin/AdminPage.php:4741
 #: includes/Admin/AdminPage.php:17710
-#: includes/Core/Plugin.php:5530
+#: includes/Core/Plugin.php:5529
 msgid "Recovery token"
 msgstr ""
 
@@ -4088,7 +4088,7 @@ msgstr ""
 #: includes/Admin/AdminPage.php:6025
 #: includes/Admin/AdminPage.php:24203
 #: includes/Admin/AdminPage.php:24750
-#: includes/Core/NotificationManager.php:456
+#: includes/Core/NotificationManager.php:463
 msgid "Time"
 msgstr ""
 
@@ -4963,7 +4963,7 @@ msgstr ""
 
 #: includes/Admin/AdminPage.php:9324
 #: includes/Admin/ShadowReviewList.php:140
-#: includes/Core/NotificationManager.php:592
+#: includes/Core/NotificationManager.php:599
 #: assets/js/content-cleanup.js:17
 #: assets/js/content-cleanup.js:653
 msgid "Failed"
@@ -5112,7 +5112,7 @@ msgid "Logs"
 msgstr ""
 
 #: includes/Admin/AdminPage.php:9440
-#: includes/Core/Plugin.php:4672
+#: includes/Core/Plugin.php:4671
 #: assets/js/content-cleanup.js:275
 #: assets/js/content-cleanup.js:824
 #: assets/js/content-cleanup.js:838
@@ -5877,7 +5877,7 @@ msgstr ""
 
 #: includes/Admin/AdminPage.php:12923
 #: includes/Admin/AdminPage.php:13001
-#: includes/Core/Plugin.php:4786
+#: includes/Core/Plugin.php:4785
 msgid "Automatic restore points are disabled. No automatic backup was made."
 msgstr ""
 
@@ -6821,7 +6821,7 @@ msgstr ""
 #: includes/Admin/AdminPage.php:14181
 #: includes/Admin/AdminPage.php:17094
 #: includes/Admin/ShadowReviewHistoryTable.php:93
-#: includes/Core/NotificationManager.php:587
+#: includes/Core/NotificationManager.php:594
 msgid "Restore point"
 msgstr ""
 
@@ -7345,7 +7345,7 @@ msgid "Challenge fails"
 msgstr ""
 
 #: includes/Admin/AdminPage.php:14846
-#: includes/Core/Plugin.php:5459
+#: includes/Core/Plugin.php:5458
 msgid "Rate limited"
 msgstr ""
 
@@ -7799,7 +7799,7 @@ msgid "monitor-only matches"
 msgstr ""
 
 #: includes/Admin/AdminPage.php:16515
-#: includes/Core/NotificationManager.php:537
+#: includes/Core/NotificationManager.php:544
 msgid "Critical"
 msgstr ""
 
@@ -8241,7 +8241,7 @@ msgid "Last event"
 msgstr ""
 
 #: includes/Admin/AdminPage.php:17090
-#: includes/Core/NotificationManager.php:582
+#: includes/Core/NotificationManager.php:589
 msgid "Operation"
 msgstr ""
 
@@ -11853,7 +11853,7 @@ msgstr ""
 
 #: includes/Admin/AdminPage.php:22870
 #: includes/Admin/ShadowReviewHistoryTable.php:49
-#: includes/Core/Plugin.php:4569
+#: includes/Core/Plugin.php:4568
 #: assets/js/content-cleanup.js:16
 #: assets/js/content-cleanup.js:21
 msgid "Completed"
@@ -12223,7 +12223,7 @@ msgid "No incident timeline events are available yet. WAF hits, login failures, 
 msgstr ""
 
 #: includes/Admin/AdminPage.php:24752
-#: includes/Core/NotificationManager.php:452
+#: includes/Core/NotificationManager.php:459
 msgid "Event"
 msgstr ""
 
@@ -12854,167 +12854,167 @@ msgid "WordPress could not hand the message to the mailer."
 msgstr ""
 
 #. translators: %d: number of queued SHIELD-X notification events in the digest.
-#: includes/Core/NotificationManager.php:160
+#: includes/Core/NotificationManager.php:166
 #, php-format
 msgid "%d accumulated SHIELD-X notification event."
 msgid_plural "%d accumulated SHIELD-X notification events."
 msgstr[0] ""
 msgstr[1] ""
 
-#: includes/Core/NotificationManager.php:454
+#: includes/Core/NotificationManager.php:461
 msgid "Group"
 msgstr ""
 
-#: includes/Core/NotificationManager.php:455
+#: includes/Core/NotificationManager.php:462
 msgid "Event key"
 msgstr ""
 
-#: includes/Core/NotificationManager.php:472
+#: includes/Core/NotificationManager.php:479
 msgid "Key details"
 msgstr ""
 
-#: includes/Core/NotificationManager.php:478
+#: includes/Core/NotificationManager.php:485
 msgid "Suggested next step"
 msgstr ""
 
-#: includes/Core/NotificationManager.php:483
+#: includes/Core/NotificationManager.php:490
 msgid "Full redacted context"
 msgstr ""
 
-#: includes/Core/NotificationManager.php:546
+#: includes/Core/NotificationManager.php:553
 msgid "Warning"
 msgstr ""
 
-#: includes/Core/NotificationManager.php:554
+#: includes/Core/NotificationManager.php:561
 msgid "Info"
 msgstr ""
 
-#: includes/Core/NotificationManager.php:576
+#: includes/Core/NotificationManager.php:583
 #: includes/Privacy/PrivacyManager.php:252
 msgid "IP address"
 msgstr ""
 
-#: includes/Core/NotificationManager.php:577
+#: includes/Core/NotificationManager.php:584
 msgid "Method"
 msgstr ""
 
-#: includes/Core/NotificationManager.php:578
+#: includes/Core/NotificationManager.php:585
 msgid "URL/path"
 msgstr ""
 
-#: includes/Core/NotificationManager.php:581
+#: includes/Core/NotificationManager.php:588
 msgid "Score"
 msgstr ""
 
-#: includes/Core/NotificationManager.php:584
+#: includes/Core/NotificationManager.php:591
 msgid "Scan type"
 msgstr ""
 
-#: includes/Core/NotificationManager.php:585
+#: includes/Core/NotificationManager.php:592
 msgid "Issues found"
 msgstr ""
 
-#: includes/Core/NotificationManager.php:586
+#: includes/Core/NotificationManager.php:593
 msgid "User ID"
 msgstr ""
 
-#: includes/Core/NotificationManager.php:588
+#: includes/Core/NotificationManager.php:595
 msgid "Recovery candidate"
 msgstr ""
 
-#: includes/Core/NotificationManager.php:590
+#: includes/Core/NotificationManager.php:597
 msgid "Hour"
 msgstr ""
 
-#: includes/Core/NotificationManager.php:591
+#: includes/Core/NotificationManager.php:598
 msgid "Attempted"
 msgstr ""
 
-#: includes/Core/NotificationManager.php:593
+#: includes/Core/NotificationManager.php:600
 msgid "Failure rate"
 msgstr ""
 
-#: includes/Core/NotificationManager.php:628
+#: includes/Core/NotificationManager.php:635
 msgid "Review the source, URL, and matched rule. Allowlist only if the request is expected and trusted."
 msgstr ""
 
-#: includes/Core/NotificationManager.php:632
+#: includes/Core/NotificationManager.php:639
 msgid "Review the affected user or IP before changing lockout, 2FA, or recovery settings."
 msgstr ""
 
-#: includes/Core/NotificationManager.php:637
+#: includes/Core/NotificationManager.php:644
 msgid "Open SHIELD-X → Malware/Virus, check the scan status and error, fix the cause, then rerun the scan."
 msgstr ""
 
-#: includes/Core/NotificationManager.php:640
+#: includes/Core/NotificationManager.php:647
 msgid "Open the scanner results and confirm whether the finding needs cleanup, quarantine, or review."
 msgstr ""
 
-#: includes/Core/NotificationManager.php:644
+#: includes/Core/NotificationManager.php:651
 msgid "Check the restore point or backup status before making further file or database changes."
 msgstr ""
 
-#: includes/Core/NotificationManager.php:648
+#: includes/Core/NotificationManager.php:655
 msgid "Review the hardening or lockdown status and confirm the site still behaves normally."
 msgstr ""
 
-#: includes/Core/NotificationManager.php:652
+#: includes/Core/NotificationManager.php:659
 msgid "Open Pulse, confirm whether the anomaly is still active, then retry the monitor after fixing the cause."
 msgstr ""
 
-#: includes/Core/NotificationManager.php:656
+#: includes/Core/NotificationManager.php:663
 msgid "Review the Recovery candidate carefully. Restore only after confirming the selected restore point."
 msgstr ""
 
-#: includes/Core/NotificationManager.php:659
+#: includes/Core/NotificationManager.php:666
 msgid "Open SHIELD-X and review the related module before taking action."
 msgstr ""
 
 #. translators: %d: number of queued SHIELD-X notification events in the digest.
-#: includes/Core/NotificationManager.php:698
+#: includes/Core/NotificationManager.php:705
 #, php-format
 msgid "Notification digest (%d event)"
 msgid_plural "Notification digest (%d events)"
 msgstr[0] ""
 msgstr[1] ""
 
-#: includes/Core/NotificationManager.php:712
+#: includes/Core/NotificationManager.php:719
 msgid "Events in report"
 msgstr ""
 
-#: includes/Core/NotificationManager.php:713
+#: includes/Core/NotificationManager.php:720
 msgid "First queued"
 msgstr ""
 
-#: includes/Core/NotificationManager.php:714
+#: includes/Core/NotificationManager.php:721
 msgid "Last queued"
 msgstr ""
 
-#: includes/Core/NotificationManager.php:715
+#: includes/Core/NotificationManager.php:722
 msgid "Generated"
 msgstr ""
 
-#: includes/Core/NotificationManager.php:718
+#: includes/Core/NotificationManager.php:725
 msgid "Older queued events trimmed"
 msgstr ""
 
-#: includes/Core/NotificationManager.php:722
+#: includes/Core/NotificationManager.php:729
 msgid "Accumulated notification report"
 msgstr ""
 
 #. translators: %d: number of queued SHIELD-X notification events in the digest.
-#: includes/Core/NotificationManager.php:725
+#: includes/Core/NotificationManager.php:732
 #, php-format
 msgid "SHIELD-X accumulated %d event into this report."
 msgid_plural "SHIELD-X accumulated %d events into this report."
 msgstr[0] ""
 msgstr[1] ""
 
-#: includes/Core/NotificationManager.php:750
+#: includes/Core/NotificationManager.php:757
 msgid "Event totals"
 msgstr ""
 
-#: includes/Core/NotificationManager.php:752
+#: includes/Core/NotificationManager.php:759
 msgid "Recent event details"
 msgstr ""
 
@@ -13404,376 +13404,376 @@ msgstr ""
 msgid "Open SHIELD-X Lockdown"
 msgstr ""
 
-#: includes/Core/Plugin.php:1162
+#: includes/Core/Plugin.php:1161
 msgid "SHIELD-X can collect local security events such as firewall hits, login activity, important post or page changes, user account changes, WordPress setting changes, plugin lifecycle changes, blocked requests, scanner findings, administrative lockdown changes, and eligible public page views. When the optional User Profiler is enabled by a site administrator, SHIELD-X sets a first-party shieldx_visitor cookie and stores recent request metadata for security review, including visitor identifier, IP address, informational country header when available, browser label, user agent, URL path, redacted query string, referrer with its query string redacted, admin-surface flag, user ID when logged in, and visit time. Anonymous front-end GET requests are sampled; authenticated front-end requests and non-GET requests are recorded at the full rate with their WordPress user ID when available. Automated user agents are not filtered. User Profiler data is retained locally for 30 days and is not sent to SHIELD-X or any third party by the plugin."
 msgstr ""
 
-#: includes/Core/Plugin.php:1165
+#: includes/Core/Plugin.php:1164
 msgid "The optional Vulnerability Scanner can contact configured advisory feeds, such as WPVulnerability or a custom feed URL selected by the site administrator, to compare installed WordPress, plugin, and theme versions against known advisories. These requests can include the installed WordPress version, plugin slugs, theme slugs, or detected runtime component versions, depending on the selected source. Advisory data is cached locally and no executable code is loaded from these feeds."
 msgstr ""
 
-#: includes/Core/Plugin.php:1168
+#: includes/Core/Plugin.php:1167
 msgid "The Core and Plugin Compare features download official WordPress core releases and WordPress.org plugin packages only when an administrator requests a refresh or comparison. These packages are cached locally to build clean file hashes for malware false-positive reduction."
 msgstr ""
 
-#: includes/Core/Plugin.php:1171
+#: includes/Core/Plugin.php:1170
 msgid "If an administrator enters a SHIELD-X activation code, checks license status, or deactivates the site license, SHIELD-X sends the activation code and this site instance URL to the Xerotact license service. When a license key is stored locally, SHIELD-X checks license status on admin page loads and WP-CLI license checks using a per-session cache and a short backoff after remote errors. Visitor logs, scanner findings, backup contents, recovery tokens, and firewall events are not sent to the license service by the plugin."
 msgstr ""
 
-#: includes/Core/Plugin.php:1174
+#: includes/Core/Plugin.php:1173
 msgid "The optional reputation feed feature downloads administrator-configured JSON from a public HTTPS URL and caches IP, hostname, and user-agent reputation entries locally. Reputation allowlists are configured locally by the administrator to reduce false positives."
 msgstr ""
 
-#: includes/Core/Plugin.php:1177
+#: includes/Core/Plugin.php:1176
 msgid "The optional Human Challenge module uses Cap.js Challenge (Captcha) when configured by the site administrator. SHIELD-X includes a local WordPress Cap.js-compatible challenge endpoint by default and can also use an administrator-configured endpoint when enabled for login, password reset, or selected firewall rules. SHIELD-X sends the visitor challenge token to the configured endpoint /siteverify URL with the saved site secret so the Cap.js Challenge (Captcha) service can confirm the proof-of-work challenge. Challenge features are disabled by default."
 msgstr ""
 
-#: includes/Core/Plugin.php:1180
+#: includes/Core/Plugin.php:1179
 msgid "When an administrator installs, connects, and explicitly confirms a SHIELD-X AI Gateway scanner review, SHIELD-X sends the complete selected flagged text file, its relative path, SHA-256 hash, size, and active scanner evidence to OpenRouter and the selected routed model provider for advisory analysis. The file is not redacted for this optional workflow, and no file is sent automatically during scans. SHIELD-X requests OpenRouter zero-data-retention routing and denies provider data collection for these requests. The OpenRouter API key is encrypted locally with site salts; SHIELD-X stores the structured review result and request metadata locally, not the transmitted file or prompt. AI review never performs remediation automatically."
 msgstr ""
 
-#: includes/Core/Plugin.php:1183
+#: includes/Core/Plugin.php:1182
 msgid "When the administrator enables Google Drive backup storage, SHIELD-X stores Google refresh tokens encrypted locally using the site salts and uploads backup files directly from this WordPress site to a SHIELD-X backup folder in the connected Google Drive account. Backup contents, Google tokens, and Google Drive file identifiers are not sent to SHIELD-X servers by the plugin."
 msgstr ""
 
-#: includes/Core/Plugin.php:1240
+#: includes/Core/Plugin.php:1239
 msgid "Recovery selection expired. Verify 2FA again."
 msgstr ""
 
-#: includes/Core/Plugin.php:1246
+#: includes/Core/Plugin.php:1245
 msgid "Recovery selection expired for this network. Verify 2FA again."
 msgstr ""
 
-#: includes/Core/Plugin.php:1251
+#: includes/Core/Plugin.php:1250
 msgid "Recovery action security check failed. Verify 2FA again."
 msgstr ""
 
-#: includes/Core/Plugin.php:1257
+#: includes/Core/Plugin.php:1256
 msgid "Select at least one recovery action."
 msgstr ""
 
-#: includes/Core/Plugin.php:1519
+#: includes/Core/Plugin.php:1518
 msgid "Not found"
 msgstr ""
 
-#: includes/Core/Plugin.php:1907
+#: includes/Core/Plugin.php:1906
 msgid "SHIELD-X could not secure every legacy audit log. Correct the storage permissions or move the logs to verified private storage to resume audit logging."
 msgstr ""
 
-#: includes/Core/Plugin.php:2274
+#: includes/Core/Plugin.php:2273
 msgid "Login protection is temporarily unavailable. Please try again shortly."
 msgstr ""
 
 #. translators: %d: Retry wait time in seconds.
-#: includes/Core/Plugin.php:2302
+#: includes/Core/Plugin.php:2301
 #, php-format
 msgid "Too many failed login attempts. Try again in %d seconds."
 msgstr ""
 
-#: includes/Core/Plugin.php:4031
+#: includes/Core/Plugin.php:4030
 msgid "Private storage is inside the WordPress web root and this server may not honor SHIELD-X deny files. Move it outside the web root with SHIELDX_STORAGE_DIR to protect backups, restore points, quarantine samples, and logs."
 msgstr ""
 
-#: includes/Core/Plugin.php:4285
+#: includes/Core/Plugin.php:4284
 msgid "SHIELD-X could not prepare the required Lockdown policy backup. No settings were changed."
 msgstr ""
 
-#: includes/Core/Plugin.php:4296
+#: includes/Core/Plugin.php:4295
 msgid "SHIELD-X could not complete or verify the Lockdown policy save. Review the policy and its backup."
 msgstr ""
 
-#: includes/Core/Plugin.php:4411
+#: includes/Core/Plugin.php:4410
 msgid "Emergency Lockdown force revert runs without an automatic restore point."
 msgstr ""
 
-#: includes/Core/Plugin.php:4568
-#: includes/Core/Plugin.php:4573
+#: includes/Core/Plugin.php:4567
+#: includes/Core/Plugin.php:4572
 msgid "Lockdown rollback"
 msgstr ""
 
-#: includes/Core/Plugin.php:4569
+#: includes/Core/Plugin.php:4568
 msgid "No manifest or failed"
 msgstr ""
 
-#: includes/Core/Plugin.php:4589
-#: includes/Core/Plugin.php:4594
+#: includes/Core/Plugin.php:4588
+#: includes/Core/Plugin.php:4593
 msgid "Hidden admin URL gate"
 msgstr ""
 
-#: includes/Core/Plugin.php:4591
+#: includes/Core/Plugin.php:4590
 msgid "Normal wp-admin and wp-login access were restored."
 msgstr ""
 
-#: includes/Core/Plugin.php:4601
-#: includes/Core/Plugin.php:4606
+#: includes/Core/Plugin.php:4600
+#: includes/Core/Plugin.php:4605
 msgid "WordPress signature hiding"
 msgstr ""
 
-#: includes/Core/Plugin.php:4603
+#: includes/Core/Plugin.php:4602
 msgid "Generator/header hiding was turned off for troubleshooting."
 msgstr ""
 
-#: includes/Core/Plugin.php:4613
-#: includes/Core/Plugin.php:4618
+#: includes/Core/Plugin.php:4612
+#: includes/Core/Plugin.php:4617
 msgid "Force SSL redirect"
 msgstr ""
 
-#: includes/Core/Plugin.php:4615
+#: includes/Core/Plugin.php:4614
 msgid "HTTP-to-HTTPS redirects were turned off for recovery."
 msgstr ""
 
-#: includes/Core/Plugin.php:4671
-#: includes/Core/Plugin.php:4676
+#: includes/Core/Plugin.php:4670
+#: includes/Core/Plugin.php:4675
 msgid "Hardening server rules"
 msgstr ""
 
-#: includes/Core/Plugin.php:4672
+#: includes/Core/Plugin.php:4671
 msgid "Partially removed"
 msgstr ""
 
-#: includes/Core/Plugin.php:4673
+#: includes/Core/Plugin.php:4672
 msgid "Removed SHIELD-X managed hardening blocks from .htaccess/data directories and removed the managed DISALLOW_FILE_EDIT block when present."
 msgstr ""
 
-#: includes/Core/Plugin.php:4691
-#: includes/Core/Plugin.php:4700
+#: includes/Core/Plugin.php:4690
+#: includes/Core/Plugin.php:4699
 msgid "WAF blocking mode"
 msgstr ""
 
 #. translators: Placeholder values are generated from SHIELD-X status data, file paths, counts, or action names.
-#: includes/Core/Plugin.php:4695
+#: includes/Core/Plugin.php:4694
 #, php-format
 msgid "Removed %d per-rule block overrides."
 msgstr ""
 
-#: includes/Core/Plugin.php:4705
-#: includes/Core/Plugin.php:4716
+#: includes/Core/Plugin.php:4704
+#: includes/Core/Plugin.php:4715
 msgid "Current IP WAF blocks"
 msgstr ""
 
-#: includes/Core/Plugin.php:4706
+#: includes/Core/Plugin.php:4705
 msgid "Unblocked"
 msgstr ""
 
 #. translators: 1: removed permanent IP block entries, 2: removed temporary IP blocks, 3: yes/no allowlist status.
-#: includes/Core/Plugin.php:4709
+#: includes/Core/Plugin.php:4708
 #, php-format
 msgid "Removed %1$d IP block entries and %2$d temporary IP blocks. Current IP allowlisted: %3$s."
 msgstr ""
 
-#: includes/Core/Plugin.php:4712
+#: includes/Core/Plugin.php:4711
 msgid "yes"
 msgstr ""
 
-#: includes/Core/Plugin.php:4712
+#: includes/Core/Plugin.php:4711
 msgid "no"
 msgstr ""
 
-#: includes/Core/Plugin.php:4725
-#: includes/Core/Plugin.php:4730
+#: includes/Core/Plugin.php:4724
+#: includes/Core/Plugin.php:4729
 msgid "Request rate blocking"
 msgstr ""
 
-#: includes/Core/Plugin.php:4727
+#: includes/Core/Plugin.php:4726
 msgid "Request-rate enforcement was changed to monitor-only mode."
 msgstr ""
 
-#: includes/Core/Plugin.php:4736
-#: includes/Core/Plugin.php:4747
+#: includes/Core/Plugin.php:4735
+#: includes/Core/Plugin.php:4746
 msgid "Rate and login lockouts"
 msgstr ""
 
-#: includes/Core/Plugin.php:4737
+#: includes/Core/Plugin.php:4736
 msgid "Cleared"
 msgstr ""
 
 #. translators: 1: removed request-rate state records, 2: removed login lockout records, 3: IP address.
-#: includes/Core/Plugin.php:4740
+#: includes/Core/Plugin.php:4739
 #, php-format
 msgid "Removed %1$d request-rate state record and %2$d login lockout records for %3$s."
 msgstr ""
 
-#: includes/Core/Plugin.php:4780
+#: includes/Core/Plugin.php:4779
 msgid "This action was not selected."
 msgstr ""
 
 #. translators: %s is a Lockdown operation such as enable or reapply.
-#: includes/Core/Plugin.php:4799
+#: includes/Core/Plugin.php:4798
 #, php-format
 msgid "Lockdown %s was not performed because SHIELD-X could not create a pre-change restore point."
 msgstr ""
 
-#: includes/Core/Plugin.php:4830
+#: includes/Core/Plugin.php:4829
 msgid "Revert Lockdown filesystem changes"
 msgstr ""
 
-#: includes/Core/Plugin.php:4831
+#: includes/Core/Plugin.php:4830
 msgid "Restores permissions and removes SHIELD-X Lockdown .htaccess stubs from the rollback manifest."
 msgstr ""
 
-#: includes/Core/Plugin.php:4834
+#: includes/Core/Plugin.php:4833
 msgid "Disable hidden admin URL gate"
 msgstr ""
 
-#: includes/Core/Plugin.php:4835
+#: includes/Core/Plugin.php:4834
 msgid "Restores normal wp-admin and wp-login access without requiring the secret admin keyword."
 msgstr ""
 
-#: includes/Core/Plugin.php:4838
+#: includes/Core/Plugin.php:4837
 msgid "Disable WordPress signature hiding"
 msgstr ""
 
-#: includes/Core/Plugin.php:4839
+#: includes/Core/Plugin.php:4838
 msgid "Turns off generator/header hiding while you recover or troubleshoot the site."
 msgstr ""
 
-#: includes/Core/Plugin.php:4842
+#: includes/Core/Plugin.php:4841
 msgid "Disable Force SSL redirect"
 msgstr ""
 
-#: includes/Core/Plugin.php:4843
+#: includes/Core/Plugin.php:4842
 msgid "Stops SHIELD-X from redirecting HTTP requests to HTTPS while you repair certificate or proxy settings."
 msgstr ""
 
-#: includes/Core/Plugin.php:4846
+#: includes/Core/Plugin.php:4845
 msgid "Remove hardening .htaccess/config blocks"
 msgstr ""
 
-#: includes/Core/Plugin.php:4847
+#: includes/Core/Plugin.php:4846
 msgid "Removes SHIELD-X managed hardening server rules and the managed DISALLOW_FILE_EDIT block if a host rejects those directives."
 msgstr ""
 
-#: includes/Core/Plugin.php:4850
+#: includes/Core/Plugin.php:4849
 msgid "Put WAF blocking in log-only mode"
 msgstr ""
 
-#: includes/Core/Plugin.php:4851
+#: includes/Core/Plugin.php:4850
 msgid "Changes global WAF mode to monitor-only and removes per-rule block overrides."
 msgstr ""
 
-#: includes/Core/Plugin.php:4854
+#: includes/Core/Plugin.php:4853
 msgid "Unblock and allowlist this IP in WAF"
 msgstr ""
 
-#: includes/Core/Plugin.php:4855
+#: includes/Core/Plugin.php:4854
 msgid "Removes matching manual/temporary WAF IP blocks and adds the current IP to trusted IPs."
 msgstr ""
 
-#: includes/Core/Plugin.php:4858
+#: includes/Core/Plugin.php:4857
 msgid "Put request rate blocking in log-only mode"
 msgstr ""
 
-#: includes/Core/Plugin.php:4859
+#: includes/Core/Plugin.php:4858
 msgid "Keeps rate monitoring but disables HTTP 429 enforcement."
 msgstr ""
 
-#: includes/Core/Plugin.php:4862
+#: includes/Core/Plugin.php:4861
 msgid "Clear this IP from rate/login lockouts"
 msgstr ""
 
-#: includes/Core/Plugin.php:4863
+#: includes/Core/Plugin.php:4862
 msgid "Removes current request-rate state and login lockout records for the current IP."
 msgstr ""
 
 #. translators: Placeholder values are generated from SHIELD-X status data, file paths, counts, or action names.
-#: includes/Core/Plugin.php:4874
+#: includes/Core/Plugin.php:4873
 #, php-format
 msgid "Too many recovery attempts. Try again in about %d minute."
 msgid_plural "Too many recovery attempts. Try again in about %d minutes."
 msgstr[0] ""
 msgstr[1] ""
 
-#: includes/Core/Plugin.php:4889
+#: includes/Core/Plugin.php:4888
 msgid "Emergency recovery is temporarily unavailable. Please try again later."
 msgstr ""
 
-#: includes/Core/Plugin.php:5456
+#: includes/Core/Plugin.php:5455
 msgid "Too many requests. Please slow down and try again shortly."
 msgstr ""
 
-#: includes/Core/Plugin.php:5485
+#: includes/Core/Plugin.php:5484
 msgid "The request body exceeds the SHIELD-X firewall inspection limit."
 msgstr ""
 
-#: includes/Core/Plugin.php:5486
+#: includes/Core/Plugin.php:5485
 msgid "SHIELD-X blocked this request."
 msgstr ""
 
-#: includes/Core/Plugin.php:5489
+#: includes/Core/Plugin.php:5488
 msgid "Request blocked"
 msgstr ""
 
-#: includes/Core/Plugin.php:5519
-#: includes/Core/Plugin.php:5525
-#: includes/Core/Plugin.php:5552
-#: includes/Core/Plugin.php:5558
+#: includes/Core/Plugin.php:5518
+#: includes/Core/Plugin.php:5524
+#: includes/Core/Plugin.php:5551
+#: includes/Core/Plugin.php:5557
 msgid "SHIELD-X Emergency Recovery"
 msgstr ""
 
-#: includes/Core/Plugin.php:5526
+#: includes/Core/Plugin.php:5525
 msgid "Enter the recovery token from SHIELD-X. It is submitted securely and is never added to the URL."
 msgstr ""
 
-#: includes/Core/Plugin.php:5533
+#: includes/Core/Plugin.php:5532
 #: includes/Security/HumanChallenge.php:791
 msgid "Continue"
 msgstr ""
 
-#: includes/Core/Plugin.php:5559
+#: includes/Core/Plugin.php:5558
 msgid "Enter an administrator username or email and a valid SHIELD-X authenticator or recovery code. Recovery options appear after this code is accepted."
 msgstr ""
 
-#: includes/Core/Plugin.php:5566
+#: includes/Core/Plugin.php:5565
 #: includes/Security/LoginSecurity.php:2823
 #: includes/Security/LoginSecurity.php:2835
 msgid "Administrator username or email"
 msgstr ""
 
-#: includes/Core/Plugin.php:5570
+#: includes/Core/Plugin.php:5569
 msgid "Authenticator or recovery code"
 msgstr ""
 
-#: includes/Core/Plugin.php:5573
+#: includes/Core/Plugin.php:5572
 msgid "Verify 2FA"
 msgstr ""
 
-#: includes/Core/Plugin.php:5596
+#: includes/Core/Plugin.php:5595
 msgid "Choose SHIELD-X Recovery Actions"
 msgstr ""
 
-#: includes/Core/Plugin.php:5601
+#: includes/Core/Plugin.php:5600
 msgid "2FA verified"
 msgstr ""
 
-#: includes/Core/Plugin.php:5602
+#: includes/Core/Plugin.php:5601
 msgid "Choose what to recover"
 msgstr ""
 
-#: includes/Core/Plugin.php:5603
+#: includes/Core/Plugin.php:5602
 msgid "Select only the protections you want SHIELD-X to revert or disable. All actions are selected by default for a full safe-mode recovery."
 msgstr ""
 
-#: includes/Core/Plugin.php:5623
+#: includes/Core/Plugin.php:5622
 msgid "Apply Selected Recovery Actions"
 msgstr ""
 
-#: includes/Core/Plugin.php:5645
+#: includes/Core/Plugin.php:5644
 msgid "SHIELD-X Recovery Complete"
 msgstr ""
 
-#: includes/Core/Plugin.php:5650
+#: includes/Core/Plugin.php:5649
 msgid "Recovery complete"
 msgstr ""
 
-#: includes/Core/Plugin.php:5651
+#: includes/Core/Plugin.php:5650
 msgid "Safe working mode restored"
 msgstr ""
 
-#: includes/Core/Plugin.php:5652
+#: includes/Core/Plugin.php:5651
 msgid "SHIELD-X reverted protective changes that could block the owner from accessing WordPress."
 msgstr ""
 
-#: includes/Core/Plugin.php:5663
+#: includes/Core/Plugin.php:5662
 msgid "Open WordPress Admin"
 msgstr ""
 

@@ -453,7 +453,7 @@ final class SettingsPortability
     /** List the portable fields so runtime state and site-bound credentials stay out of the plan. */
     private static function importOptionDefinition(string $module): ?array
     {
-        $notificationFields = ['profile', 'enabled_events', 'recipients'];
+        $notificationFields = ['profile', 'enabled_events', 'recipients', 'delivery_mode', 'digest_cadence', 'digest_custom_interval_minutes'];
         $scheduleFields = ['enabled', 'recurrence', 'email_reports_enabled', 'alert_on_warning', 'alert_on_failure', 'external_runner_enabled', 'recipients'];
         $scanFields = ['enabled', 'recurrence', 'scopes', 'max_files', 'email_reports_enabled', 'alert_on_issues', 'alert_on_failure', 'external_runner_enabled', 'recipients'];
         return [
@@ -1121,11 +1121,7 @@ final class SettingsPortability
      */
     private static function saveNotifications(array $incoming, bool $replace): void
     {
-        $incoming = self::allowKeys($incoming, [
-            'profile',
-            'enabled_events',
-            'recipients',
-        ]);
+        $incoming = self::allowKeys($incoming, self::importOptionDefinition('notifications')[1]);
         $base = $replace ? [] : NotificationSettings::fromWordPress()->all();
         unset($incoming['last_saved_at'], $incoming['last_saved_by']);
         NotificationSettings::save(array_merge($base, $incoming));

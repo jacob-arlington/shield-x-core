@@ -950,7 +950,9 @@ final class MinimalWaf
                     '~\border\s+by\s*\(?\s*case\s+when\b~i',
                     '~(?:^|[?&\s,{"\'])order_?by\s*["\']?\s*[=:]\s*["\']?\s*\(*\s*case\s+when\b~i',
                     '~/\*!\d{5,6}\s*(?:union|select|insert|update|delete|drop)\b~i',
-                    '~\b(?:union|select|insert|update|delete|drop|or|and|sleep|benchmark|information_schema|sysobjects|systables)\b(?=.{0,240}(?:--|/\*|\*/|\#))~is',
+                    // Require SQL context for trailing comments. Markdown headings and rules are ordinary text.
+                    '~\b(?:union|select|insert|update|delete|drop|or|and)\b\s*(?:/\*|--(?!-)|\#)~i',
+                    '~(?:[\'"\x60)]|\b\d+)\s+(?:or|and|union|select)\b[^\r\n]{0,240}(?:--|/\*|\*/|\#)~i',
                     '~\b(?:sleep|benchmark)\s*\(|\bwaitfor\s+delay\b~i',
                     '~\b(?:information_schema|sysobjects|systables)\b~i',
                 ],
@@ -1002,7 +1004,8 @@ final class MinimalWaf
                 'medium',
                 ['query_string', 'body', 'headers', 'path'],
                 [
-                    '~\bon[a-z]{3,24}\s*=~i',
+                    // Keep coverage for new browser events while allowing ordinary online status flags.
+                    '~\bon(?!line\s*=\s*(?:true|false|0|1)\b)[a-z]{3,24}\s*=~i',
                 ],
                 25,
                 'CWE-79',
@@ -1075,12 +1078,14 @@ final class MinimalWaf
             self::rule(
                 'SX-WAF-CRS-008',
                 'Template Injection Probe',
-                'Detects common template-expression delimiters seen in SSTI probing.',
+                'Detects common server-side template delimiters seen in SSTI probing.',
                 'SSTI',
                 'medium',
                 ['query_string', 'body'],
                 [
-                    '~(?:\{\{.*?\}\}|\{%.*?%\}|\$\{.*?\})~s',
+                    '~(?:\{\{.*?\}\}|\{%.*?%\})~s',
+                    // Plain dotted placeholders are common in editor copy. Still check executable expressions.
+                    '~\$\{(?![a-z_]\w{0,63}(?:\.[a-z_]\w{0,63}){1,8}\})[^}]++\}~i',
                 ],
                 30,
                 'CWE-94',
@@ -1188,7 +1193,8 @@ final class MinimalWaf
                 ['uri', 'query_string', 'body'],
                 [
                     '~(?:^|[?&\s])(?:cmd|command|exec|shell|0|pass|password|pwd)\s*=\s*(?:id|whoami|uname|cat|wget|curl|bash|sh|powershell|dir|ls|pwd|system|passthru|shell_exec)\b~i',
-                    '~\b(?:wso|c99|r57|b374k|indoxploit|filesman|alfacgiapi|minishell)\b~i',
+                    '~\b(?:wso|r57|b374k|indoxploit|filesman|alfacgiapi|minishell)\b~i',
+                    '~\bc99\.(?:php[0-9]?|phtml|phar)\b~i',
                     '~(?:^|[?&\s])(?:a|act|action)\s*=\s*(?:shell|cmd|upload|filemanager|terminal)\b~i',
                 ],
                 60,

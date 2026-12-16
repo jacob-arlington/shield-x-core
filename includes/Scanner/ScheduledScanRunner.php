@@ -231,6 +231,7 @@ final class ScheduledScanRunner
                 'status' => (string) ($result['status'] ?? ''),
                 'error' => (string) ($result['error'] ?? ''),
                 'issues_found' => (int) ($result['issues_found'] ?? 0),
+                'severity' => self::findingSeverity($result),
                 'notified' => $notified,
             ]);
 
@@ -698,6 +699,22 @@ final class ScheduledScanRunner
             $subject,
             EmailTemplate::render($subject, $this->mailContent($result), 'SHIELD-X scheduled scan report')
         );
+    }
+
+    private static function findingSeverity(array $result): string
+    {
+        if (self::hasCriticalScanIssues($result)) {
+            return 'high';
+        }
+        if (!empty($result['severity_counts']['medium']) || !empty($result['medium_count'])) {
+            return 'medium';
+        }
+        foreach ((array) ($result['issues'] ?? []) as $issue) {
+            if (strtolower((string) ($issue['severity'] ?? '')) === 'medium') {
+                return 'medium';
+            }
+        }
+        return 'low';
     }
 
     /**

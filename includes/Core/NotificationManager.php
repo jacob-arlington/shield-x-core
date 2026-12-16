@@ -117,7 +117,13 @@ final class NotificationManager
             (string) $event['description']
         );
 
-        return NotificationMail::send($this->recipients(), $subject, $message);
+        $recipients = $this->recipients();
+        if (!empty($context['notified']) && in_array($context['audit_event'] ?? '', ['scan.scheduled_completed', 'scan.scheduled_failed'], true)) {
+            $sent = \ShieldX\Scanner\ScheduledScanSettings::fromWordPress()->recipients((string) ($context['scan_type'] ?? 'file'));
+            $sent = $sent ?: [(string) get_option('admin_email', '')];
+            $recipients = array_values(array_udiff($recipients, $sent, 'strcasecmp'));
+        }
+        return $recipients !== [] && NotificationMail::send($recipients, $subject, $message);
     }
 
     public static function allowsImmediateMail(bool $critical, ?NotificationSettings $settings = null): bool
@@ -189,7 +195,8 @@ final class NotificationManager
                 return [];
             }
 
-            return [$this->scannerEventKey($context)];
+            $key = $this->scannerEventKey($context);
+            return $key === '' ? [] : [$key];
         }
 
         $eventKey = $this->eventKeyFromAudit($event, $context);
@@ -256,11 +263,11 @@ final class NotificationManager
             return 'login.recovery_used';
         }
 
-        if ($event === 'scan.scheduled_failed') {
+        if (in_array($event, ['scan.scheduled_failed', 'scan.schedule_continuation_failed'], true)) {
             return 'scanner.scan_failed';
         }
 
-        if ($event === 'scan.schedule_skipped') {
+        if (in_array($event, ['scan.schedule_skipped', 'scan.scheduled_continuing', 'scan.scheduled_paused', 'scan.notification_failed'], true)) {
             return '';
         }
 
@@ -333,7 +340,7 @@ final class NotificationManager
         }
 
         if ($issuesFound > 0) {
-            return 'scanner.high_finding';
+            return '';
         }
 
         return 'scanner.scan_completed';

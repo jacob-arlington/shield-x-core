@@ -4,7 +4,7 @@ Tags: security, firewall, malware scanner, login security, hardening
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.0.254
+Stable tag: 2.0.256
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -193,6 +193,14 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 
 == Changelog ==
 
+= 2.0.256 =
+
+* Avoid duplicate scheduled scan emails, report finding severity accurately and preserve digest settings during configuration transfers.
+
+= 2.0.255 =
+
+* Reduce firewall false positives for searches, status flags, Markdown and editor placeholders. Keep separate limits on sensitive endpoints when a visitor IP is unavailable.
+
 = 2.0.254 =
 
 * Review individual Cleanup health checks, database and savings charts, large Elementor layouts and long revision histories. Large selections show a warning. Filter recovery archives by readiness and expiry.
@@ -255,28 +263,15 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 * Save a complete plugin ZIP before eligible local updates and verify files in the background.
 * Scope multisite backups and protect legacy audit logs.
 
-= 2.0.241 =
-
-* WordPress core updates now run without creating or waiting for a SHIELD-X backup. Plugin and theme backup policies still apply.
-* The firewall inspects URL paths for SQL injection and cross-site scripting and normalizes SQL comments in Base64-decoded content.
-* The plugin update dialog now displays the SHIELD-X logo.
-
-= 2.0.240 =
-* Large plugin updates use resumable encrypted backups. Backup and restore verify files faster.
-
-= 2.0.239 =
-* Retry busy shadow reviews and show the recorded failure reason and session restore point when a review stops.
-
-= 2.0.238 =
-* Accept a shadow review session with one encrypted restore point for its trusted file copies and scanner database records.
-
-= 2.0.237 =
-* Show file review progress and hide approval buttons from other shadow sessions while processing.
-
-= 2.0.236 =
-* Browse older restore points and find plugin update and installation backups by package.
-
 == Upgrade Notice ==
+
+= 2.0.256 =
+
+Review scheduled scan recipients and digest settings after importing a configuration.
+
+= 2.0.255 =
+
+Firewall and rate limit settings are preserved. Check trusted proxy settings if visitor addresses are missing.
 
 = 2.0.254 =
 
