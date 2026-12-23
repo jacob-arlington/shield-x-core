@@ -9,6 +9,7 @@ defined('ABSPATH') || exit;
 use ShieldX\Core\EmailTemplate;
 use ShieldX\Core\NotificationManager;
 use ShieldX\Core\NotificationMail;
+use ShieldX\Core\NotificationSettings;
 use ShieldX\Core\SchedulerBridge;
 use ShieldX\Security\AuditLogger;
 
@@ -18,8 +19,9 @@ final class ScheduledBackupRunner
     public const CONTINUATION_ARG = 'progress';
     private const LOCK_KEY = 'shieldx_scheduled_backup_lock';
     private const LOCK_TTL = 1800;
-    private const PROGRESS_OPTION = 'shieldx_scheduled_backup_progress';
+    public const PROGRESS_OPTION = 'shieldx_scheduled_backup_progress';
     private const CONTINUATION_DELAY = 60;
+    private const HANDOFF_RETRIES = 3;
 
     /** @var DatabaseBackupManager */
     private $backupManager;
@@ -72,14 +74,7 @@ final class ScheduledBackupRunner
             return;
         }
 
-        $currentSchedule = function_exists('wp_get_schedule') ? wp_get_schedule(self::HOOK, []) : '';
-        if ($force || ($currentSchedule !== '' && $currentSchedule !== false && $currentSchedule !== $settings->recurrence())) {
-            wp_clear_scheduled_hook(self::HOOK, []);
-        }
-
-        if (!wp_next_scheduled(self::HOOK, [])) {
-            wp_schedule_event(self::nextRunTimestamp($settings->recurrence()), $settings->recurrence(), self::HOOK, []);
-        }
+        SchedulerBridge::ensureBackupRecurrence(self::HOOK, $settings->recurrence(), self::nextRunTimestamp($settings->recurrence()), $force);
     }
 
     public static function nextRunTimestamp(string $recurrence, ?int $now = null): int
@@ -89,12 +84,17 @@ final class ScheduledBackupRunner
         return $now + self::intervalForRecurrence($recurrence);
     }
 
-    public static function clearScheduled(): void
+    public static function clearScheduled(bool $discardProgress = false): void
     {
         if (function_exists('wp_clear_scheduled_hook')) {
             wp_clear_scheduled_hook(self::HOOK, []);
             wp_clear_scheduled_hook(self::HOOK, [self::CONTINUATION_ARG]);
+            wp_clear_scheduled_hook(self::HOOK, [ScheduledTransferQueue::ARG]);
         }
+        if (!$discardProgress) {
+            return;
+        }
+        DatabaseBackupManager::fromWordPress()->clearScheduledCheckpoint();
         if (function_exists('delete_option')) {
             delete_option(self::PROGRESS_OPTION);
         }
@@ -110,7 +110,7 @@ final class ScheduledBackupRunner
         $next = function_exists('wp_next_scheduled') ? (int) wp_next_scheduled(self::HOOK, []) : 0;
         $schedule = function_exists('wp_get_schedule') ? (string) wp_get_schedule(self::HOOK, []) : '';
 
-        return [
+        return ScheduledTransferQueue::summary(self::HOOK) + [
             'next_run' => $next > 0 ? self::formatTimestamp($next) : '',
             'next_run_timestamp' => $next,
             'wp_schedule' => $schedule,
@@ -118,20 +118,80 @@ final class ScheduledBackupRunner
         ];
     }
 
+    public static function retryContinuation(): void
+    {
+        ScheduledTransferQueue::schedule(self::HOOK);
+        $progress = get_option(self::PROGRESS_OPTION, []);
+        if (defined('WPINC')) {
+            $checkpoint = DatabaseBackupManager::fromWordPress()->scheduledCheckpoint();
+            if ($checkpoint === null) {
+                return;
+            }
+            $progress = $checkpoint ?: $progress;
+        }
+        if (empty($progress['retry_continuation']) || empty($progress['backup_id']) || self::isLocked()) {
+            return;
+        }
+        if (!empty($progress['forced']) || (SchedulerBridge::active() && ScheduledBackupSettings::fromWordPress()->enabled())) {
+            $attempt = min(self::HANDOFF_RETRIES, max(0, (int) ($progress['handoff_attempts'] ?? 0)));
+            SchedulerBridge::ensureContinuation(self::HOOK, [self::CONTINUATION_ARG], self::CONTINUATION_DELAY * (1 << $attempt), true);
+        }
+    }
+
     public static function isLocked(): bool
     {
         return self::lockState() !== [];
     }
 
+    public function cancelBlockedUpload(string $id): array
+    {
+        if (!$this->acquireLock()) {
+            return ['ok' => false, 'message' => __('A database backup is busy. Retry when it finishes.', 'xerotact-shield-x-security')];
+        }
+        try {
+            $active = $this->backupManager->scheduledCheckpoint();
+            $progress = get_option(self::PROGRESS_OPTION, []);
+            if ($active === null || ($active['backup_id'] ?? '') === $id || ($progress['backup_id'] ?? '') === $id
+                || !ScheduledTransferQueue::cancelBlockedDatabaseUpload($id)) {
+                return ['ok' => false, 'message' => __('The database transfer could not be canceled. Refresh the list and try again.', 'xerotact-shield-x-security')];
+            }
+            return ['ok' => true];
+        } finally {
+            $this->releaseOwnedLock();
+        }
+    }
+
+    /** Clear upload entries that cannot be read. Backup files are not touched. */
+    public function clearDamagedUploads(): array
+    {
+        if (!$this->acquireLock()) {
+            return ['ok' => false, 'message' => __('A scheduled backup is busy. Retry when it finishes.', 'xerotact-shield-x-security')];
+        }
+        try {
+            $ids = ScheduledTransferQueue::damagedIds(self::HOOK);
+            if (!ScheduledTransferQueue::clearDamaged(self::HOOK)) {
+                return ['ok' => false, 'message' => __('The damaged upload entries could not be cleared. Refresh the page and try again.', 'xerotact-shield-x-security')];
+            }
+            $this->safeLog('warning', 'backup.upload_queue_cleared', [
+                'backup_ids' => array_slice($ids, 0, 50),
+                'backup_count' => count($ids),
+                'user_id' => function_exists('get_current_user_id') ? (int) get_current_user_id() : 0,
+            ]);
+            return ['ok' => true];
+        } finally {
+            $this->releaseOwnedLock();
+        }
+    }
+
     /**
      * @return array<string,mixed>
      */
-    public function run(bool $force = false, bool $continuation = false): array
+    public function run(bool $force = false, bool $continuation = false, bool $retryUpload = false, string $requestedId = ''): array
     {
         $lockAcquired = false;
 
         try {
-            if (!$force && !$continuation && !$this->settings->enabled()) {
+            if (!$retryUpload && !$force && !$continuation && !$this->settings->enabled()) {
                 return [
                     'status' => 'skipped',
                     'reason' => 'schedule_disabled',
@@ -139,51 +199,119 @@ final class ScheduledBackupRunner
             }
 
             if (!$this->acquireLock()) {
+                if ($retryUpload) {
+                    ScheduledTransferQueue::schedule(self::HOOK);
+                    return ['status' => 'skipped', 'reason' => 'lock_active'];
+                }
                 $this->safeLog('warning', 'backup.schedule_skipped', ['reason' => 'lock_active']);
 
-                $result = [
+                return [
                     'status' => 'skipped',
                     'reason' => 'lock_active',
                     'error' => 'Another scheduled backup is already running.',
                 ];
-                $this->safeRecordRun($result, false);
-
-                return $result;
             }
             $lockAcquired = true;
 
-            $progress = get_option(self::PROGRESS_OPTION, []);
-            $progress = is_array($progress) ? $progress : [];
+            if ($retryUpload) {
+                return ScheduledTransferQueue::retry(self::HOOK, [$this->backupManager, 'retryScheduledUpload'], $requestedId);
+            }
+            $checkpoint = $this->backupManager->scheduledCheckpoint();
+            if ($checkpoint === null) {
+                throw new \RuntimeException(__('Scheduled database progress could not be verified. Check local backup storage.', 'xerotact-shield-x-security'));
+            }
+            $stored = get_option(self::PROGRESS_OPTION, []);
+            $progress = $checkpoint ?: (is_array($stored) ? $stored : []);
             $id = (string) ($progress['backup_id'] ?? '');
             if ($continuation && ($id === '' || (!$this->settings->enabled() && empty($progress['forced'])))) {
                 return ['status' => 'skipped', 'reason' => 'no_active_scheduled_backup'];
             }
+            if ($continuation && isset($progress['handoff_attempts']) && empty($progress['retry_continuation'])) {
+                return ['status' => 'skipped', 'reason' => 'handoff_paused'];
+            }
+            $destination = $id === '' ? ScheduledTransferQueue::captureDestination()
+                : (string) ($progress['destination'] ?? ScheduledTransferQueue::UNBOUND);
             if ($id === '') {
-                $started = $this->backupManager->startProgressiveBackup([], 0, true, true);
+                $started = $this->backupManager->startProgressiveBackup([], 0, false, true);
                 $id = (string) ($started['backup_id'] ?? '');
                 if ($id === '' || ($started['status'] ?? '') !== 'running') {
                     $result = $this->normalizeResult($started);
-                } elseif (!update_option(self::PROGRESS_OPTION, ['backup_id' => $id, 'forced' => $force], false)) {
-                    throw new \RuntimeException('Could not save the scheduled database backup cursor.');
                 }
             }
             if (!isset($result)) {
-                $args = [self::CONTINUATION_ARG];
-                if (!wp_next_scheduled(self::HOOK, $args) && !wp_schedule_single_event(time() + self::CONTINUATION_DELAY, self::HOOK, $args)) {
-                    $this->safeLog('warning', 'backup.schedule_continuation_failed', ['backup_id' => $id]);
+                $cursor = ['backup_id' => $id, 'forced' => $force || !empty($progress['forced']), 'destination' => $destination];
+                if (!$checkpoint || $stored !== $checkpoint || ($force && empty($progress['forced']))) {
+                    if (!$this->saveProgress($cursor + $progress)) {
+                        return $this->checkpointPause($id);
+                    }
                 }
-                $result = $this->normalizeResult($this->backupManager->runProgressiveBackupBatch($id, 1000, 8));
-                if ($result['status'] === 'running') {
+                $args = [self::CONTINUATION_ARG];
+                $queued = SchedulerBridge::ensureContinuation(self::HOOK, $args, self::CONTINUATION_DELAY, true);
+                if (!$continuation && !empty($progress['backup_id']) && empty($progress['upload'])) {
+                    // Retry a storage pause once per normal schedule or explicit Run now.
+                    $this->backupManager->resumeProgressiveBackup($id);
+                }
+                $created = !empty($progress['upload'])
+                    ? $this->backupManager->retryScheduledUpload($id, $destination, (string) ($progress['archive_sha256'] ?? ''))
+                    : $this->backupManager->runProgressiveBackupBatch($id, 1000, 8, true);
+                if ($destination !== '' && ($created['status'] ?? '') === 'completed' && !isset($created['remote_status'])) {
+                    // A stopped worker must resume delivery of this archive, never a fresh dump.
+                    $created['archive_sha256'] = (string) hash_file('sha256', $created['path']);
+                    if (!$this->saveProgress($cursor + ['upload' => true, 'retry_continuation' => true, 'archive_sha256' => $created['archive_sha256']])) {
+                        return $this->checkpointPause($id);
+                    }
+                    $created = BackupStorageManager::fromWordPress()->deliverScheduled($id, $created, $destination);
+                }
+                $result = $this->normalizeResult($created);
+                if (!empty($created['busy']) || $result['status'] === 'running') {
+                    if (!$this->saveProgress($cursor + ['retry_continuation' => true])) {
+                        return $this->checkpointPause($id);
+                    }
+                    if (!empty($created['busy'])) {
+                        $result['status'] = 'paused';
+                        $result['paused_reason'] = $result['message'];
+                    }
+                    if (!$queued) {
+                        $result = SchedulerBridge::pausedContinuation($result);
+                        $this->safeLog('warning', 'backup.schedule_continuation_failed', ['backup_id' => $id]);
+                    }
                     $this->safeRecordRun($result, false);
                     return $result;
                 }
                 wp_clear_scheduled_hook(self::HOOK, $args);
-                if ($result['status'] !== 'paused') {
+                if ((($created['status'] ?? '') === 'completed' || !empty($created['transfer_blocked']))
+                    && !ScheduledTransferQueue::captured(self::HOOK, $id, $created)) {
+                    $attempts = $continuation && !empty($progress['upload'])
+                        ? max(0, (int) ($progress['handoff_attempts'] ?? 0)) + 1 : 0;
+                    $retry = empty($created['transfer_blocked']) && $attempts < self::HANDOFF_RETRIES;
+                    if ($this->saveProgress($cursor + [
+                        'upload' => true,
+                        'archive_sha256' => (string) ($created['archive_sha256'] ?? ''),
+                        'handoff_attempts' => $attempts,
+                        'retry_continuation' => $retry,
+                    ]) && $retry) {
+                        $scheduled = SchedulerBridge::ensureContinuation(self::HOOK, $args, self::CONTINUATION_DELAY * (1 << $attempts));
+                        return $this->checkpointPause($id, $scheduled);
+                    }
+                    return $this->checkpointPause($id);
+                }
+                if ($result['status'] === 'paused' && empty($created['remote_status'])) {
+                    if (!$this->saveProgress($cursor)) {
+                        return $this->checkpointPause($id);
+                    }
+                } else {
                     delete_option(self::PROGRESS_OPTION);
+                    if (get_option(self::PROGRESS_OPTION, []) !== [] || !$this->backupManager->clearScheduledCheckpoint()) {
+                        return $this->checkpointPause($id);
+                    }
+                    if (($created['retire_local'] ?? null) instanceof \Closure) {
+                        $created['retire_local']();
+                        $result['local_exists'] = is_file((string) ($created['path'] ?? ''));
+                    }
                 }
             }
-            $notified = $this->safeSendNotification($result);
-            $reportRequested = $this->reportRequested($result);
+            $reportRequested = false;
+            $notified = $this->safeSendNotification($result, $reportRequested);
             $this->safeRecordRun($result, $notified);
             if (!SchedulerBridge::controlsTask('core.backup.database')) {
                 $this->safeEnsureScheduled();
@@ -213,8 +341,8 @@ final class ScheduledBackupRunner
                 'warning_count' => 0,
                 'error' => $error->getMessage(),
             ];
-            $notified = $this->safeSendNotification($result);
-            $reportRequested = $this->reportRequested($result);
+            $reportRequested = false;
+            $notified = $this->safeSendNotification($result, $reportRequested);
             $this->safeRecordRun($result, $notified);
             $this->safeLog('warning', 'backup.scheduled_failed', [
                 'error' => $error->getMessage(),
@@ -233,10 +361,10 @@ final class ScheduledBackupRunner
     /**
      * @param array<string,mixed> $result
      */
-    private function safeSendNotification(array $result): bool
+    private function safeSendNotification(array $result, bool &$reportRequested): bool
     {
         try {
-            return $this->sendNotification($result);
+            return $this->sendNotification($result, $reportRequested);
         } catch (\Throwable $error) {
             $this->safeLog('warning', 'backup.notification_failed', ['error' => $error->getMessage()]);
 
@@ -247,11 +375,14 @@ final class ScheduledBackupRunner
     /**
      * @param array<string,mixed> $result
      */
-    private function safeRecordRun(array $result, bool $notified): void
+    private function safeRecordRun(array &$result, bool $notified): void
     {
         try {
-            $this->settings->recordRun($result, $notified);
+            if (!$this->settings->recordRun($result, $notified)) {
+                throw new \RuntimeException('WordPress could not confirm the run history write.');
+            }
         } catch (\Throwable $error) {
+            $result['history_save_failed'] = true;
             $this->safeLog('warning', 'backup.record_run_failed', ['error' => $error->getMessage()]);
         }
     }
@@ -296,6 +427,12 @@ final class ScheduledBackupRunner
         $createdStatus = (string) ($created['status'] ?? '');
         $status = in_array($createdStatus, ['running', 'paused'], true) ? $createdStatus : ($ok ? 'completed' : 'failed');
         $warningCount = max(0, (int) ($created['warning_count'] ?? $created['truncated_tables'] ?? 0));
+        $remote = (string) ($created['remote_status'] ?? '');
+        if (in_array($remote, ['failed', 'paused'], true)) {
+            $status = $remote;
+            $created['message'] = (string) ($created['storage_message'] ?? __('Google Drive upload could not be verified.', 'xerotact-shield-x-security'));
+            $created['warning_details'][] = $created['message'];
+        }
 
         return [
             'status' => $status,
@@ -305,12 +442,31 @@ final class ScheduledBackupRunner
             'size' => (int) ($created['size'] ?? 0),
             'duration_ms' => (int) ($created['duration_ms'] ?? 0),
             'warning_count' => $warningCount,
-            'truncated_tables' => max(0, (int) ($created['truncated_tables'] ?? $warningCount)),
+            'truncated_tables' => max(0, (int) ($created['truncated_tables'] ?? 0)),
+            'remote_status' => $remote,
+            'local_exists' => !empty($created['local_exists']),
             'warning_details' => $this->sanitizeWarningDetails((array) ($created['warning_details'] ?? [])),
             'error' => in_array($status, ['running', 'completed'], true) ? '' : (string) ($created['message'] ?? 'Database backup failed.'),
             'paused_reason' => $status === 'paused' ? (string) ($created['paused_reason'] ?? $created['message'] ?? '') : '',
             'message' => (string) ($created['message'] ?? ''),
         ];
+    }
+
+    private function saveProgress(array $state): bool
+    {
+        $local = $this->backupManager->saveScheduledCheckpoint($state);
+        $updated = update_option(self::PROGRESS_OPTION, $state, false);
+        return $local && \ShieldX\Core\RequestCache::confirmOptionWrite(self::PROGRESS_OPTION, $state, $updated);
+    }
+
+    private function checkpointPause(string $id, bool $scheduled = false): array
+    {
+        $message = $scheduled
+            ? __('Could not queue the database backup for delivery. An automatic retry is scheduled.', 'xerotact-shield-x-security')
+            : __('Could not save scheduled database progress. Check storage and use Run now to retry.', 'xerotact-shield-x-security');
+        $result = $this->normalizeResult(['status' => 'paused', 'backup_id' => $id, 'message' => $message]);
+        $this->safeRecordRun($result, false);
+        return $result;
     }
 
     private function acquireLock(): bool
@@ -391,20 +547,24 @@ final class ScheduledBackupRunner
     /**
      * @param array<string,mixed> $result
      */
-    private function sendNotification(array $result): bool
+    private function sendNotification(array $result, bool &$reportRequested = false): bool
     {
         if (!NotificationManager::notificationsAddonActive() || !function_exists('wp_mail')) {
             return false;
         }
 
         $failed = in_array((string) ($result['status'] ?? ''), ['failed', 'paused'], true);
-        $shouldSend = $this->reportRequested($result);
-
-        if (!$shouldSend || !NotificationManager::allowsImmediateMail($failed)) {
+        $stored = NotificationSettings::stored(ScheduledBackupSettings::OPTION_NAME);
+        if (!$stored) {
+            return false;
+        }
+        $settings = new ScheduledBackupSettings($stored);
+        $reportRequested = $this->reportRequested($result, $settings);
+        if (!$reportRequested || !NotificationManager::allowsImmediateMail($failed)) {
             return false;
         }
 
-        $recipients = $this->notificationRecipients();
+        $recipients = $settings->deliveryRecipients();
         if (empty($recipients)) {
             return false;
         }
@@ -414,38 +574,22 @@ final class ScheduledBackupRunner
         return NotificationMail::send(
             $recipients,
             $subject,
-            EmailTemplate::render($subject, $this->mailContent($result), 'SHIELD-X scheduled database backup report')
+            EmailTemplate::render($subject, $this->mailContent($result), 'SHIELD-X scheduled database backup report'),
+            $failed ? 'backup.scheduled_failed' : 'backup.scheduled_completed'
         );
     }
 
     /**
      * @param array<string,mixed> $result
      */
-    private function reportRequested(array $result): bool
+    private function reportRequested(array $result, ScheduledBackupSettings $settings): bool
     {
         $failed = in_array((string) ($result['status'] ?? ''), ['failed', 'paused'], true);
         $warningCount = (int) ($result['warning_count'] ?? 0);
 
-        return $this->settings->emailReportsEnabled()
-            || ($warningCount > 0 && $this->settings->alertOnWarning())
-            || ($failed && $this->settings->alertOnFailure());
-    }
-
-    /**
-     * @return array<int,string>
-     */
-    private function notificationRecipients(): array
-    {
-        $recipients = $this->settings->recipients();
-
-        if (!empty($recipients)) {
-            return $recipients;
-        }
-
-        $adminEmail = function_exists('get_option') ? (string) get_option('admin_email', '') : '';
-        $adminEmail = function_exists('sanitize_email') ? sanitize_email($adminEmail) : $adminEmail;
-
-        return filter_var($adminEmail, FILTER_VALIDATE_EMAIL) ? [$adminEmail] : [];
+        return $settings->emailReportsEnabled()
+            || ($warningCount > 0 && $settings->alertOnWarning())
+            || ($failed && $settings->alertOnFailure());
     }
 
     /**

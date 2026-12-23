@@ -53,12 +53,23 @@ final class ScanCommand
     private function status(bool $json): void
     {
         $scanner = LocalScanner::fromWordPress()->summary();
+        if (empty($scanner['available'])) {
+            $message = 'Scan storage is unavailable.';
+            if ($json) {
+                CommandOutput::writeJson(['command' => 'scan', 'subcommand' => 'status', 'ok' => false, 'error' => $message, 'scanner' => ['available' => false]]);
+                \WP_CLI::halt(1);
+                return;
+            }
+            \WP_CLI::error($message);
+            return;
+        }
         $last = isset($scanner['last_scan']) && is_array($scanner['last_scan']) ? $scanner['last_scan'] : [];
 
         if ($json) {
             CommandOutput::writeJson([
                 'command' => 'scan',
                 'subcommand' => 'status',
+                'ok' => true,
                 'scanner' => $scanner,
             ]);
             return;
@@ -78,7 +89,23 @@ final class ScanCommand
     {
         $type = isset($assocArgs['type']) ? (string) $assocArgs['type'] : (isset($args[1]) ? (string) $args[1] : ScheduledScanSettings::TYPE_FILE);
         $type = strtolower(trim($type));
-        $types = $type === 'all' ? ScheduledScanSettings::types() : [ScheduledScanSettings::sanitizeType($type)];
+        if ($type !== 'all' && !in_array($type, ScheduledScanSettings::types(), true)) {
+            \WP_CLI::error('Unknown scan type. Use file, database, vulnerability or all.');
+            return;
+        }
+        if (isset($assocArgs['scopes'])) {
+            $allowed = array_diff(array_merge(['all', 'content'], array_column(LocalScanner::fromWordPress()->availableScopes(false), 'id')), ['database']);
+            $requested = array_map('trim', explode(',', strtolower((string) $assocArgs['scopes'])));
+            if (!in_array($type, ['all', 'file'], true) || array_diff($requested, $allowed)) {
+                \WP_CLI::error('Invalid scan scope. Supply available file scan scopes or omit --scopes.');
+                return;
+            }
+        }
+        if (isset($assocArgs['depth']) && !in_array(strtolower(trim((string) $assocArgs['depth'])), ['quick', 'deep'], true)) {
+            \WP_CLI::error('Unknown database depth. Use quick or deep.');
+            return;
+        }
+        $types = $type === 'all' ? ScheduledScanSettings::types() : [$type];
         $results = [];
         $failedMessage = '';
 
@@ -89,10 +116,8 @@ final class ScanCommand
                 $this->printResult($scanType, $result);
             }
             if (in_array((string) ($result['status'] ?? ''), ['failed', 'paused', 'partial'], true)) {
-                $failedMessage = (string) ($result['error'] ?? 'Scan failed.');
-                if (!$json) {
-                    \WP_CLI::error($failedMessage);
-                }
+                $message = trim((string) ($result['error'] ?? ''));
+                $failedMessage = trim($failedMessage . ' ' . $scanType . ': ' . ($message !== '' ? $message : 'Scan did not complete.'));
             }
         }
 
@@ -109,6 +134,10 @@ final class ScanCommand
             return;
         }
 
+        if ($failedMessage !== '') {
+            \WP_CLI::error($failedMessage);
+            return;
+        }
         \WP_CLI::success('SHIELD-X scan run completed.');
     }
 
@@ -134,6 +163,12 @@ final class ScanCommand
         }
 
         $scanner = LocalScanner::fromWordPress();
+        if ($type === ScheduledScanSettings::TYPE_FILE) {
+            $scopes = $scanner->sanitizeFileScopes($scopes);
+            if (!$scopes) {
+                return ['status' => 'failed', 'error' => 'No file scopes are available.'];
+            }
+        }
         $depth = isset($assocArgs['depth']) && strtolower(trim((string) $assocArgs['depth'])) === 'deep' ? 'deep' : 'quick';
         if ($type === ScheduledScanSettings::TYPE_DATABASE && $depth === 'deep') {
             $job = $scanner->startProgressiveScan($maxFiles, ['database'], 'shield-x-scan', true, 'scan', 'deep');

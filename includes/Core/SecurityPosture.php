@@ -111,7 +111,7 @@ final class SecurityPosture
     {
         $display = strtolower((string) ini_get('display_errors'));
         $enabled = in_array($display, ['1', 'on', 'yes', 'true'], true)
-            || (defined('WP_DEBUG_DISPLAY') && WP_DEBUG_DISPLAY);
+            || (defined('WP_DEBUG') && WP_DEBUG && defined('WP_DEBUG_DISPLAY') && WP_DEBUG_DISPLAY);
 
         return $this->finding(
             'php_error_display',
@@ -187,9 +187,10 @@ final class SecurityPosture
             if (!is_object($user) || !$this->isPrivilegedUser($user)) {
                 continue;
             }
-            $lastLogin = (string) get_user_meta((int) $user->ID, LoginSecurity::META_LAST_LOGIN_AT, true);
-            $timestamp = $lastLogin !== '' ? strtotime($lastLogin) : false;
-            if ($timestamp === false) {
+            $lastLogin = get_user_meta((int) $user->ID, LoginSecurity::META_LAST_LOGIN_AT, true);
+            $timestamp = is_string($lastLogin) && preg_match('/^\d{4}-\d\d-\d\d(?:T\d\d:\d\d:\d\d(?:Z|[+-]\d\d:\d\d)| \d\d:\d\d:\d\d)$/D', $lastLogin)
+                && !date_parse($lastLogin)['warning_count'] ? strtotime($lastLogin[10] === ' ' ? $lastLogin . ' UTC' : $lastLogin) : false;
+            if ($timestamp === false || $timestamp > time()) {
                 $unknown++;
             } elseif ($timestamp < $cutoff) {
                 $stale++;
@@ -216,10 +217,16 @@ final class SecurityPosture
         }
 
         $activePlugins = function_exists('get_option') ? (array) get_option('active_plugins', []) : [];
-        $inactivePlugins = max(0, count(get_plugins()) - count($activePlugins));
+        if (function_exists('is_multisite') && is_multisite() && function_exists('get_site_option')) {
+            $activePlugins = array_merge($activePlugins, array_keys((array) get_site_option('active_sitewide_plugins', [])));
+        }
+        $inactivePlugins = count(array_diff_key(get_plugins(), array_flip(array_filter($activePlugins, 'is_string'))));
         $themes = (array) wp_get_themes();
-        $activeTheme = function_exists('get_stylesheet') ? (string) get_stylesheet() : '';
-        $inactiveThemes = max(0, count($themes) - ($activeTheme !== '' ? 1 : 0));
+        $activeThemes = [
+            function_exists('get_stylesheet') ? get_stylesheet() : '',
+            function_exists('get_template') ? get_template() : '',
+        ];
+        $inactiveThemes = count(array_diff_key($themes, array_flip(array_filter($activeThemes, 'is_string'))));
         $total = $inactivePlugins + $inactiveThemes;
 
         return $this->finding(
@@ -237,12 +244,7 @@ final class SecurityPosture
      */
     private function excessiveSessionsFinding(): array
     {
-        $users = 0;
-        foreach ($this->loginSecurity->sessionReview(250) as $entry) {
-            if ((int) ($entry['sessions'] ?? 0) > 5) {
-                $users++;
-            }
-        }
+        $users = $this->loginSecurity->excessiveSessionCount();
 
         return $this->finding(
             'excessive_sessions',

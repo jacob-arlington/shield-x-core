@@ -71,7 +71,7 @@ final class Plugin
     private const DATABASE_TABLES_CACHE_VERSION_OPTION = 'shieldx_audit_database_tables_cache_version';
     private const DATABASE_TABLES_CACHE_TTL_SECONDS = 3600;
     private const MAINTENANCE_LAST_RESULT_OPTION = 'shieldx_maintenance_last_result';
-    private const SCHEDULER_RECONCILE_TRANSIENT = 'shieldx_core_scheduler_reconcile';
+    public const SCHEDULER_RECONCILE_TRANSIENT = 'shieldx_core_scheduler_reconcile';
     private const SCHEDULER_RECONCILE_TTL_SECONDS = 3600;
     private const PLUGIN_FILESYSTEM_NOTICE_CACHE_TTL_SECONDS = 300;
 
@@ -404,6 +404,8 @@ final class Plugin
             add_action('admin_post_shieldx_upload_restore_point_google', [$adminPage, 'uploadRestorePointGoogle']);
             add_action('admin_post_shieldx_restore_restore_point', [$adminPage, 'restoreRestorePoint']);
             add_action('admin_post_shieldx_download_restore_handoff', [$adminPage, 'downloadRestoreHandoff']);
+            add_action('admin_post_shieldx_cancel_restore_upload', [$adminPage, 'cancelBlockedRestoreUpload']);
+            add_action('admin_post_shieldx_manage_transfer', [$adminPage, 'manageScheduledTransfer']);
             add_action('admin_post_shieldx_delete_restore_point', [$adminPage, 'deleteRestorePoint']);
             add_action('admin_post_shieldx_delete_restore_points_before', [$adminPage, 'deleteRestorePointsBefore']);
             add_action('admin_post_shieldx_create_database_backup', [$adminPage, 'createDatabaseBackup']);
@@ -449,6 +451,7 @@ final class Plugin
             add_action('admin_post_shieldx_confirm_2fa_reset', [$adminPage, 'confirmTwoFactorReset']);
         }
         add_action('rest_api_init', [new StatusController($this), 'register']);
+        add_action('admin_init', [\ShieldX\Maintenance\DatabaseRestoreMaintenance::class, 'removeExpired'], 0);
         add_action('admin_init', [$this, 'bootstrapAddonRequestHooks'], 0);
         add_action('admin_init', [$this, 'validateCurrentAdminSession'], 5);
         add_action('admin_init', [$this, 'registerPrivacyPolicyContent']);
@@ -456,17 +459,27 @@ final class Plugin
         add_filter('wp_privacy_personal_data_exporters', [$privacyManager, 'registerExporters']);
         add_filter('wp_privacy_personal_data_erasers', [$privacyManager, 'registerErasers']);
         add_action('init', [$this, 'protectLegacyAuditLogs']);
+        add_action('wp_set_password', [\ShieldX\Scanner\DatabaseScanner::class, 'recordPasswordRehash'], 10, 3);
         add_action('admin_notices', [$this, 'renderAuditLogProtectionNotice']);
         add_action('admin_notices', [$this, 'renderPluginFilesystemNotice']);
         add_action('admin_notices', [Activator::class, 'renderSetupNotice']);
         add_action('admin_notices', [$this, 'renderWafConfigurationNotice']);
         add_action('shieldx_hourly_maintenance', [SchedulerBridge::class, 'selfHeal'], 1);
+        add_action(SchedulerBridge::SELF_HEAL_ACTION, [ScheduledScanRunner::class, 'retryContinuation']);
+        add_action(SchedulerBridge::SELF_HEAL_ACTION, [ScheduledBackupRunner::class, 'retryContinuation']);
+        add_action(SchedulerBridge::SELF_HEAL_ACTION, [ScheduledRestorePointRunner::class, 'retryContinuation']);
         add_action('shieldx_hourly_maintenance', [$this, 'maintenance']);
         add_action('shieldx_temp_cleanup', [$this, 'runScheduledTempCleanup']);
         add_action('shieldx_settings_imported', [$this, 'clearStatusCache']);
         add_action('shieldx_settings_updated', [$this, 'clearStatusCache']);
         add_action('shieldx_settings_updated', [SchedulerBridge::class, 'refresh']);
-        add_action(ScheduledScanRunner::HOOK, [$this, 'runScheduledScan'], 10, 1);
+        add_filter('pre_reschedule_event', [ScheduledScanRunner::class, 'skipRetiredScan'], 10, 2);
+        add_action(ScheduledScanRunner::HOOK, [$this, 'runScheduledScan'], 10, 2);
+        add_action(ScheduledScanRunner::MANUAL_CONTINUATION, function (string $type, string $scanId): void {
+            if ($scanId !== '' && in_array($type, ScheduledScanSettings::types(), true)) {
+                $this->scheduledScanRunner()->run(true, $type, $scanId);
+            }
+        }, 10, 2);
         add_action(ScheduledBackupRunner::HOOK, [$this, 'runScheduledBackup']);
         add_action(ScheduledRestorePointRunner::HOOK, [$this, 'runScheduledRestorePoint']);
         add_action(\ShieldX\Maintenance\RemoteSettingsSave::HOOK, [\ShieldX\Maintenance\RemoteSettingsSave::class, 'run']);
@@ -593,6 +606,15 @@ final class Plugin
 
         if (strpos($action, 'shieldx_') !== 0) {
             return false;
+        }
+
+        // The connection broker has no WordPress session. Load its read-only proof handler
+        // only for a live challenge. The add-on checks the challenge again before answering.
+        if ($action === 'shieldx_cloudflare_oauth_verify' && $script === 'admin-post.php'
+            && isset($_SERVER['REQUEST_METHOD']) && sanitize_text_field(wp_unslash($_SERVER['REQUEST_METHOD'])) === 'GET') {
+            // phpcs:ignore WordPress.Security.NonceVerification.Recommended,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- The exact hex challenge is validated against its short-lived transient.
+            $probe = isset($_GET['probe']) && is_string($_GET['probe']) ? wp_unslash($_GET['probe']) : '';
+            return preg_match('/^[a-f0-9]{64}$/D', $probe) === 1 && (bool) get_transient('shieldx_cf_oauth_proof_' . $probe);
         }
 
         // Some server integrations normalize SCRIPT_NAME before WordPress
@@ -1347,6 +1369,7 @@ final class Plugin
         $payload = [
             'ok' => ($result['status'] ?? '') === 'completed',
             'status' => (string) ($result['status'] ?? 'unknown'),
+            'history_save_failed' => !empty($result['history_save_failed']),
             'scan_type' => $scanType,
             'reason' => (string) ($result['reason'] ?? ''),
             'scan_id' => (string) ($result['scan_id'] ?? ''),
@@ -1398,6 +1421,7 @@ final class Plugin
         $payload = [
             'ok' => ($result['status'] ?? '') === 'completed',
             'status' => (string) ($result['status'] ?? 'unknown'),
+            'history_save_failed' => !empty($result['history_save_failed']),
             'reason' => (string) ($result['reason'] ?? ''),
             'backup_id' => (string) ($result['backup_id'] ?? ''),
             'tables' => (int) ($result['tables'] ?? 0),
@@ -1448,6 +1472,7 @@ final class Plugin
         $payload = [
             'ok' => ($result['status'] ?? '') === 'completed',
             'status' => (string) ($result['status'] ?? 'unknown'),
+            'history_save_failed' => !empty($result['history_save_failed']),
             'reason' => (string) ($result['reason'] ?? ''),
             'restore_id' => (string) ($result['restore_id'] ?? ''),
             'files' => (int) ($result['files'] ?? 0),
@@ -1519,29 +1544,35 @@ final class Plugin
         exit;
     }
 
-    public function runScheduledScan(string $type = ScheduledScanSettings::TYPE_FILE): void
+    public function runScheduledScan(string $type = ScheduledScanSettings::TYPE_FILE, string $scanId = ''): void
     {
-        $this->scheduledScanRunner()->run(false, $type);
+        $this->scheduledScanRunner()->run(false, $type, $scanId);
     }
 
     public function runScheduledBackup(string $continuation = ''): void
     {
-        $this->scheduledBackupRunner()->run(false, $continuation === ScheduledBackupRunner::CONTINUATION_ARG);
+        $this->scheduledBackupRunner()->run(false, $continuation === ScheduledBackupRunner::CONTINUATION_ARG, $continuation === \ShieldX\Maintenance\ScheduledTransferQueue::ARG);
     }
 
     public function runScheduledRestorePoint(string $continuation = ''): void
     {
-        $this->scheduledRestorePointRunner()->run(false, $continuation === ScheduledRestorePointRunner::PROGRESS_CONTINUATION_ARG);
+        $this->scheduledRestorePointRunner()->run(false, $continuation === ScheduledRestorePointRunner::PROGRESS_CONTINUATION_ARG, $continuation === \ShieldX\Maintenance\ScheduledTransferQueue::ARG);
     }
 
     public function runScheduledTempCleanup(): void
     {
+        $this->temporaryCleanupResult();
+    }
+
+    private function temporaryCleanupResult(): array
+    {
         try {
-            LogRotator::fromWordPress()->cleanupTemporaryFiles(false);
+            return LogRotator::fromWordPress()->cleanupTemporaryFiles(false);
         } catch (\Throwable $error) {
             $this->logger()->warning('maintenance.temp_cleanup_failed', [
                 'error' => $this->safeExceptionMessage($error),
             ]);
+            return ['status' => 'failed'];
         }
     }
 
@@ -1556,23 +1587,26 @@ final class Plugin
             return;
         }
 
-        $this->clearCoreSchedulesWhenSchedulerInactive();
+        $ready = $this->clearCoreSchedulesWhenSchedulerInactive();
         Activator::scheduleCoreFallbacks();
-        $this->recordCoreScheduleReconcile();
+        if ($ready) {
+            $this->recordCoreScheduleReconcile();
+        } elseif (function_exists('delete_transient')) {
+            delete_transient(self::SCHEDULER_RECONCILE_TRANSIENT);
+        }
     }
 
-    public function clearCoreSchedulesWhenSchedulerInactive(): void
+    public function clearCoreSchedulesWhenSchedulerInactive(): bool
     {
-        if (SchedulerBridge::active()) {
-            return;
+        if (SchedulerBridge::active() || !function_exists('wp_clear_scheduled_hook')) {
+            return false;
         }
 
         ReputationFeed::clearScheduled();
-        if (function_exists('wp_clear_scheduled_hook')) {
-            ScheduledScanRunner::ensureScheduled($this->scanSettings());
-            wp_clear_scheduled_hook(ScheduledBackupRunner::HOOK, []);
-            wp_clear_scheduled_hook(ScheduledRestorePointRunner::HOOK, []);
-        }
+        $ready = ScheduledScanRunner::ensureScheduled($this->scanSettings());
+        wp_clear_scheduled_hook(ScheduledBackupRunner::HOOK, []);
+        wp_clear_scheduled_hook(ScheduledRestorePointRunner::HOOK, []);
+        return $ready;
     }
 
     private function coreScheduleReconcileRecentlyRan(): bool
@@ -1618,8 +1652,9 @@ final class Plugin
      */
     public function registerSchedulerTasks(array $tasks): array
     {
+        $scanSettings = ScheduledScanSettings::fromWordPress();
         foreach (ScheduledScanSettings::types() as $type) {
-            $section = $this->scanSettings()->section($type);
+            $section = $scanSettings->section($type);
             $tasks[] = [
                 'id' => 'core.scan.' . $type,
                 'module' => 'Malware/Virus',
@@ -1633,13 +1668,14 @@ final class Plugin
                 'custom_interval_minutes' => 60,
                 'last_run_at' => (string) ($section['last_run_at'] ?? ''),
                 'last_status' => (string) ($section['last_status'] ?? ''),
+                'scheduled_callback' => [$this, 'runScheduledScan'],
                 'save_callback' => [$this, 'saveSchedulerTask'],
                 'run_callback' => [$this, 'runSchedulerTask'],
                 'clear_callback' => [$this, 'clearSchedulerTask'],
             ];
         }
 
-        $backup = $this->backupSettings()->all();
+        $backup = ScheduledBackupSettings::fromWordPress()->all();
         $tasks[] = [
             'id' => 'core.backup.database',
             'module' => 'Backup',
@@ -1653,17 +1689,26 @@ final class Plugin
             'custom_interval_minutes' => 120,
             'last_run_at' => (string) ($backup['last_run_at'] ?? ''),
             'last_status' => (string) ($backup['last_status'] ?? ''),
+            'scheduled_callback' => [$this, 'runScheduledBackup'],
             'save_callback' => [$this, 'saveSchedulerTask'],
             'run_callback' => [$this, 'runSchedulerTask'],
             'clear_callback' => [$this, 'clearSchedulerTask'],
         ];
 
-        $restore = $this->restorePointScheduleSettings()->all();
+        $restore = ScheduledRestorePointSettings::fromWordPress()->all();
+        $restoreDescription = 'Creates a file restore point and optional database backup.';
+        if (($restore['last_status'] ?? '') === 'paused') {
+            // Only display known admin guidance, never a raw storage or provider error.
+            $notice = (string) ($restore['last_error'] ?? '');
+            $restoreDescription = in_array($notice, [ScheduledRestorePointRunner::checkpointNotice(true), ScheduledRestorePointRunner::checkpointNotice(false)], true)
+                ? $notice
+                : __('Check local storage, Drive connectivity and the upload list before resuming this restore point.', 'xerotact-shield-x-security');
+        }
         $tasks[] = [
             'id' => 'core.backup.restore_point',
             'module' => 'Backup',
             'label' => 'Restore point',
-            'description' => 'Creates a file restore point and optional database backup.',
+            'description' => $restoreDescription,
             'hook' => ScheduledRestorePointRunner::HOOK,
             'args' => [],
             'enabled' => !empty($restore['enabled']),
@@ -1672,6 +1717,7 @@ final class Plugin
             'custom_interval_minutes' => 120,
             'last_run_at' => (string) ($restore['last_run_at'] ?? ''),
             'last_status' => (string) ($restore['last_status'] ?? ''),
+            'scheduled_callback' => [$this, 'runScheduledRestorePoint'],
             'save_callback' => [$this, 'saveSchedulerTask'],
             'run_callback' => [$this, 'runSchedulerTask'],
             'clear_callback' => [$this, 'clearSchedulerTask'],
@@ -1739,7 +1785,7 @@ final class Plugin
     /**
      * @param array<string,mixed> $settings
      */
-    public function saveSchedulerTask(string $taskId, array $settings): void
+    public function saveSchedulerTask(string $taskId, array $settings): array
     {
         $enabled = !empty($settings['enabled']);
         $recurrence = $this->schedulerStandardRecurrence((string) ($settings['recurrence'] ?? ''));
@@ -1754,75 +1800,110 @@ final class Plugin
                 $section['recurrence'] = $recurrence;
             }
             $sections[$type] = $section;
-            $this->scanSettings()->save(['sections' => $sections]);
-            return;
-        }
-
-        if ($taskId === 'core.backup.database') {
+            $saved = $this->scanSettings()->save(['sections' => $sections]);
+        } elseif (in_array($taskId, ['core.backup.database', 'core.backup.restore_point'], true)) {
             $next = ['enabled' => $enabled];
             if ($recurrence !== '') {
                 $next['recurrence'] = $recurrence;
             }
-            $this->backupSettings()->save($next);
-            return;
+            $provider = $taskId === 'core.backup.database' ? $this->backupSettings() : $this->restorePointScheduleSettings();
+            $saved = $provider->save($next);
+        } else {
+            return [];
         }
 
-        if ($taskId === 'core.backup.restore_point') {
-            $next = ['enabled' => $enabled];
-            if ($recurrence !== '') {
-                $next['recurrence'] = $recurrence;
-            }
-            $this->restorePointScheduleSettings()->save($next);
-        }
+        return $saved ? ['ok' => true] : [
+            'ok' => false,
+            'message' => __('The schedule could not be saved. Reload the page and try again.', 'xerotact-shield-x-security'),
+        ];
     }
 
-    public function runSchedulerTask(string $taskId): void
+    public function runSchedulerTask(string $taskId): array
     {
         if (strpos($taskId, 'core.scan.') === 0) {
             $type = ScheduledScanSettings::sanitizeType(substr($taskId, strlen('core.scan.')));
-            $this->scheduledScanRunner()->run(true, $type);
-            return;
+            return self::schedulerRunResult($this->scheduledScanRunner()->run(true, $type));
         }
 
         if ($taskId === 'core.backup.database') {
-            $this->scheduledBackupRunner()->run(true);
-            return;
+            return self::schedulerRunResult($this->scheduledBackupRunner()->run(true));
         }
 
         if ($taskId === 'core.backup.restore_point') {
-            $this->scheduledRestorePointRunner()->run(true);
-            return;
+            return self::schedulerRunResult($this->scheduledRestorePointRunner()->run(true));
         }
 
         if ($taskId === 'core.waf.reputation_feed') {
-            ReputationFeed::runScheduled();
-            return;
+            return ReputationFeed::runNow();
+        } elseif ($taskId === 'core.cleanup.maintenance') {
+            return self::schedulerRunResult($this->maintenanceResult());
+        } elseif ($taskId === 'core.cleanup.temporary_files') {
+            $result = $this->temporaryCleanupResult();
+            if (!empty($result['truncated'])) {
+                return ['ok' => false, 'message' => __('Cleanup is incomplete. Check permissions and run again to continue.', 'xerotact-shield-x-security')];
+            }
+            return self::schedulerRunResult($result);
         }
 
-        if ($taskId === 'core.cleanup.maintenance') {
-            $this->maintenance();
-            return;
-        }
+        return [];
+    }
 
-        if ($taskId === 'core.cleanup.temporary_files') {
-            $this->runScheduledTempCleanup();
+    /** Return a short notice without exposing raw scanner or backup errors. */
+    private static function schedulerRunResult(array $result): array
+    {
+        $outcome = self::schedulerRunStatus($result);
+        if (!empty($result['history_save_failed'])) {
+            $outcome['ok'] = false;
+            $outcome['message'] .= ' ' . __('WordPress could not save the run history. The last displayed result may be out of date.', 'xerotact-shield-x-security');
+        }
+        return $outcome;
+    }
+
+    private static function schedulerRunStatus(array $result): array
+    {
+        $status = (string) ($result['status'] ?? '');
+        switch ($status) {
+            case 'completed':
+                return ['ok' => true, 'message' => __('Task completed.', 'xerotact-shield-x-security')];
+            case 'running':
+                return ['ok' => true, 'message' => __('Task is still in progress.', 'xerotact-shield-x-security')];
+            case 'skipped':
+                return ['ok' => false, 'message' => ($result['reason'] ?? '') === 'lock_active'
+                    ? __('Task skipped because another run is in progress.', 'xerotact-shield-x-security')
+                    : __('Task skipped. Check the task settings.', 'xerotact-shield-x-security')];
+            case 'paused':
+                if (in_array($result['reason'] ?? '', ['restore_handoff_retry', 'restore_progress_write_failed'], true)) {
+                    return ['ok' => false, 'message' => ScheduledRestorePointRunner::checkpointNotice($result['reason'] === 'restore_handoff_retry')];
+                }
+                if (($result['reason'] ?? '') === 'progress_write_failed') {
+                    return ['ok' => false, 'message' => __('WordPress could not save scan progress. Check database access and run the scan again.', 'xerotact-shield-x-security')];
+                }
+                if (($result['reason'] ?? '') === 'continuation_failed') {
+                    return ['ok' => false, 'message' => __('WordPress could not schedule the next batch. Check cron and use Run now to resume. Hourly maintenance will retry.', 'xerotact-shield-x-security')];
+                }
+                return ['ok' => false, 'message' => __('Task paused. Check the task details before resuming.', 'xerotact-shield-x-security')];
+            case 'completed_with_warnings':
+                return ['ok' => false, 'message' => __('Task completed with warnings. Check the task details.', 'xerotact-shield-x-security')];
+            case 'partial':
+                return ['ok' => false, 'message' => __('Task finished with partial results. Review the scan report.', 'xerotact-shield-x-security')];
+            default:
+                return ['ok' => false, 'message' => __('Task failed. Check the task details.', 'xerotact-shield-x-security')];
         }
     }
 
     public function clearSchedulerTask(string $taskId): void
     {
         if (strpos($taskId, 'core.scan.') === 0) {
-            ScheduledScanRunner::clearScheduled();
+            ScheduledScanRunner::clearScheduled(false);
             return;
         }
 
-        if ($taskId === 'core.backup.database') {
-            ScheduledBackupRunner::clearScheduled();
-            return;
-        }
-
-        if ($taskId === 'core.backup.restore_point') {
-            ScheduledRestorePointRunner::clearScheduled();
+        // Scheduler owns the recurring row. One-off capture and upload events belong to the worker.
+        if ($taskId === 'core.backup.database' || $taskId === 'core.backup.restore_point') {
+            $hook = $taskId === 'core.backup.database' ? ScheduledBackupRunner::HOOK : ScheduledRestorePointRunner::HOOK;
+            if (function_exists('wp_clear_scheduled_hook')) {
+                wp_clear_scheduled_hook($hook, []);
+            }
             return;
         }
 
@@ -2119,6 +2200,11 @@ final class Plugin
 
     public function maintenance(): void
     {
+        $this->maintenanceResult();
+    }
+
+    private function maintenanceResult(): array
+    {
         \ShieldX\Maintenance\CleanupReports::tick();
         $ranAt = gmdate('Y-m-d H:i:s \U\T\C');
 
@@ -2160,6 +2246,7 @@ final class Plugin
                 'error' => $this->safeExceptionMessage($error),
             ]);
         }
+        return $result;
     }
 
     public function validateCurrentAdminSession(): void
@@ -3749,9 +3836,18 @@ final class Plugin
         return strlen($text) > $limit ? substr($text, 0, max(0, $limit - 3)) . '...' : $text;
     }
 
-    /**
-     * @return array<string,mixed>
-     */
+    /** @param array<string,mixed> $schedule */
+    private static function scheduledScansReady(array $schedule): bool
+    {
+        foreach ($schedule['sections'] as $section) {
+            if (!empty($section['enabled']) && empty($section['next_run']) && empty($section['external_runner_enabled'])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** @return array<string,mixed> */
     private function scheduledScanSummary(bool $includeExternalToken = true): array
     {
         $settings = $this->scanSettings()->all();
@@ -4001,7 +4097,7 @@ final class Plugin
                 'lockdown_killswitch_path' => (string) ($lockdown['killswitch_path'] ?? ($this->storage()->baseDir() . '/lockdown/disable.json')),
                 'rate_limit_storage_ready' => $rateLimit['storage_ready'] ?? false,
                 'scanner_ready' => !empty($scanner['available']),
-                'scheduled_scan_ready' => empty($scanner['schedule']['enabled']) || !empty($scanner['schedule']['next_run']) || !empty($scanner['schedule']['external_runner_enabled']),
+                'scheduled_scan_ready' => self::scheduledScansReady($scanner['schedule']),
                 'compatibility_ready' => (($compatibilitySummary['missing'] ?? 0) === 0 && ($compatibilitySummary['module_missing'] ?? 0) === 0),
                 'login_secret_storage_ready' => !empty($loginSecurity['secret_storage']['ready']),
                 'login_security_ready' => empty($loginSecurity['enabled']) || empty($loginSecurity['two_factor_required_roles']) || ((int) ($loginSecurity['required_users_pending'] ?? 0) === 0),
@@ -4222,7 +4318,7 @@ final class Plugin
                 'lockdown_killswitch_path' => (string) ($lockdownSummary['killswitch_path'] ?? ($this->storage()->baseDir() . '/lockdown/disable.json')),
                 'rate_limit_storage_ready' => $rateLimitSummary['storage_ready'] ?? false,
                 'scanner_ready' => !empty($scannerSummary['available']),
-                'scheduled_scan_ready' => empty($scannerSummary['schedule']['enabled']) || !empty($scannerSummary['schedule']['next_run']) || !empty($scannerSummary['schedule']['external_runner_enabled']),
+                'scheduled_scan_ready' => self::scheduledScansReady($scannerSummary['schedule']),
                 'compatibility_ready' => (($compatibilitySummary['missing'] ?? 0) === 0 && ($compatibilitySummary['module_missing'] ?? 0) === 0),
                 'login_secret_storage_ready' => !empty($loginSecuritySummary['secret_storage']['ready']),
                 'login_security_ready' => empty($loginSecuritySummary['enabled']) || empty($loginSecuritySummary['two_factor_required_roles']) || ((int) ($loginSecuritySummary['required_users_pending'] ?? 0) === 0),

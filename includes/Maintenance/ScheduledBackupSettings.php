@@ -6,6 +6,7 @@ namespace ShieldX\Maintenance;
 
 defined('ABSPATH') || exit;
 
+use ShieldX\Core\ScheduledReportTime;
 use ShieldX\Core\RequestCache;
 use ShieldX\Support\ExternalRunnerToken;
 
@@ -15,8 +16,16 @@ final class ScheduledBackupSettings
     /** Zero is the unlimited compatibility value for older callers. */
     public const DEFAULT_MAX_ROWS_PER_TABLE = 0;
 
+    public const LAST_RUN_OPTION = 'shieldx_scheduled_backup_last_run';
+
     /** @var array<string,mixed> */
     private $settings;
+
+    /** @var array<string,mixed> */
+    private $lastRun = [];
+
+    /** @var bool */
+    private $persisted = false;
 
     /**
      * @param array<string,mixed> $settings
@@ -40,6 +49,17 @@ final class ScheduledBackupSettings
             update_option(self::OPTION_NAME, $instance->settings, false);
         }
 
+        $instance->persisted = true;
+        $run = function_exists('get_option') ? get_option(self::LAST_RUN_OPTION, []) : [];
+        if (is_array($run) && $run !== []) {
+            $instance->lastRun = self::normalizeRun(ScheduledTransferQueue::reconcileRun(ScheduledBackupRunner::HOOK, $run));
+        }
+        $instance->lastRun['last_report_sent_at'] = ScheduledReportTime::latest(
+            self::LAST_RUN_OPTION,
+            $instance->settings['last_report_sent_at'] ?? ''
+        );
+        RequestCache::rememberOption(self::class, self::LAST_RUN_OPTION, $instance);
+        RequestCache::rememberOption(self::class, self::LAST_RUN_OPTION . '_reported_at', $instance);
         RequestCache::rememberOption(self::class, self::OPTION_NAME, $instance);
 
         return $instance;
@@ -50,7 +70,7 @@ final class ScheduledBackupSettings
      */
     public function all(): array
     {
-        $settings = $this->settings;
+        $settings = $this->lastRun + $this->settings;
         $settings['external_token'] = $this->externalToken();
         $settings['external_url'] = $this->externalUrl();
 
@@ -120,42 +140,92 @@ final class ScheduledBackupSettings
         return (array) ($this->settings['recipients'] ?? []);
     }
 
+    /** @return array<int,string> */
+    public function deliveryRecipients(): array
+    {
+        $addresses = $this->settings['recipients'] ?? null;
+        // Only an intentionally empty list should use the site administrator.
+        return is_array($addresses) ? \ShieldX\Core\NotificationSettings::resolveRecipients($addresses) : [];
+    }
+
     /**
      * @param array<string,mixed> $settings
      */
-    public function save(array $settings): void
+    public static function validUpdate(array $settings): bool
     {
-        $this->settings = self::normalize(array_merge($this->settings, $settings));
+        if (array_key_exists('recipients', $settings) && !\ShieldX\Core\NotificationSettings::validRecipientList($settings['recipients'], true)) {
+            return false;
+        }
+        if (array_key_exists('recurrence', $settings) && (!is_string($settings['recurrence'])
+            || self::sanitizeRecurrence($settings['recurrence']) !== $settings['recurrence'])) {
+            return false;
+        }
+        foreach (['enabled', 'email_reports_enabled', 'external_runner_enabled', 'alert_on_failure', 'alert_on_warning'] as $field) {
+            if (array_key_exists($field, $settings) && !self::validAlertFlag($settings[$field])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public function save(array $settings): bool
+    {
+        if (!self::validUpdate($settings)) {
+            return false;
+        }
+        $current = $this->settings;
+        if ($this->persisted && function_exists('get_option')) {
+            $stored = get_option(self::OPTION_NAME, null);
+            if (!is_array($stored)) {
+                return false;
+            }
+            $current = $stored;
+        }
+        $next = self::normalize(array_merge($current, $settings));
 
         if (function_exists('update_option')) {
-            update_option(self::OPTION_NAME, $this->settings, false);
+            update_option(self::OPTION_NAME, $next, false);
+            if (get_option(self::OPTION_NAME) !== $next) {
+                RequestCache::forgetOption(self::OPTION_NAME);
+                return false;
+            }
         }
 
+        $this->persisted = function_exists('update_option');
+        $this->settings = $next;
         RequestCache::rememberOption(self::class, self::OPTION_NAME, $this);
+        return true;
     }
 
     /**
      * @param array<string,mixed> $result
      */
-    public function recordRun(array $result, bool $notified): void
+    public function recordRun(array $result, bool $notified): bool
     {
-        $this->settings = self::normalize(array_merge($this->settings, [
+        // A worker may finish after the administrator has changed the schedule.
+        $run = self::normalizeRun([
             'last_run_at' => self::now(),
-            'last_backup_id' => (string) ($result['backup_id'] ?? ''),
-            'last_status' => (string) ($result['status'] ?? 'unknown'),
-            'last_error' => (string) ($result['error'] ?? ''),
-            'last_report_sent_at' => $notified ? self::now() : (string) ($this->settings['last_report_sent_at'] ?? ''),
-            'last_rows_exported' => max(0, (int) ($result['rows_exported'] ?? 0)),
-            'last_tables' => max(0, (int) ($result['tables'] ?? 0)),
-            'last_size' => max(0, (int) ($result['size'] ?? 0)),
-            'last_warning_count' => max(0, (int) ($result['warning_count'] ?? 0)),
-        ]));
+            'last_backup_id' => is_string($result['backup_id'] ?? null) ? $result['backup_id'] : '',
+            'last_status' => is_string($result['status'] ?? null) ? $result['status'] : 'unknown',
+            'last_error' => is_string($result['error'] ?? null) ? $result['error'] : (isset($result['error']) ? 'Unreadable worker error.' : ''),
+            'last_report_sent_at' => $notified ? self::now()
+                : ScheduledReportTime::latest(self::LAST_RUN_OPTION, $this->lastRun['last_report_sent_at'] ?? $this->settings['last_report_sent_at'] ?? ''),
+            'last_rows_exported' => array_key_exists('rows_exported', $result) ? $result['rows_exported'] : 0,
+            'last_tables' => array_key_exists('tables', $result) ? $result['tables'] : 0,
+            'last_size' => array_key_exists('size', $result) ? $result['size'] : 0,
+            'last_warning_count' => array_key_exists('warning_count', $result) ? $result['warning_count'] : 0,
+        ]);
 
+        $markerSaved = !$notified || ScheduledReportTime::sent(self::LAST_RUN_OPTION, $run['last_report_sent_at']);
+        RequestCache::forget(self::class);
         if (function_exists('update_option')) {
-            update_option(self::OPTION_NAME, $this->settings, false);
+            $updated = update_option(self::LAST_RUN_OPTION, $run, false);
+            if (!RequestCache::confirmOptionWrite(self::LAST_RUN_OPTION, $run, $updated)) {
+                return false;
+            }
         }
-
-        RequestCache::rememberOption(self::class, self::OPTION_NAME, $this);
+        $this->lastRun = $run;
+        return $markerSaved;
     }
 
     /**
@@ -166,9 +236,12 @@ final class ScheduledBackupSettings
     {
         $externalToken = self::externalTokenStorage($settings);
 
+        $recurrence = array_key_exists('recurrence', $settings) ? $settings['recurrence'] : 'daily';
+        $validRecurrence = is_string($recurrence) && self::sanitizeRecurrence($recurrence) === $recurrence;
+
         return [
-            'enabled' => array_key_exists('enabled', $settings) ? self::toBool($settings['enabled']) : false,
-            'recurrence' => self::sanitizeRecurrence((string) ($settings['recurrence'] ?? 'daily')),
+            'enabled' => $validRecurrence && (array_key_exists('enabled', $settings) ? self::toBool($settings['enabled']) : false),
+            'recurrence' => $validRecurrence ? self::sanitizeRecurrence($recurrence) : 'daily',
             // New scheduled jobs always use complete table exports. Preserve
             // this field only so old integrations can still read/write it.
             'max_rows_per_table' => 0,
@@ -178,16 +251,29 @@ final class ScheduledBackupSettings
             'external_runner_enabled' => array_key_exists('external_runner_enabled', $settings) ? self::toBool($settings['external_runner_enabled']) : false,
             'external_token' => $externalToken['external_token'],
             'external_token_hash' => $externalToken['external_token_hash'],
-            'recipients' => self::cleanRecipients($settings['recipients'] ?? []),
+            'recipients' => array_key_exists('recipients', $settings) ? \ShieldX\Core\NotificationSettings::scheduledRecipients($settings['recipients']) : [],
+        ] + self::normalizeRun($settings);
+    }
+
+    private static function normalizeRun(array $settings): array
+    {
+        $counts = [];
+        foreach (['last_rows_exported', 'last_tables', 'last_size', 'last_warning_count'] as $field) {
+            $value = array_key_exists($field, $settings) ? $settings[$field] : 0;
+            $counts[$field] = (is_int($value) || is_string($value)) && ctype_digit((string) $value)
+                && (string) (int) $value === (string) $value ? (int) $value : null;
+        }
+        $settings = array_filter($settings, 'is_scalar');
+        return [
             'last_run_at' => self::cleanText((string) ($settings['last_run_at'] ?? '')),
             'last_backup_id' => self::cleanText((string) ($settings['last_backup_id'] ?? '')),
             'last_status' => self::cleanText((string) ($settings['last_status'] ?? '')),
             'last_error' => self::cleanText((string) ($settings['last_error'] ?? '')),
-            'last_report_sent_at' => self::cleanText((string) ($settings['last_report_sent_at'] ?? '')),
-            'last_rows_exported' => max(0, (int) ($settings['last_rows_exported'] ?? 0)),
-            'last_tables' => max(0, (int) ($settings['last_tables'] ?? 0)),
-            'last_size' => max(0, (int) ($settings['last_size'] ?? 0)),
-            'last_warning_count' => max(0, (int) ($settings['last_warning_count'] ?? 0)),
+            'last_report_sent_at' => self::cleanText(is_string($settings['last_report_sent_at'] ?? null) ? $settings['last_report_sent_at'] : ''),
+            'last_rows_exported' => $counts['last_rows_exported'],
+            'last_tables' => $counts['last_tables'],
+            'last_size' => $counts['last_size'],
+            'last_warning_count' => $counts['last_warning_count'],
         ];
     }
 
@@ -200,7 +286,13 @@ final class ScheduledBackupSettings
             return $value;
         }
 
-        return in_array(strtolower((string) $value), ['1', 'true', 'yes', 'on'], true);
+        return is_scalar($value) && in_array(strtolower(trim((string) $value)), ['1', 'true', 'yes', 'on'], true);
+    }
+
+    private static function validAlertFlag($value): bool
+    {
+        return is_scalar($value) && trim((string) $value) !== '' && filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) !== null
+            || $value === false;
     }
 
     private static function sanitizeRecurrence(string $recurrence): string
@@ -208,35 +300,6 @@ final class ScheduledBackupSettings
         return in_array($recurrence, ['hourly', 'twicedaily', 'daily', 'weekly'], true) ? $recurrence : 'daily';
     }
 
-    /**
-     * @param mixed $value
-     * @return array<int,string>
-     */
-    private static function cleanRecipients($value): array
-    {
-        if (is_string($value)) {
-            $value = preg_split('~[\r\n,;]+~', $value) ?: [];
-        }
-
-        if (!is_array($value)) {
-            return [];
-        }
-
-        $clean = [];
-
-        foreach ($value as $email) {
-            $email = trim((string) $email);
-            $sanitized = function_exists('sanitize_email') ? sanitize_email($email) : $email;
-
-            if ($sanitized !== '' && filter_var($sanitized, FILTER_VALIDATE_EMAIL)) {
-                $clean[$sanitized] = $sanitized;
-            }
-        }
-
-        ksort($clean);
-
-        return array_values($clean);
-    }
 
     private static function cleanText(string $value): string
     {
@@ -246,7 +309,13 @@ final class ScheduledBackupSettings
         $value = trim($value);
         $value = preg_replace('/[\x00-\x1F\x7F]+/', ' ', $value) ?: '';
 
-        return substr(trim($value), 0, 255);
+        $value = trim($value);
+        $limit = 255;
+        // Back up to the leading byte if the first excluded byte is a continuation.
+        while ($limit > 0 && isset($value[$limit]) && (ord($value[$limit]) & 0xc0) === 0x80) {
+            --$limit;
+        }
+        return substr($value, 0, $limit);
     }
 
     /**
@@ -256,8 +325,8 @@ final class ScheduledBackupSettings
     private static function externalTokenStorage(array $settings): array
     {
         return ExternalRunnerToken::storageValues(
-            (string) ($settings['external_token'] ?? ''),
-            (string) ($settings['external_token_hash'] ?? '')
+            is_string($settings['external_token'] ?? null) ? $settings['external_token'] : '',
+            is_string($settings['external_token_hash'] ?? null) ? $settings['external_token_hash'] : ''
         );
     }
 

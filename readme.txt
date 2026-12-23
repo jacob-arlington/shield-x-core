@@ -4,13 +4,15 @@ Tags: security, firewall, malware scanner, login security, hardening
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.0.257
+Stable tag: 2.7.12
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
-Shared-hosting security with WAF logging, opt-in enforcement, malware scanning, login protection, hardening, backups, and audit tools.
+Local-first WordPress security for shared hosting: PHP firewall, malware and vulnerability scans, 2FA, hardening, backups and restore points.
 
 == Description ==
+
+**SHIELD-X is a local-first WordPress security plugin built for shared hosting.** It combines a PHP firewall (WAF), malware and vulnerability scanning, two-factor login, hardening and database backups with restore points in one plugin. It needs no server access and no cloud account. SHIELD-X is made by [XEROTACT](https://xerotact.com/about/).
 
 SHIELD-X gives you a clearer way to protect your WordPress site without turning security into a server-admin job. From one workspace, you can see what is happening, spot what needs attention, and take practical next steps with confidence.
 
@@ -36,9 +38,20 @@ SHIELD-X is useful on its own. Optional SHIELD-X add-ons let you extend it as yo
 * **Scheduler** automates recurring SHIELD-X tasks with WordPress cron or system cron.
 * **Updates** delivers protected SHIELD-X and add-on updates inside WordPress.
 
+The add-ons are included in the paid SHIELD-X plans for one site: the [Annual plan](https://xerotact.com/product/shield-x-subscription/) or the one-time [Lifetime licence](https://xerotact.com/product/shield-x-lifetime/).
+
 = Your data stays with your site =
 
 SHIELD-X stores its security records locally by default. Optional services and add-ons are clearly disclosed and are used only when an administrator enables or uses the matching feature.
+
+= Guides and documentation =
+
+* [SHIELD-X setup guide](https://xerotact.com/shield-x-setup-guide/)
+* [WordPress security for shared hosting](https://xerotact.com/wordpress-security-for-shared-hosting/)
+* [How to clean a hacked WordPress site](https://xerotact.com/how-to-clean-a-hacked-wordpress-site/)
+* Features: [firewall (WAF)](https://xerotact.com/wordpress-firewall-waf/), [malware scanner](https://xerotact.com/wordpress-malware-scanner/), [vulnerability scanner](https://xerotact.com/wordpress-vulnerability-scanner/), [login security and 2FA](https://xerotact.com/wordpress-login-security-2fa/), [hardening and lockdown](https://xerotact.com/wordpress-hardening-lockdown/), [backups and restore points](https://xerotact.com/wordpress-backup-restore-points/)
+* Comparisons: [SHIELD-X vs Wordfence](https://xerotact.com/shield-x-vs-wordfence/), [SHIELD-X vs Solid Security](https://xerotact.com/shield-x-vs-solid-security/), [SHIELD-X vs Sucuri](https://xerotact.com/shield-x-vs-sucuri/)
+* [Full changelog](https://xerotact.com/shield-x-changelog/)
 
 == External services ==
 
@@ -48,7 +61,7 @@ Some optional scanner features can contact third-party services selected or trig
 
 * **WPVulnerability API**: The Vulnerability Scanner uses WPVulnerability by default when an administrator runs or schedules a vulnerability scan with feed refresh enabled. Requests are sent to `https://www.wpvulnerability.net/core/{version}/`, `https://www.wpvulnerability.net/plugin/{slug}/`, `https://www.wpvulnerability.net/theme/{slug}/`, and software endpoints such as `https://www.wpvulnerability.net/php/{version}/`, `https://www.wpvulnerability.net/apache/{version}/`, or `https://www.wpvulnerability.net/mysql/{version}/` when SHIELD-X can detect those local versions. These requests include the installed WordPress version, installed plugin/theme slugs, and detected runtime component versions in the URL path so SHIELD-X can fetch matching advisory records. No visitor logs, WAF events, database backups, restore points, or recovery tokens are sent. Service information: https://www.wpvulnerability.com/. Privacy information: https://www.wpvulnerability.com/privacy/.
 * **Custom JSON feed**: If the administrator enters a custom SHIELD-X advisory feed URL, SHIELD-X downloads JSON from that URL and caches it locally. The site owner is responsible for reviewing the custom feed provider's terms and privacy policy.
-* **Xerotact licensing**: If an administrator activates, checks, or deactivates a site license, SHIELD-X uses the Xerotact WC Key Manager API at `https://xerotact.com`. The exact request data is listed in the **Privacy** section below. Service information: https://wckeymanager.com/docs/licensing-api/. Xerotact terms: https://xerotact.com/terms/. Xerotact privacy policy: https://xerotact.com/privacy/.
+* **Xerotact licensing**: If an administrator activates, checks, or deactivates a site license, SHIELD-X uses the Xerotact WC Key Manager API at `https://xerotact.com`. The exact request data is listed in the **Privacy** section below. Service information: https://wckeymanager.com/docs/licensing-api/. Xerotact terms: https://xerotact.com/terms-conditions/. Xerotact privacy policy: https://xerotact.com/privacy-policy/.
 * **Cloudflare**: If an administrator connects the optional Cloudflare extension, SHIELD-X sends administrator-selected API requests to `https://api.cloudflare.com/client/v4/` using the administrator's restricted Cloudflare API token. Requests can read the selected zone's security settings and rules, and can write only the individually reviewed changes that the administrator applies. The encrypted token, selected-zone metadata, audit records, and encrypted rollback snapshots stay on the WordPress site. SHIELD-X does not send visitor profiler records, WAF logs, scanner findings, backups, restore points, or recovery tokens to Cloudflare. Service information: https://www.cloudflare.com/. Privacy information: https://www.cloudflare.com/privacypolicy/.
 * **Google Drive backup storage**: If an administrator enables Google Drive storage, SHIELD-X uses `https://oauth2.googleapis.com/` and `https://www.googleapis.com/drive/v3/` with the `drive.file` scope. The exact request data is listed in the **Privacy** section below. Each administrator supplies their own Google Cloud OAuth client; SHIELD-X does not bundle shared credentials. Service information: https://developers.google.com/drive/api/guides/about-sdk. Privacy information: https://policies.google.com/privacy.
 * **Optional reputation feed**: If the administrator enables Firewall reputation feeds and enters a public HTTPS JSON feed URL, SHIELD-X downloads cached IP, hostname, and user-agent block entries from that URL. Administrators can keep the feature disabled, refresh it manually, and add local allowlist exceptions to control false positives. The site owner is responsible for reviewing the custom feed provider's terms and privacy policy.
@@ -166,6 +179,14 @@ Yes. The scanner can download the matching official WordPress release archive fr
 
 Yes. SHIELD-X is designed for PHP-only shared hosting. Optional features such as filesystem lockdown depend on host permissions and PHP configuration.
 
+= What happens if a plugin update is interrupted? =
+
+On LiteSpeed, opening Plugins or Updates as an administrator prepares the WordPress .htaccess rules that let plugin updates finish after a browser disconnects. SHIELD-X checks both update routes with signed requests to your own site. These checks send no login cookies or plugin selections.
+
+WP Toolkit can give wp-admin separate rewrite rules. If the site confirms that disconnect protection is missing and both Toolkit asset restrictions are active, SHIELD-X tests a fallback and adds a marked block to wp-admin/.htaccess. It checks both restrictions and update routes again and rolls back its change if verification fails. Deactivation removes unchanged SHIELD-X blocks unless you keep hardening rules. If the host blocks the checks, keep the page open until updates finish.
+
+When a vendor declines an update or supplies no download, the SHIELD-X update dialog can continue to the next plugin with its normal backup settings. If the server never confirms the result, check the installed version and restore point before retrying. SHIELD-X leaves maintenance cleanup to WordPress to protect updates still in progress.
+
 = Can WP-CLI change hardening files? =
 
 Only with explicit confirmation. SHIELD-X hardening writes from WP-CLI require an administrator-gated command and `SHIELDX_CLI_CONFIRM=yes`, so direct `wp eval` calls cannot silently modify `wp-config.php` or `.htaccess`.
@@ -192,6 +213,79 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 6. Scheduler controlling recurring SHIELD-X security and maintenance tasks.
 
 == Changelog ==
+
+= 2.7.12 =
+
+* Restore full databases on busy sites and without primary keys, behind a short maintenance page. Improve multisite, large table and interrupted job safety.
+* Keep Google Drive backups moving after a removed folder, a full Drive, an expired sign-in or an outage. Restore points stay incremental and missing earlier points upload first.
+* Improve scanner accuracy for files, databases and known vulnerabilities, and refuse repairs that cannot be made safely.
+* Improve firewall, login protection, rate limits, licensing, scheduled tasks, visitor history and log handling.
+
+= 2.7.11 =
+
+* Retry verified LiteSpeed checks while WP Toolkit rules take effect. Keep backup authentication consistent across HTTPS and scheduled cron requests.
+
+= 2.7.10 =
+
+* Verify LiteSpeed disconnect protection on both plugin update routes and preserve WP Toolkit restrictions when wp-admin uses separate rewrite rules.
+
+= 2.7.9 =
+
+* Help WordPress finish plugin updates and exit maintenance mode after a browser disconnect on supported LiteSpeed hosts.
+* Show vendor errors and let administrators continue to the next plugin without skipping its backup.
+
+= 2.7.8 =
+
+* Retry brief backup lock conflicts during bulk plugin updates.
+
+= 2.7.7 =
+
+* Preserve current settings when concurrent edits or incomplete forms would overwrite them.
+* Improve recurring task recovery and validation of notification schedules.
+
+= 2.7.6 =
+
+* Prevent false webshell alerts when SHIELD-X scans its own admin and scanner files.
+* Preserve existing settings when importing incomplete scan schedules or saving concurrent login security changes.
+* Improve scheduled task retries, notification handling and advisory coverage reporting.
+
+= 2.7.5 =
+
+* Improve scheduled advisory coverage and reduce false malware alerts in plugin files, database content and protected logs.
+* Verify plugin files against the installed release and clear stale upgrade backup findings.
+* Improve recurring task timing and preserve backup and notification settings.
+
+= 2.7.4 =
+
+* Reduce HTTP 429 errors for WooCommerce shoppers sharing an IP address by counting cart and checkout refreshes separately during traffic bursts.
+
+= 2.7.3 =
+
+* Reduce intermittent firewall blocks on WooCommerce and YayCurrency requests when the server pauses a PHP worker during inspection.
+* Preserve scan schedules, backup retention and notification preferences when imported settings are incomplete.
+* Improve setup previews and handling of incomplete virtual patch records.
+
+= 2.7.2 =
+
+* Prevent a duplicate page request and browser warning when Human Challenge uses its built-in JavaScript solver.
+* Preserve newer schedule settings when saving older forms and improve backup retries and retention checks.
+* Improve scan and firewall counts, notification handling, setup previews and log exclusions.
+
+= 2.7.1 =
+
+* Choose whether to block XML-RPC, allow only verified Jetpack and WordPress.com requests, or allow all. Existing settings are preserved.
+* Prevent the firewall from flagging verified Jetpack callbacks as enumeration probes while keeping other firewall checks active.
+
+= 2.7.0 =
+
+* Improve Google Drive backup retries and check that uploads finish before reporting success.
+* Keep scheduled report times accurate and show incomplete scans and failed database checks more clearly.
+* Fix spacing in the plugin update dialog.
+
+= 2.1.0 =
+
+* Keep scheduled backups, restore points and scans in sync when settings change. Improve recovery after interrupted transfers and prevent duplicate notifications.
+* Preserve newer firewall and threat feed decisions when background jobs overlap.
 
 = 2.0.257 =
 
@@ -225,49 +319,63 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 
 * Keep disabled extensions off when Core updates first. Require a Scheduler update before disabling older versions to protect backups and restores in progress.
 
-= 2.0.249 =
-
-* Disabled extensions now stay off after a bundle update. Turning Scheduler off restores standalone Pulse and private update checks. Turning it back on reapplies saved intervals.
-
-= 2.0.248 =
-
-* Keep the next private update check on schedule when WP-Cron runs late. Scheduler now removes duplicate update checks.
-
-= 2.0.247 =
-
-* Keep Pulse checks on schedule after a delayed WP-Cron run. The private Scheduler add-on removes duplicate checks and preserves the next valid run.
-
-= 2.0.246 =
-
-* Preserve backup chains during cleanup and show which restore point needs attention when cleanup pauses. Flag interrupted setup restores for review before retrying.
-* Keep vulnerability findings open when advisory coverage is incomplete, and distinguish scanned files with long shared path prefixes.
-* Retry incomplete database upgrades and report database errors during personal data exports and erasures.
-* Retry failed notification digests without losing new arrivals, and preserve Pulse counters when multiple requests write at once.
-* Select the newest compatible plugin update and retry Recovery vault refreshes after an update.
-
-= 2.0.245 =
-
-* Preserve binary database values and stop incomplete backups when a database read fails.
-* Recover from interrupted file restores and roll back only the Cloudflare rule created by SHIELD-X.
-* Preserve scheduled jobs and external runner tokens, and report incomplete database scans.
-* Improve plugin update recovery, signed download renewal, and WordPress filesystem credential prompts.
-
-= 2.0.244 =
-
-* Speed up eligible plugin rollbacks by extracting the verified backup ZIP once and restoring files in larger batches.
-
-= 2.0.243 =
-
-* Restore ZIP-first and legacy grouped package backups across separate volumes, with recovery after interrupted file publication.
-* Extend ZIP-first backups to eligible theme updates and resume scheduled backups in batches.
-* Keep changed files pending when accepting a Shadow Copy review session.
-
-= 2.0.242 =
-
-* Save a complete plugin ZIP before eligible local updates and verify files in the background.
-* Scope multisite backups and protect legacy audit logs.
-
 == Upgrade Notice ==
+
+= 2.7.12 =
+
+Improves backup, restore and Google Drive reliability, scanner accuracy and firewall handling. Create a full backup before updating.
+
+= 2.7.11 =
+
+Improves LiteSpeed plugin update checks and keeps scheduled backups tied to your configured WordPress address.
+
+= 2.7.10 =
+
+Improve plugin update reliability on LiteSpeed sites with WP Toolkit. Open Plugins or Updates to run the automatic checks.
+
+= 2.7.9 =
+
+Keep plugin updates running after browser disconnects on supported hosts and continue a batch after a licence error.
+
+= 2.7.8 =
+
+Reduce interruptions during bulk plugin updates while keeping pre-update backups enabled.
+
+= 2.7.7 =
+
+Update to protect settings during concurrent edits and improve recurring task reliability.
+
+= 2.7.6 =
+
+Update to prevent scanner false positives and improve reliability when importing settings and scheduling scans.
+
+= 2.7.5 =
+
+Update for more reliable advisory scans, fewer false alerts and improved recurring task scheduling.
+
+= 2.7.4 =
+
+Update to reduce rate-limit errors when several WooCommerce customers use the same network.
+
+= 2.7.3 =
+
+Update to reduce intermittent firewall blocks during checkout and preserve existing preferences when importing incomplete settings.
+
+= 2.7.2 =
+
+Update for more reliable scheduled tasks, backup handling and reporting, and to avoid an extra page request from Human Challenge.
+
+= 2.7.1 =
+
+Choose trusted XML-RPC access to restore verified Jetpack and WordPress.com callbacks while blocking other clients.
+
+= 2.7.0 =
+
+Update for more reliable Google Drive backups, scan results and scheduled reports.
+
+= 2.1.0 =
+
+Update for more reliable scheduled jobs, backup transfers and restore points.
 
 = 2.0.257 =
 

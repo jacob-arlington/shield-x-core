@@ -91,13 +91,15 @@ final class UpdateTargetPlanner
     /** @return array{path:string,kind:string}|null */
     private function target(string $type, string $item): ?array
     {
+        $pluginEntry = null;
         if ($type === 'plugin') {
             if (preg_match('/\A([A-Za-z0-9_-][A-Za-z0-9._-]*\/)?[A-Za-z0-9_-][A-Za-z0-9._-]*\.php\z/iD', $item) !== 1) {
                 return null;
             }
             $parts = explode('/', $item);
             $relative = $parts[0];
-            $kind = count($parts) === 1 ? 'file' : 'directory';
+            $pluginEntry = $parts[1] ?? null;
+            $kind = $pluginEntry === null ? 'file' : 'directory';
             $root = $this->pluginRoot;
         } else {
             if (preg_match('/\A[A-Za-z0-9_-][A-Za-z0-9._-]*\z/D', $item) !== 1) {
@@ -126,8 +128,8 @@ final class UpdateTargetPlanner
         if (!is_string($resolved) || dirname($resolved) !== $resolvedRoot) {
             return null;
         }
-        if ($type === 'plugin' && count($parts) === 2) {
-            $pluginFile = $resolved . DIRECTORY_SEPARATOR . $parts[1];
+        if ($pluginEntry !== null) {
+            $pluginFile = $resolved . DIRECTORY_SEPARATOR . $pluginEntry;
             clearstatcache(true, $pluginFile);
             $resolvedPluginFile = realpath($pluginFile);
             if (is_link($pluginFile) || !is_file($pluginFile) || !is_string($resolvedPluginFile)

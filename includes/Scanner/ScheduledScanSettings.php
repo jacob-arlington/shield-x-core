@@ -6,6 +6,7 @@ namespace ShieldX\Scanner;
 
 defined('ABSPATH') || exit;
 
+use ShieldX\Core\ScheduledReportTime;
 use ShieldX\Core\RequestCache;
 use ShieldX\Security\AuditLogger;
 use ShieldX\Storage\FileStorage;
@@ -18,6 +19,7 @@ final class ScheduledScanSettings
     public const TYPE_DATABASE = 'database';
     public const TYPE_VULNERABILITY = 'vulnerability';
 
+    private const FILE_SCOPES = ['all', 'content', 'root', 'core-admin', 'core-includes', 'plugins', 'themes', 'uploads', 'mu-plugins', 'content-other'];
     private const TYPES = [self::TYPE_FILE, self::TYPE_DATABASE, self::TYPE_VULNERABILITY];
     private const RUN_FIELDS = ['last_run_at', 'last_scan_id', 'last_status', 'last_issues_found', 'last_error', 'last_report_sent_at'];
 
@@ -26,6 +28,8 @@ final class ScheduledScanSettings
 
     /** @var array<string,array<string,mixed>> */
     private $lastRuns = [];
+    private $persisted = false;
+
 
     /**
      * @param array<string,mixed> $settings
@@ -35,7 +39,7 @@ final class ScheduledScanSettings
         $this->settings = self::normalize($settings);
     }
 
-    public static function fromWordPress(): self
+    public static function fromWordPress(bool $migrate = true): self
     {
         $cached = RequestCache::get(self::class);
         if ($cached instanceof self) {
@@ -43,9 +47,11 @@ final class ScheduledScanSettings
         }
 
         $settings = function_exists('get_option') ? get_option(self::OPTION_NAME, []) : [];
-        $instance = new self(is_array($settings) ? $settings : []);
+        $instance = new self(is_array($settings) ? $settings : ['sections' => null]);
+        $instance->persisted = true;
 
-        if (function_exists('update_option') && (!is_array($settings) || $settings !== $instance->settings)) {
+        if ($migrate && function_exists('update_option') && $settings !== $instance->settings
+            && !array_filter(array_column($instance->settings['sections'], 'unreadable_section'))) {
             update_option(self::OPTION_NAME, $instance->settings, false);
         }
 
@@ -53,11 +59,24 @@ final class ScheduledScanSettings
             $key = 'shieldx_scheduled_scan_last_run_' . $type;
             $run = function_exists('get_option') ? get_option($key, []) : [];
             if (is_array($run)) {
-                $instance->lastRuns[$type] = array_intersect_key($run, array_flip(self::RUN_FIELDS));
+                $history = self::normalizeHistory($run);
+                if (isset($history['last_scan_id']) || isset($history['last_run_at'])) {
+                    $history += array_intersect_key(self::defaultSection($type, []), array_flip(self::RUN_FIELDS));
+                }
+                $instance->lastRuns[$type] = $history;
             }
-            RequestCache::rememberOption(self::class, $key, $instance);
+            $instance->lastRuns[$type]['last_report_sent_at'] = ScheduledReportTime::latest(
+                $key,
+                $instance->settings['sections'][$type]['last_report_sent_at'] ?? ''
+            );
+            if ($migrate) {
+                RequestCache::rememberOption(self::class, $key, $instance);
+                RequestCache::rememberOption(self::class, $key . '_reported_at', $instance);
+            }
         }
-        RequestCache::rememberOption(self::class, self::OPTION_NAME, $instance);
+        if ($migrate) {
+            RequestCache::rememberOption(self::class, self::OPTION_NAME, $instance);
+        }
 
         return $instance;
     }
@@ -227,23 +246,75 @@ final class ScheduledScanSettings
         return (array) ($this->section($type)['recipients'] ?? []);
     }
 
+    /** @return array<int,string> */
+    public function deliveryRecipients(string $type = self::TYPE_FILE): array
+    {
+        $addresses = $this->section($type)['recipients'] ?? null;
+        // Only an intentionally empty list should use the site administrator.
+        return is_array($addresses) ? \ShieldX\Core\NotificationSettings::resolveRecipients($addresses) : [];
+    }
+
     /**
      * @param array<string,mixed> $settings
      */
-    public function save(array $settings): void
+    public function save(array $settings): bool
     {
+        // The public flat fields mirror the file schedule. Explicit sections take precedence.
+        if (!array_key_exists('sections', $settings)) {
+            $settings = ['sections' => [self::TYPE_FILE => $settings]];
+        }
+        if (!is_array($settings['sections'])) {
+            return false;
+        }
+        foreach ($settings['sections'] as $type => $section) {
+            if (!in_array($type, self::TYPES, true) || !is_array($section) || !self::validSection($type, $section)) {
+                return false;
+            }
+        }
         $rotatedTypes = self::invalidExternalTokenTypes($settings);
-        $this->settings = self::normalize(self::mergeForSave($this->settings, $settings));
-
-        if (function_exists('update_option')) {
-            update_option(self::OPTION_NAME, $this->settings, false);
+        $current = $this->settings;
+        $stored = [];
+        if ($this->persisted && function_exists('get_option')) {
+            $stored = get_option(self::OPTION_NAME, null);
+            if (!is_array($stored)) {
+                return false;
+            }
+            $current = self::normalize($stored);
+        }
+        $next = self::normalize(self::mergeForSave($current, $settings));
+        if (isset($settings['sections'][self::TYPE_FILE]) && self::toBool($settings['sections'][self::TYPE_FILE]['enabled'] ?? false)
+            && !$next['sections'][self::TYPE_FILE]['enabled']) {
+            return false;
         }
 
+        $payload = $next;
+        foreach ($current['sections'] as $type => $previous) {
+            if (empty($previous['unreadable_section'])) {
+                continue;
+            }
+            if (!isset($settings['sections'][$type])) {
+                $payload['sections'][$type] = $stored['sections'][$type] ?? null;
+                $next['sections'][$type] = $previous;
+            } elseif ($type === self::TYPE_FILE && !isset($settings['sections'][$type]['scopes'])) {
+                return false;
+            }
+        }
+        if (function_exists('update_option')) {
+            update_option(self::OPTION_NAME, $payload, false);
+            if (get_option(self::OPTION_NAME) !== $payload) {
+                RequestCache::forgetOption(self::OPTION_NAME);
+                return false;
+            }
+            $this->persisted = true;
+        }
+
+        $this->settings = $next;
         RequestCache::rememberOption(self::class, self::OPTION_NAME, $this);
 
         if ($rotatedTypes !== []) {
             self::auditExternalTokenRotated($rotatedTypes);
         }
+        return true;
     }
 
     /**
@@ -255,6 +326,9 @@ final class ScheduledScanSettings
     {
         $merged = array_replace_recursive($current, $incoming);
 
+        if (isset($incoming['recipients']) && is_array($incoming['recipients'])) {
+            $merged['recipients'] = $incoming['recipients'];
+        }
         if (isset($incoming['scopes']) && is_array($incoming['scopes'])) {
             $merged['scopes'] = $incoming['scopes'];
         }
@@ -262,6 +336,9 @@ final class ScheduledScanSettings
         if (isset($incoming['sections']) && is_array($incoming['sections'])) {
             foreach (self::TYPES as $type) {
                 $section = $incoming['sections'][$type] ?? null;
+                if (is_array($section) && isset($section['recipients']) && is_array($section['recipients'])) {
+                    $merged['sections'][$type]['recipients'] = $section['recipients'];
+                }
                 if (is_array($section) && isset($section['scopes']) && is_array($section['scopes'])) {
                     $merged['sections'][$type]['scopes'] = $section['scopes'];
                 }
@@ -274,26 +351,50 @@ final class ScheduledScanSettings
     /**
      * @param array<string,mixed> $result
      */
-    public function recordRun(array $result, bool $notified, string $type = self::TYPE_FILE): void
+    public function recordRun(array $result, bool $notified, string $type = self::TYPE_FILE): bool
     {
-        $type = self::sanitizeType($type);
+        if (!in_array($type, self::TYPES, true)) {
+            return false;
+        }
         $section = $this->section($type);
+        $option = 'shieldx_scheduled_scan_last_run_' . $type;
         $run = [
             'last_run_at' => self::now(),
             'last_scan_id' => self::cleanText((string) ($result['scan_id'] ?? '')),
             'last_status' => self::cleanText((string) ($result['status'] ?? 'unknown')),
             'last_issues_found' => max(0, (int) ($result['issues_found'] ?? 0)),
             'last_error' => self::cleanText((string) ($result['error'] ?? '')),
-            'last_report_sent_at' => $notified ? self::now() : (string) ($section['last_report_sent_at'] ?? ''),
+            'last_report_sent_at' => $notified ? self::now()
+                : ScheduledReportTime::latest($option, $section['last_report_sent_at'] ?? ''),
         ];
 
         // A scan may finish after settings changed or a different scan finished.
         // Store only this section's run history, independently of its configuration.
+        $markerSaved = !$notified || ScheduledReportTime::sent($option, $run['last_report_sent_at']);
+        RequestCache::forget(self::class);
         if (function_exists('update_option')) {
-            update_option('shieldx_scheduled_scan_last_run_' . $type, $run, false);
+            $updated = update_option($option, $run, false);
+            if (!RequestCache::confirmOptionWrite($option, $run, $updated)) {
+                return false;
+            }
         }
         $this->lastRuns[$type] = $run;
-        RequestCache::forget(self::class);
+        return $markerSaved;
+    }
+
+    private static function normalizeHistory(array $run): array
+    {
+        $history = array_intersect_key($run, array_flip(self::RUN_FIELDS));
+        foreach ($history as $field => $value) {
+            if ($field === 'last_issues_found') {
+                $count = is_int($value) || (is_string($value) && ctype_digit($value))
+                    ? filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]) : false;
+                $history[$field] = $count === false ? null : $count;
+            } else {
+                $history[$field] = is_string($value) ? self::cleanText($value) : '';
+            }
+        }
+        return $history;
     }
 
     /**
@@ -303,6 +404,10 @@ final class ScheduledScanSettings
     private static function normalize(array $settings): array
     {
         $incomingSections = isset($settings['sections']) && is_array($settings['sections']) ? $settings['sections'] : [];
+        if (!array_key_exists('sections', $settings)) {
+            // Older flat options describe the file scan only.
+            $incomingSections[self::TYPE_FILE] = $settings;
+        }
         $sections = [];
 
         foreach (self::TYPES as $type) {
@@ -310,6 +415,14 @@ final class ScheduledScanSettings
                 ? $incomingSections[$type]
                 : [];
             $sections[$type] = self::normalizeSection($type, array_replace_recursive(self::defaultSection($type, []), $incoming));
+            if ((array_key_exists('sections', $settings) && !is_array($settings['sections']))
+                || (array_key_exists($type, $incomingSections) && !is_array($incomingSections[$type]))) {
+                $sections[$type]['unreadable_section'] = true;
+                $sections[$type]['enabled'] = false;
+                if ($type === self::TYPE_FILE) {
+                    $sections[$type]['scopes'] = null;
+                }
+            }
         }
 
         $file = $sections[self::TYPE_FILE];
@@ -327,30 +440,36 @@ final class ScheduledScanSettings
     {
         $type = self::sanitizeType($type);
         $externalToken = self::externalTokenStorage($settings);
+        $readableScopes = !array_key_exists('scopes', $settings) || is_array($settings['scopes']);
+        $rawScopes = $readableScopes ? ($settings['scopes'] ?? self::defaultScopes($type)) : [];
+        $scopes = self::cleanScopes($rawScopes);
+        // A broken selection must not expand to an unrestricted file scan.
+        if ($type === self::TYPE_FILE) {
+            // Retain recognizable selections from legacy records. New writes validate every entry.
+            $scopes = array_values(array_intersect($scopes, self::FILE_SCOPES));
+        }
+        $validScope = $readableScopes && (!$rawScopes || $scopes !== []);
+
+        $recurrence = array_key_exists('recurrence', $settings) ? $settings['recurrence'] : 'daily';
+        $validRecurrence = is_string($recurrence) && self::sanitizeRecurrence($recurrence) === $recurrence;
 
         return [
             'type' => $type,
-            'enabled' => array_key_exists('enabled', $settings) ? self::toBool($settings['enabled']) : false,
-            'recurrence' => self::sanitizeRecurrence((string) ($settings['recurrence'] ?? 'daily')),
-            'scopes' => self::cleanScopes((array) ($settings['scopes'] ?? self::defaultScopes($type))),
+            'enabled' => $validRecurrence && ($validScope && self::toBool($settings['enabled'] ?? false)),
+            'recurrence' => $validRecurrence ? self::sanitizeRecurrence($recurrence) : 'daily',
+            'scopes' => $type === self::TYPE_DATABASE ? self::defaultScopes($type) : ($type === self::TYPE_FILE && !$validScope ? null : $scopes),
             // Legacy max_files is accepted during migration but is ignored by
             // new jobs. Zero is the durable representation of unlimited work.
             'max_files' => 0,
-            'database_depth' => (string) ($settings['database_depth'] ?? '') === 'deep' ? 'deep' : 'quick',
+            'database_depth' => ($settings['database_depth'] ?? '') === 'deep' ? 'deep' : 'quick',
             'email_reports_enabled' => array_key_exists('email_reports_enabled', $settings) ? self::toBool($settings['email_reports_enabled']) : false,
             'alert_on_issues' => array_key_exists('alert_on_issues', $settings) ? self::toBool($settings['alert_on_issues']) : true,
             'alert_on_failure' => array_key_exists('alert_on_failure', $settings) ? self::toBool($settings['alert_on_failure']) : true,
             'external_runner_enabled' => array_key_exists('external_runner_enabled', $settings) ? self::toBool($settings['external_runner_enabled']) : false,
             'external_token' => $externalToken['external_token'],
             'external_token_hash' => $externalToken['external_token_hash'],
-            'recipients' => self::cleanRecipients($settings['recipients'] ?? []),
-            'last_run_at' => self::cleanText((string) ($settings['last_run_at'] ?? '')),
-            'last_scan_id' => self::cleanText((string) ($settings['last_scan_id'] ?? '')),
-            'last_status' => self::cleanText((string) ($settings['last_status'] ?? '')),
-            'last_issues_found' => max(0, (int) ($settings['last_issues_found'] ?? 0)),
-            'last_error' => self::cleanText((string) ($settings['last_error'] ?? '')),
-            'last_report_sent_at' => self::cleanText((string) ($settings['last_report_sent_at'] ?? '')),
-        ];
+            'recipients' => array_key_exists('recipients', $settings) ? \ShieldX\Core\NotificationSettings::scheduledRecipients($settings['recipients']) : [],
+        ] + self::normalizeHistory($settings);
     }
 
     /**
@@ -408,7 +527,51 @@ final class ScheduledScanSettings
             return $value;
         }
 
-        return in_array(strtolower((string) $value), ['1', 'true', 'yes', 'on'], true);
+        return is_scalar($value) && in_array(strtolower(trim((string) $value)), ['1', 'true', 'yes', 'on'], true);
+    }
+
+    private static function validAlertFlag($value): bool
+    {
+        return is_scalar($value) && trim((string) $value) !== '' && filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) !== null
+            || $value === false;
+    }
+
+    public static function validSection(string $type, array $section): bool
+    {
+        if (array_key_exists('recipients', $section) && !\ShieldX\Core\NotificationSettings::validRecipientList($section['recipients'], true)) {
+            return false;
+        }
+        if (array_key_exists('recurrence', $section) && (!is_string($section['recurrence'])
+            || self::sanitizeRecurrence($section['recurrence']) !== $section['recurrence'])) {
+            return false;
+        }
+        foreach (['enabled', 'email_reports_enabled', 'external_runner_enabled', 'alert_on_failure', 'alert_on_issues'] as $field) {
+            if (array_key_exists($field, $section) && !self::validAlertFlag($section[$field])) {
+                return false;
+            }
+        }
+        if (array_key_exists('database_depth', $section) && !in_array($section['database_depth'], ['quick', 'deep'], true)) {
+            return false;
+        }
+        if (!array_key_exists('scopes', $section)) {
+            return true;
+        }
+        $scopes = $section['scopes'];
+        return is_array($scopes) && self::validScopes($type, $scopes, self::cleanScopes($scopes));
+    }
+
+    private static function validScopes(string $type, array $raw, array $clean): bool
+    {
+        if (!$raw || $type !== self::TYPE_FILE) {
+            return !$raw || $clean !== [];
+        }
+        // An empty list means all files. Do not discard unknown members of an explicit selection.
+        foreach ($raw as $scope) {
+            if (!is_string($scope) || !in_array(strtolower(trim($scope)), self::FILE_SCOPES, true)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static function sanitizeRecurrence(string $recurrence): string
@@ -425,10 +588,11 @@ final class ScheduledScanSettings
         $clean = [];
 
         foreach ($scopes as $scope) {
-            $scope = strtolower(trim((string) $scope));
-            $scope = preg_replace('~[^a-z0-9_-]+~', '', $scope) ?: '';
-
-            if ($scope !== '') {
+            if (!is_string($scope)) {
+                continue;
+            }
+            $scope = strtolower(trim($scope));
+            if (preg_match('~^[a-z0-9_-]+$~D', $scope)) {
                 $clean[$scope] = $scope;
             }
         }
@@ -438,35 +602,7 @@ final class ScheduledScanSettings
         return array_values($clean);
     }
 
-    /**
-     * @param mixed $value
-     * @return array<int,string>
-     */
-    private static function cleanRecipients($value): array
-    {
-        if (is_string($value)) {
-            $value = preg_split('~[\r\n,;]+~', $value) ?: [];
-        }
 
-        if (!is_array($value)) {
-            return [];
-        }
-
-        $clean = [];
-
-        foreach ($value as $email) {
-            $email = trim((string) $email);
-            $sanitized = function_exists('sanitize_email') ? sanitize_email($email) : $email;
-
-            if ($sanitized !== '' && filter_var($sanitized, FILTER_VALIDATE_EMAIL)) {
-                $clean[$sanitized] = $sanitized;
-            }
-        }
-
-        ksort($clean);
-
-        return array_values($clean);
-    }
 
     private static function cleanText(string $value): string
     {
@@ -476,7 +612,13 @@ final class ScheduledScanSettings
         $value = trim($value);
         $value = preg_replace('/[\x00-\x1F\x7F]+/', ' ', $value) ?: '';
 
-        return substr(trim($value), 0, 255);
+        $value = trim($value);
+        $limit = 255;
+        // Back up to the leading byte if the first excluded byte is a continuation.
+        while ($limit > 0 && isset($value[$limit]) && (ord($value[$limit]) & 0xc0) === 0x80) {
+            --$limit;
+        }
+        return substr($value, 0, $limit);
     }
 
     /**

@@ -84,7 +84,7 @@ final class PluginFileVerifier
         foreach ($installed as $plugin) {
             $slug = (string) ($plugin['slug'] ?? '');
             $version = (string) ($plugin['version'] ?? '');
-            $entry = isset($prepared[$slug]) && is_array($prepared[$slug]) ? $prepared[$slug] : [];
+            $entry = $this->recordFor($prepared, $plugin);
             if ($slug !== '' && $version !== '' && (string) ($entry['version'] ?? '') === $version && !empty($entry['hashes']) && is_array($entry['hashes'])) {
                 $preparedCurrent++;
                 $hashCount += count($entry['hashes']);
@@ -109,7 +109,7 @@ final class PluginFileVerifier
      */
     public function provenanceEntries(): array
     {
-        $installed = $this->installedPlugins();
+        $installed = $this->installedPlugins(true);
         $state = $this->readState();
         $prepared = isset($state['plugins']) && is_array($state['plugins']) ? $state['plugins'] : [];
         $entries = [];
@@ -117,14 +117,14 @@ final class PluginFileVerifier
         foreach ($installed as $plugin) {
             $slug = (string) ($plugin['slug'] ?? '');
             $version = (string) ($plugin['version'] ?? '');
-            if ($slug === '' || $version === '') {
+            if ($slug === '') {
                 continue;
             }
 
-            $trusted = isset($prepared[$slug]) && is_array($prepared[$slug]) ? $prepared[$slug] : [];
+            $trusted = $this->recordFor($prepared, $plugin);
             $source = (string) ($trusted['source'] ?? '');
             $status = 'unverified';
-            if ((string) ($trusted['version'] ?? '') === $version) {
+            if ($version !== '' && (string) ($trusted['version'] ?? '') === $version) {
                 if ($source === 'wordpress.org') {
                     $status = 'wordpress_org';
                 } elseif ($source === 'manual_upload') {
@@ -188,11 +188,13 @@ final class PluginFileVerifier
         }
 
         $versions = [];
+        $records = [];
         foreach ($installed as $plugin) {
             $slug = (string) ($plugin['slug'] ?? '');
             $version = (string) ($plugin['version'] ?? '');
             if ($slug !== '' && $version !== '') {
                 $versions[$slug] = $version;
+                $records[$slug] = $this->recordFor($prepared, $plugin);
             }
         }
 
@@ -208,7 +210,7 @@ final class PluginFileVerifier
                 continue;
             }
 
-            $entry = isset($prepared[$slug]) && is_array($prepared[$slug]) ? $prepared[$slug] : [];
+            $entry = $records[$slug];
             if ($this->isCurrentHashBaseline($entry, $version)) {
                 unset($errors[$slug]);
             }
@@ -329,7 +331,7 @@ final class PluginFileVerifier
                 continue;
             }
 
-            $existing = isset($prepared[$slug]) && is_array($prepared[$slug]) ? $prepared[$slug] : [];
+            $existing = $this->recordFor($prepared, $plugin);
             if ($this->isCurrentExplicitTrustEntry($existing, $version)) {
                 $skipped++;
                 continue;
@@ -498,7 +500,7 @@ final class PluginFileVerifier
             $state['plugins'] = [];
         }
 
-        $existing = isset($state['plugins'][$slug]) && is_array($state['plugins'][$slug]) ? $state['plugins'][$slug] : [];
+        $existing = $this->recordFor($state['plugins'], $plugin);
         $this->storage->ensure();
         $this->makeDirectory($this->cacheDirectory());
 
@@ -541,22 +543,20 @@ final class PluginFileVerifier
             'hashes' => $hashes,
         ];
 
-        $state = $this->updateState(function (array $state) use ($slug, $version, $entry): array {
+        $state = $this->updateState(function (array $state) use ($slug, $version, $entry, $plugin): array {
             if (!isset($state['plugins']) || !is_array($state['plugins'])) {
                 $state['plugins'] = [];
             }
 
-            $existing = isset($state['plugins'][$slug]) && is_array($state['plugins'][$slug])
-                ? $state['plugins'][$slug]
-                : [];
+            $existing = $this->recordFor($state['plugins'], $plugin);
             if (!$this->isCurrentExplicitTrustEntry($existing, $version)) {
-                $state['plugins'][$slug] = $entry;
+                $state['plugins'] = $this->withRecord($state['plugins'], $slug, $entry);
             }
 
             return $state;
         });
 
-        return $state['plugins'][$slug];
+        return $this->recordFor($state['plugins'], $plugin);
     }
 
     /**
@@ -635,7 +635,7 @@ final class PluginFileVerifier
                 $state['plugins'] = [];
             }
 
-            $state['plugins'][$slug] = $entry;
+            $state['plugins'] = $this->withRecord($state['plugins'], $slug, $entry);
             if (isset($state['last_result']) && is_array($state['last_result'])) {
                 if (isset($state['last_result']['errors']) && is_array($state['last_result']['errors'])) {
                     unset($state['last_result']['errors'][$slug]);
@@ -699,6 +699,12 @@ final class PluginFileVerifier
             'hashes' => $hashes,
         ];
 
+        foreach ($this->readTrustedInstalledEntries() as $key => $previous) {
+            if ($key !== $slug && $previous['slug'] !== $key) {
+                // An earlier release stored this approval under a key that two plugins shared.
+                $this->writeTrustedInstalledEntry(array_replace($previous, ['slug' => $key]));
+            }
+        }
         $this->writeTrustedInstalledEntry($entry);
         $this->stateCache = null;
 
@@ -732,7 +738,7 @@ final class PluginFileVerifier
         if ($plugin === null) {
             return 'unexpected';
         }
-        $entry = $this->readState()['plugins'][$plugin['slug']] ?? [];
+        $entry = $this->recordFor((array) ($this->readState()['plugins'] ?? []), $plugin);
         if (($entry['source'] ?? '') !== 'wordpress.org' || ($entry['version'] ?? '') !== $plugin['version']
             || empty($entry['hashes']) || !is_array($entry['hashes'])) {
             return 'unverified';
@@ -750,7 +756,10 @@ final class PluginFileVerifier
     public function isOfficialPluginMatch(string $path, string $localHash = '', bool $requireWordPressOrg = false): bool
     {
         $path = $this->sanitizeRelativePath($path);
-        if (!$this->isPluginPath($path)) {
+        // Read-only verification is separate from self-repair eligibility.
+        if (strpos($path, 'wp-content/plugins/xerotact-shield-x-security/') === 0) {
+            $requireWordPressOrg = true;
+        } elseif (!$this->isPluginPath($path)) {
             return false;
         }
 
@@ -773,7 +782,7 @@ final class PluginFileVerifier
 
         $state = $this->readState();
         $plugins = isset($state['plugins']) && is_array($state['plugins']) ? $state['plugins'] : [];
-        $entry = isset($plugins[$slug]) && is_array($plugins[$slug]) ? $plugins[$slug] : [];
+        $entry = $this->recordFor($plugins, $plugin);
         if ($requireWordPressOrg && ($entry['source'] ?? '') !== 'wordpress.org') {
             return false;
         }
@@ -803,7 +812,7 @@ final class PluginFileVerifier
         if ($eligible && $slug !== '' && $version !== '') {
             $state = $this->readState();
             $plugins = isset($state['plugins']) && is_array($state['plugins']) ? $state['plugins'] : [];
-            $entry = isset($plugins[$slug]) && is_array($plugins[$slug]) ? $plugins[$slug] : [];
+            $entry = $this->recordFor($plugins, $plugin);
 
             if ((string) ($entry['version'] ?? '') !== $version || empty($entry['hashes']) || !is_array($entry['hashes'])) {
                 $entry = $this->preparePlugin($slug, false);
@@ -882,7 +891,7 @@ final class PluginFileVerifier
     /**
      * @return array<int,array<string,mixed>>
      */
-    private function installedPlugins(): array
+    private function installedPlugins(bool $includeVersionless = false): array
     {
         if ($this->installedPluginProvider !== null) {
             try {
@@ -916,14 +925,16 @@ final class PluginFileVerifier
 
         foreach ($rawPlugins as $pluginFile => $data) {
             $pluginFile = ScanRuleEngine::normalizePath((string) $pluginFile);
-            if ($pluginFile === '' || (defined('SHIELDX_PLUGIN_BASENAME') && $pluginFile === (string) SHIELDX_PLUGIN_BASENAME)) {
+            // Include SHIELD-X itself in package verification. Its rule definitions
+            // contain signatures and need the same exact hash checks as other files.
+            if ($pluginFile === '') {
                 continue;
             }
 
             $data = is_array($data) ? $data : [];
             $slug = $this->detectWordPressOrgSlug($pluginFile, $data);
             $version = trim((string) ($data['Version'] ?? ''));
-            if ($slug === '' || $version === '') {
+            if ($slug === '' || (!$includeVersionless && $version === '')) {
                 continue;
             }
 
@@ -939,12 +950,100 @@ final class PluginFileVerifier
                 'plugin_uri' => (string) ($data['PluginURI'] ?? ''),
             ];
         }
+        $plugins = $this->withUniqueSlugs($plugins);
 
         usort($plugins, static function (array $left, array $right): int {
             return strcmp((string) ($left['name'] ?? ''), (string) ($right['name'] ?? ''));
         });
 
         return $plugins;
+    }
+
+    /**
+     * Two plugins can name the same WordPress.org page, for example a premium
+     * edition that links to the free one. The plugin in the matching folder keeps
+     * the slug. Any other plugin gets a key from its own folder or file.
+     *
+     * @param array<int,array<string,mixed>> $plugins
+     * @return array<int,array<string,mixed>>
+     */
+    private function withUniqueSlugs(array $plugins): array
+    {
+        $own = function (array $plugin): string {
+            return $this->sanitizeSlug($plugin['install_dir'] !== '' ? basename($plugin['install_dir']) : pathinfo($plugin['plugin_file'], PATHINFO_FILENAME));
+        };
+        $owners = [];
+        foreach ([true, false] as $matchingFolder) {
+            foreach ($plugins as $index => $plugin) {
+                if (!isset($owners[$plugin['slug']]) && (!$matchingFolder || $plugin['slug'] === $own($plugin))) {
+                    $owners[$plugin['slug']] = $index;
+                }
+            }
+        }
+        foreach ($plugins as $index => $plugin) {
+            if ($owners[$plugin['slug']] === $index) {
+                continue;
+            }
+            $key = $own($plugin);
+            if ($key === '' || isset($owners[$key])) {
+                $key = $this->sanitizeSlug(str_replace('/', '-', (string) preg_replace('~\.php$~i', '', $plugin['plugin_file'])));
+            }
+            for ($base = $key, $copy = 2; $key === '' || isset($owners[$key]); ++$copy) {
+                $key = $base . '-' . $copy;
+            }
+            $owners[$key] = $index;
+            $plugins[$index]['slug'] = $key;
+        }
+
+        return $plugins;
+    }
+
+    /**
+     * Find the record made for this plugin file. A record that names another
+     * plugin file is never used, even when both had the same key.
+     *
+     * @param array<string,mixed> $records
+     * @param array<string,mixed> $plugin
+     * @return array<string,mixed>
+     */
+    private function recordFor(array $records, array $plugin): array
+    {
+        $file = (string) ($plugin['plugin_file'] ?? '');
+        $record = $records[(string) ($plugin['slug'] ?? '')] ?? null;
+        if (is_array($record) && in_array((string) ($record['plugin_file'] ?? ''), ['', $file], true)) {
+            return $record;
+        }
+        foreach ($records as $record) {
+            if (is_array($record) && $file !== '' && (string) ($record['plugin_file'] ?? '') === $file) {
+                return $record;
+            }
+        }
+
+        return [];
+    }
+
+    /**
+     * Store a record without losing one that an earlier release kept under the
+     * same key for another installed plugin.
+     *
+     * @param array<string,mixed> $records
+     * @param array<string,mixed> $entry
+     * @return array<string,mixed>
+     */
+    private function withRecord(array $records, string $slug, array $entry): array
+    {
+        $previous = isset($records[$slug]) && is_array($records[$slug]) ? $records[$slug] : [];
+        $previousFile = (string) ($previous['plugin_file'] ?? '');
+        if ($previousFile !== '' && $previousFile !== (string) ($entry['plugin_file'] ?? '')) {
+            foreach ($this->installedPlugins() as $plugin) {
+                if ($plugin['plugin_file'] === $previousFile && $plugin['slug'] !== $slug && !isset($records[$plugin['slug']])) {
+                    $records[$plugin['slug']] = array_replace($previous, ['slug' => $plugin['slug']]);
+                }
+            }
+        }
+        $records[$slug] = $entry;
+
+        return $records;
     }
 
     /**
@@ -2234,10 +2333,15 @@ final class PluginFileVerifier
         }
 
         $paths = glob($directory . '/*.json');
-        if (!is_array($paths)) {
+        if (!is_array($paths) || !$paths) {
             return [];
         }
 
+        // Keep historical approvals on disk for rollbacks. Never let a stale
+        // approval replace a newer signed package during a read-modify-write.
+        $installed = $this->installedPlugins();
+        $versions = array_column($installed, 'version', 'slug');
+        $byFile = array_column($installed, null, 'plugin_file');
         $entries = [];
         foreach ($paths as $path) {
             if (!is_string($path) || !is_file($path)) {
@@ -2265,7 +2369,22 @@ final class PluginFileVerifier
                 continue;
             }
 
-            $entries[$slug] = $entry;
+            // The approval belongs to the plugin file it names, whatever its key was then.
+            $file = (string) ($entry['plugin_file'] ?? '');
+            $version = $file === '' ? ($versions[$slug] ?? null) : ($byFile[$file]['version'] ?? null);
+            if ($version !== $entry['version']) {
+                continue;
+            }
+
+            $key = $file === '' ? $slug : $byFile[$file]['slug'];
+            if (isset($entries[$key])) {
+                // Two approvals can name the same plugin file. The latest one is the administrator's choice.
+                $age = strcmp((string) ($entry['prepared_at'] ?? ''), (string) ($entries[$key]['prepared_at'] ?? ''));
+                if ($age < 0 || ($age === 0 && $slug !== $key)) {
+                    continue;
+                }
+            }
+            $entries[$key] = $entry;
         }
 
         return $entries;

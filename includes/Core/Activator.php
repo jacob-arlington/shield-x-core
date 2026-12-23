@@ -72,6 +72,8 @@ final class Activator
         AddonRegistry::fromWordPress()->dispatchLifecycle('shieldx_addon_activated');
         SchedulerBridge::refresh();
         self::scheduleCoreFallbacks();
+        \ShieldX\Maintenance\ScheduledBackupRunner::retryContinuation();
+        \ShieldX\Maintenance\ScheduledRestorePointRunner::retryContinuation();
 
         LoginSecurity::sendActivationRecoveryEmail();
     }

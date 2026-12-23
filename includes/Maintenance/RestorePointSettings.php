@@ -15,6 +15,9 @@ final class RestorePointSettings
     /** @var array<string,mixed> */
     private $settings;
 
+    /** @var bool */
+    private $fromWordPress = false;
+
     /**
      * @param array<string,mixed> $settings
      */
@@ -38,6 +41,7 @@ final class RestorePointSettings
         }
 
         $instance = new self(is_array($saved) ? $saved : []);
+        $instance->fromWordPress = true;
         RequestCache::rememberOption(self::class, self::OPTION_NAME, $instance);
 
         return $instance;
@@ -54,15 +58,97 @@ final class RestorePointSettings
     /**
      * @param array<string,mixed> $settings
      */
-    public function save(array $settings): void
+    public static function validRetention(array $settings): bool
     {
-        $this->settings = self::normalize($settings);
+        $mode = array_key_exists('retention_mode', $settings) ? $settings['retention_mode']
+            : (array_key_exists('retention_count', $settings) ? 'count' : 'unlimited');
+        if (!in_array($mode, ['unlimited', 'count', 'days'], true)) {
+            return false;
+        }
+        if ($mode !== 'unlimited' && !self::validLimit($settings['retention_' . $mode] ?? null)) {
+            return false;
+        }
+        return true;
+    }
 
-        if (function_exists('update_option')) {
-            update_option(self::OPTION_NAME, $this->settings, false);
+    public static function validSwitches(array $settings): bool
+    {
+        foreach (['enabled', 'include_database', 'allow_full_site_snapshots'] as $key) {
+            if (!array_key_exists($key, $settings) || is_bool($settings[$key])) {
+                continue;
+            }
+            $value = $settings[$key];
+            if ((!is_int($value) && !is_string($value)) || trim((string) $value) === ''
+                || filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) === null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static function validPathTypes(array $settings): bool
+    {
+        if (!array_key_exists('default_paths', $settings)) {
+            return true;
+        }
+        if (!is_array($settings['default_paths'])) {
+            return false;
+        }
+        foreach ($settings['default_paths'] as $path) {
+            if (!is_string($path) || self::cleanPath($path) === '') {
+                return false;
+            }
+        }
+        return true;
         }
 
+        private static function cleanPath(string $path): string
+        {
+            $path = trim(str_replace('\\', '/', $path));
+            return strpos($path, "\0") !== false || preg_match('~(^|/)\.\.?(/|$)~', $path) ? '' : $path;
+    }
+
+    public function save(array $settings): bool
+    {
+        if (!self::validRetention($settings) || !self::validSwitches($settings) || !self::validPathTypes($settings)) {
+            return false;
+        }
+        $next = self::normalize($settings);
+        if (array_key_exists('default_paths', $settings) && $settings['default_paths'] !== [] && !$next['default_paths']) {
+            return false;
+        }
+        if (function_exists('update_option')) {
+            $updated = update_option(self::OPTION_NAME, $next, false);
+            if (!RequestCache::confirmOptionWrite(self::OPTION_NAME, $next, $updated)) {
+                return false;
+            }
+        }
+
+        $this->fromWordPress = function_exists('update_option');
+        $this->settings = $next;
         RequestCache::rememberOption(self::class, self::OPTION_NAME, $this);
+        return true;
+    }
+
+    /** Check immediately before pruning. Neither request cache sees another worker's save. */
+    public function retentionStillCurrent(): bool
+    {
+        if (!$this->fromWordPress) {
+            return true;
+        }
+
+        try {
+            $stored = \ShieldX\Security\RateLimitOptionStore::read(self::OPTION_NAME)['value'];
+        } catch (\Throwable $error) {
+            return false;
+        }
+
+        if (!is_array($stored) || ($stored['retention_mode'] ?? '') !== $this->retentionMode()) {
+            return false;
+        }
+
+        $key = $this->retentionMode() === 'days' ? 'retention_days' : 'retention_count';
+        return isset($stored[$key]) && is_scalar($stored[$key]) && (string) $stored[$key] === (string) $this->settings[$key];
     }
 
     public function enabled(): bool
@@ -115,7 +201,7 @@ final class RestorePointSettings
     public function defaultPaths(array $fallback): array
     {
         $paths = isset($this->settings['default_paths']) && is_array($this->settings['default_paths'])
-            ? array_values(array_filter(array_map('strval', $this->settings['default_paths'])))
+            ? array_values(array_filter(array_map('strval', $this->settings['default_paths']), 'strlen'))
             : [];
 
         return empty($paths) ? $fallback : $paths;
@@ -146,19 +232,21 @@ final class RestorePointSettings
             // Direct callers can select count retention by passing a count alone.
             $settings['retention_mode'] = 'count';
         }
-        $retentionMode = in_array((string) $settings['retention_mode'], ['unlimited', 'count', 'days'], true)
-            ? (string) $settings['retention_mode']
-            : 'unlimited';
+        $retentionMode = in_array($settings['retention_mode'], ['count', 'days'], true)
+            ? $settings['retention_mode'] : 'unlimited';
+        if ($retentionMode !== 'unlimited' && !self::validLimit($settings['retention_' . $retentionMode])) {
+            $retentionMode = 'unlimited';
+        }
 
         $paths = [];
         if (isset($settings['default_paths']) && is_array($settings['default_paths'])) {
             foreach ($settings['default_paths'] as $path) {
-                if (!is_scalar($path)) {
+                if (!is_string($path)) {
                     continue;
                 }
 
-                $path = trim(str_replace('\\', '/', (string) $path));
-                if ($path === '' || strpos($path, "\0") !== false || strpos($path, '..') !== false) {
+                $path = self::cleanPath($path);
+                if ($path === '') {
                     continue;
                 }
 
@@ -167,17 +255,23 @@ final class RestorePointSettings
         }
 
         return [
-            'enabled' => !empty($settings['enabled']),
-            'include_database' => !empty($settings['include_database']),
+            'enabled' => filter_var($settings['enabled'], FILTER_VALIDATE_BOOLEAN),
+            'include_database' => filter_var($settings['include_database'], FILTER_VALIDATE_BOOLEAN),
             // Zero means unlimited. Ignore saved legacy caps so existing sites
             // also capture complete backups after upgrading.
             'max_files' => 0,
             'max_bytes' => 0,
             'retention_mode' => $retentionMode,
-            'retention_count' => max(1, (int) $settings['retention_count']),
-            'retention_days' => max(1, (int) $settings['retention_days']),
+            'retention_count' => self::validLimit($settings['retention_count']) ? (int) $settings['retention_count'] : 10,
+            'retention_days' => self::validLimit($settings['retention_days']) ? (int) $settings['retention_days'] : 30,
             'default_paths' => array_values($paths),
-            'allow_full_site_snapshots' => !empty($settings['allow_full_site_snapshots']),
+            'allow_full_site_snapshots' => filter_var($settings['allow_full_site_snapshots'], FILTER_VALIDATE_BOOLEAN),
         ];
+    }
+
+    private static function validLimit($value): bool
+    {
+        return (is_int($value) || is_string($value)) && ctype_digit((string) $value)
+            && filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) !== false;
     }
 }

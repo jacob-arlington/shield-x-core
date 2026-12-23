@@ -25,8 +25,10 @@ final class VirtualPatchRepository
     {
         $records = $this->records();
         $summary = $this->applyBundleToRecords($records, $bundle, 'legacy');
-        $this->saveRecords($records);
-        $this->saveFeedState([
+        if (!$this->saveRecords($records)) {
+            throw new \RuntimeException('The verified definitions could not be stored.');
+        }
+        $saved = $this->saveFeedState([
             'sequence' => (int) ($bundle['sequence'] ?? 0),
             'version' => (string) ($bundle['version'] ?? ''),
             'issued_at' => (string) ($bundle['issued_at'] ?? ''),
@@ -34,6 +36,9 @@ final class VirtualPatchRepository
             'verified_at' => gmdate('c'),
             'last_error' => '',
         ]);
+        if (!$saved) {
+            throw new \RuntimeException('The verified feed status could not be stored.');
+        }
 
         return $summary;
     }
@@ -51,8 +56,9 @@ final class VirtualPatchRepository
         }
         $repository = $this->repositoryData($repositoryId);
         $records = isset($repository['records']) && is_array($repository['records']) ? $repository['records'] : [];
+        $records = array_filter($records, [self::class, 'readableRecord'], ARRAY_FILTER_USE_BOTH);
         $summary = $this->applyBundleToRecords($records, $bundle, $repositoryId);
-        $this->saveRepository($repositoryId, [
+        $saved = $this->saveRepository($repositoryId, [
             'repository_id' => $repositoryId,
             'component' => isset($bundle['component']) && is_array($bundle['component']) ? $bundle['component'] : [],
             'records' => $records,
@@ -67,6 +73,9 @@ final class VirtualPatchRepository
                 'last_error' => '',
             ],
         ]);
+        if (!$saved) {
+            throw new \RuntimeException('The verified component definitions could not be stored.');
+        }
 
         return $summary;
     }
@@ -81,7 +90,7 @@ final class VirtualPatchRepository
                 $repositories[(string) $entry['repository_id']] = $entry;
             }
         }
-        $this->saveCatalogState([
+        $saved = $this->saveCatalogState([
             'sequence' => (int) ($catalog['sequence'] ?? 0),
             'version' => (string) ($catalog['version'] ?? ''),
             'issued_at' => (string) ($catalog['issued_at'] ?? ''),
@@ -91,13 +100,16 @@ final class VirtualPatchRepository
             'last_error' => '',
             'repositories' => $repositories,
         ]);
+        if (!$saved) {
+            throw new \RuntimeException('The verified catalog could not be stored.');
+        }
     }
 
     /** @return array<string,mixed> */
-    public function catalogState(): array
+    public function catalogState(?bool &$readable = null): array
     {
         $value = function_exists('get_option') ? get_option(self::CATALOG_OPTION, []) : [];
-
+        $readable = is_array($value);
         return is_array($value) ? $value : [];
     }
 
@@ -239,10 +251,15 @@ final class VirtualPatchRepository
         }
 
         if (count($records) > self::MAX_HISTORY) {
-            uasort($records, static function (array $left, array $right): int {
+            // The history cap may evict retired definitions only.
+            $current = array_filter($records, static function (array $record): bool {
+                return !in_array($record['state'] ?? '', ['revoked', 'superseded'], true);
+            });
+            $history = array_diff_key($records, $current);
+            uasort($history, static function (array $left, array $right): int {
                 return strcmp((string) ($right['updated_at'] ?? ''), (string) ($left['updated_at'] ?? ''));
             });
-            $records = array_slice($records, 0, self::MAX_HISTORY, true);
+            $records = $current + array_slice($history, 0, max(0, self::MAX_HISTORY - count($current)), true);
         }
 
         return $summary;
@@ -302,9 +319,19 @@ final class VirtualPatchRepository
     public function activeRules(): array
     {
         $cached = function_exists('get_transient') ? get_transient(self::COMPILED_TRANSIENT) : false;
+        $now = time();
         if (is_array($cached)) {
-            return $cached;
+            foreach ($cached as $rule) {
+                if ((int) ($rule['valid_until'] ?? 0) <= $now) {
+                    $cached = false;
+                    break;
+                }
+            }
+            if (is_array($cached)) {
+                return $cached;
+            }
         }
+        $until = $now + 300;
         $rules = [];
         foreach ($this->all() as $record) {
             if (!is_array($record) || !in_array((string) ($record['state'] ?? ''), ['monitor', 'challenge', 'block'], true)) {
@@ -316,7 +343,13 @@ final class VirtualPatchRepository
             }
             $matcher = isset($definition['matcher']) && is_array($definition['matcher']) ? $definition['matcher'] : [];
             $state = (string) $record['state'];
+            $expiry = (int) strtotime((string) ($definition['expires_at'] ?? ''));
+            if ($expiry <= $now) {
+                continue;
+            }
+            $until = min($until, $expiry);
             $rules[] = [
+                'valid_until' => $expiry,
                 'id' => (string) ($definition['id'] ?? ''),
                 'name' => (string) ($definition['title'] ?? ($definition['id'] ?? 'Virtual patch')),
                 'category' => 'virtual_patch',
@@ -334,7 +367,7 @@ final class VirtualPatchRepository
         }
 
         if (function_exists('set_transient')) {
-            set_transient(self::COMPILED_TRANSIENT, $rules, 300);
+            set_transient(self::COMPILED_TRANSIENT, $rules, max(1, $until - time()));
         }
 
         return $rules;
@@ -368,17 +401,15 @@ final class VirtualPatchRepository
             }
             $this->updateRecordState($target[$id], $state, $userId);
             $repository['records'] = $target;
-            $this->saveRepository($repositoryId, $repository);
+            return $this->saveRepository($repositoryId, $repository);
         } else {
             $target = $this->records();
             if (!isset($target[$id]) || !is_array($target[$id])) {
                 return false;
             }
             $this->updateRecordState($target[$id], $state, $userId);
-            $this->saveRecords($target);
+            return $this->saveRecords($target);
         }
-
-        return true;
     }
 
     /** @param array<string,mixed> $state */
@@ -421,22 +452,20 @@ final class VirtualPatchRepository
     }
 
     /** @param array<string,array<string,mixed>> $records */
-    private function saveRecords(array $records): void
+    private function saveRecords(array $records): bool
     {
-        if (function_exists('update_option')) {
-            update_option(self::OPTION, $records, false);
+        if (!function_exists('update_option') || (!update_option(self::OPTION, $records, false) && $this->records() !== $records)) {
+            return false;
         }
-        if (function_exists('delete_transient')) {
-            delete_transient(self::COMPILED_TRANSIENT);
-        }
+        $this->invalidateCompiledRules();
+        return true;
     }
 
     /** @param array<string,mixed> $state */
-    private function saveFeedState(array $state): void
+    private function saveFeedState(array $state): bool
     {
-        if (function_exists('update_option')) {
-            update_option(self::FEED_OPTION, $state, false);
-        }
+        return function_exists('update_option')
+            && (update_option(self::FEED_OPTION, $state, false) || $this->feedState() === $state);
     }
 
     /** @return array<string,array<string,mixed>> */
@@ -445,27 +474,67 @@ final class VirtualPatchRepository
         $states = [];
         foreach ($this->repositoryIndex() as $repositoryId => $metadata) {
             unset($metadata);
-            $states[(string) $repositoryId] = $this->feedState((string) $repositoryId);
+            $states[(string) $repositoryId] = $this->installedState((string) $repositoryId);
         }
 
         return $states;
     }
 
+    /** @return array<string,mixed> */
+    private function installedState(string $repositoryId): array
+    {
+        // Keep the original sequence in feedState for rollback checks, but request
+        // a new download when the corresponding local definitions are unreadable.
+        $data = $this->repositoryData($repositoryId);
+        foreach ([$data, $data['state'] ?? []] as $record) {
+            if (!is_array($record) || (array_key_exists('repository_id', $record) && $record['repository_id'] !== $repositoryId)) {
+                return [];
+            }
+        }
+        if (!is_array($data['records'] ?? null) || !is_array($data['state'] ?? null)) {
+            return [];
+        }
+        foreach ($data['records'] as $id => $row) {
+            if (!self::readableRecord($row, $id)) {
+                return [];
+            }
+        }
+        return $data['state'];
+    }
+
+    private static function readableRecord($row, $id): bool
+    {
+        return is_array($row) && is_array($row['definition'] ?? null)
+            && is_string($id) && $id !== '' && ($row['definition']['id'] ?? null) === $id;
+    }
+
     /** @return array<string,array<string,mixed>> */
-    public function installedRepositoryStates(): array
+    public function installedRepositoryStates(?bool &$complete = null): array
     {
         $states = [];
-        foreach ($this->repositoryIndex() as $repositoryId => $metadata) {
+        foreach ($this->repositoryIndex($complete) as $repositoryId => $metadata) {
             $repositoryId = (string) $repositoryId;
             $component = is_array($metadata) && isset($metadata['component']) && is_array($metadata['component'])
                 ? $metadata['component']
                 : [];
-            $type = (string) ($component['type'] ?? '');
-            $slug = (string) ($component['slug'] ?? '');
-            if (in_array($type, ['plugin', 'theme'], true) && $this->installedVersion($type, $slug) === '') {
+            $type = $component['type'] ?? '';
+            $slug = $component['slug'] ?? '';
+            $componentSpecific = in_array($type, ['plugin', 'theme'], true);
+            if (!is_string($type) || !is_string($slug) || ($metadata['repository_id'] ?? $repositoryId) !== $repositoryId
+                || ($componentSpecific && (trim($slug) === '' || $repositoryId !== $type . ':' . $slug))
+                || (!$componentSpecific && $repositoryId !== 'platform')) {
+                $complete = false;
                 continue;
             }
-            $states[$repositoryId] = $this->feedState($repositoryId);
+            if ($componentSpecific && $this->installedVersion($type, $slug) === '') {
+                continue;
+            }
+            $state = $this->installedState($repositoryId);
+            if ($state === []) {
+                $complete = false;
+                continue;
+            }
+            $states[$repositoryId] = $state;
         }
 
         return $states;
@@ -499,26 +568,41 @@ final class VirtualPatchRepository
             $component = is_array($metadata) && isset($metadata['component']) && is_array($metadata['component'])
                 ? $metadata['component']
                 : [];
-            if ($component === []) {
-                $repository = $this->repositoryData($repositoryId);
-                $component = isset($repository['component']) && is_array($repository['component']) ? $repository['component'] : [];
+            $repository = $this->repositoryData($repositoryId);
+            $saved = $repository['component'] ?? [];
+            if ($component === [] && is_array($saved)) {
+                $component = $saved;
             }
-            $type = (string) ($component['type'] ?? '');
-            $slug = (string) ($component['slug'] ?? '');
-            if (!in_array($type, ['plugin', 'theme'], true) || $slug === '') {
+            $type = $component['type'] ?? '';
+            $slug = $component['slug'] ?? '';
+            // Inconsistent index data cannot establish that a component was uninstalled.
+            if (!is_string($type) || !is_string($slug) || !in_array($type, ['plugin', 'theme'], true) || $slug === ''
+                || $repositoryId !== $type . ':' . $slug
+                || ($metadata['repository_id'] ?? $repositoryId) !== $repositoryId
+                || ($repository['repository_id'] ?? $repositoryId) !== $repositoryId
+                || ($saved !== [] && (!is_array($saved) || ($saved['type'] ?? '') !== $type || ($saved['slug'] ?? '') !== $slug))) {
                 continue;
             }
-            $components = isset($inventory[$type]) && is_array($inventory[$type]) ? $inventory[$type] : [];
-            if (isset($components[$slug]) && trim((string) $components[$slug]) !== '') {
+            if (!is_array($inventory[$type] ?? null)) {
                 continue;
             }
-            delete_option($this->repositoryOption($repositoryId));
+            $components = $inventory[$type];
+            // A missing Version header prevents matching, but the component is still installed.
+            if (array_key_exists($slug, $components)) {
+                continue;
+            }
+            if (!\ShieldX\Core\RequestCache::deleteOptionConfirmed($this->repositoryOption($repositoryId))) {
+                continue;
+            }
             unset($index[$repositoryId]);
             ++$removed;
         }
         if ($removed > 0) {
-            update_option(self::REPOSITORY_INDEX_OPTION, $index, false);
+            $saved = update_option(self::REPOSITORY_INDEX_OPTION, $index, false);
             $this->invalidateCompiledRules();
+            if (!\ShieldX\Core\RequestCache::confirmOptionWrite(self::REPOSITORY_INDEX_OPTION, $index, $saved)) {
+                return 0;
+            }
         }
 
         return $removed;
@@ -554,30 +638,36 @@ final class VirtualPatchRepository
     }
 
     /** @param array<string,mixed> $repository */
-    private function saveRepository(string $repositoryId, array $repository): void
+    private function saveRepository(string $repositoryId, array $repository): bool
     {
         if ($repositoryId === '' || !function_exists('update_option')) {
-            return;
+            return false;
         }
-        update_option($this->repositoryOption($repositoryId), $repository, false);
+        // Index first so an interrupted write cannot advance an invisible repository's sequence.
         $index = $this->repositoryIndex();
         $index[$repositoryId] = [
             'repository_id' => $repositoryId,
             'component' => isset($repository['component']) && is_array($repository['component']) ? $repository['component'] : [],
             'updated_at' => gmdate('c'),
         ];
-        update_option(self::REPOSITORY_INDEX_OPTION, $index, false);
-        if (function_exists('delete_transient')) {
-            delete_transient(self::COMPILED_TRANSIENT);
+        if (!update_option(self::REPOSITORY_INDEX_OPTION, $index, false) && $this->repositoryIndex() !== $index) {
+            return false;
         }
+        if (!update_option($this->repositoryOption($repositoryId), $repository, false)
+            && $this->repositoryData($repositoryId) !== $repository) {
+            return false;
+        }
+        $this->invalidateCompiledRules();
+        return true;
     }
 
     /** @return array<string,array<string,mixed>> */
-    private function repositoryIndex(): array
+    private function repositoryIndex(?bool &$complete = null): array
     {
         $value = function_exists('get_option') ? get_option(self::REPOSITORY_INDEX_OPTION, []) : [];
 
-        return is_array($value) ? $value : [];
+        $complete = is_array($value);
+        return $complete ? $value : [];
     }
 
     private function repositoryOption(string $repositoryId): string
@@ -586,11 +676,10 @@ final class VirtualPatchRepository
     }
 
     /** @param array<string,mixed> $state */
-    private function saveCatalogState(array $state): void
+    private function saveCatalogState(array $state): bool
     {
-        if (function_exists('update_option')) {
-            update_option(self::CATALOG_OPTION, $state, false);
-        }
+        return function_exists('update_option')
+            && (update_option(self::CATALOG_OPTION, $state, false) || $this->catalogState() === $state);
     }
 
     private function migrateLegacyRecords(): void
@@ -627,9 +716,13 @@ final class VirtualPatchRepository
             $repository['repository_id'] = (string) $repositoryId;
             $repository['component'] = $group['component'];
             $repository['records'] = array_merge((array) $group['records'], $existing);
-            $this->saveRepository((string) $repositoryId, $repository);
+            if (!$this->saveRepository((string) $repositoryId, $repository)) {
+                throw new \RuntimeException('The existing component definitions could not be migrated.');
+            }
         }
-        $this->saveRecords($remaining);
+        if (!$this->saveRecords($remaining)) {
+            throw new \RuntimeException('The existing definition migration could not be completed.');
+        }
         update_option(self::MIGRATION_OPTION, 1, false);
     }
 
@@ -662,13 +755,20 @@ final class VirtualPatchRepository
             }
             $definition = isset($record['definition']) && is_array($record['definition']) ? $record['definition'] : [];
             $expires = strtotime((string) ($definition['expires_at'] ?? ''));
-            if ($expires !== false && $expires <= time() && $state !== 'expired-monitor') {
-                $record['state'] = 'expired-monitor';
-                $changed = true;
-                continue;
+            $next = $state;
+            if ($expires !== false && $expires <= time()) {
+                $next = 'expired-monitor';
+            } elseif ($this->componentIsFixed($definition)) {
+                $next = 'fixed-monitor';
+            } elseif ($state === 'fixed-monitor') {
+                $next = 'monitor';
             }
-            if ($this->componentIsFixed($definition) && $state !== 'fixed-monitor') {
-                $record['state'] = 'fixed-monitor';
+            if ($next !== $state) {
+                if ($next === 'monitor') {
+                    $this->updateRecordState($record, $next, 0);
+                } else {
+                    $record['state'] = $next;
+                }
                 $changed = true;
             }
         }
@@ -741,11 +841,23 @@ final class VirtualPatchRepository
             }
         }
         if ($type === 'plugin' && function_exists('get_plugins')) {
-            foreach ((array) get_plugins() as $file => $data) {
-                if (dirname((string) $file) === $slug || basename((string) $file, '.php') === $slug) {
-                    return is_array($data) ? (string) ($data['Version'] ?? '') : '';
+            $plugins = (array) get_plugins();
+            ksort($plugins, SORT_STRING);
+            $version = '';
+            foreach ($plugins as $file => $data) {
+                $directory = dirname((string) $file);
+                if (($directory === '.' ? basename((string) $file, '.php') : $directory) !== $slug) {
+                    continue;
+                }
+                $candidate = is_string($data['Version'] ?? null) ? trim($data['Version']) : '';
+                if ($candidate !== '' && basename((string) $file, '.php') === $slug) {
+                    return $candidate;
+                }
+                if ($version === '') {
+                    $version = $candidate;
                 }
             }
+            return $version;
         }
         if ($type === 'theme' && !function_exists('wp_get_theme') && defined('ABSPATH')) {
             $themeApi = ABSPATH . 'wp-admin/includes/theme.php';

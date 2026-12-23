@@ -43,7 +43,7 @@ class ScanRepository
             return;
         }
 
-        $this->wpdb->insert($this->table('scans'), [
+        $inserted = $this->wpdb->insert($this->table('scans'), [
             'scan_id' => $scanId,
             'type' => $type,
             'status' => 'running',
@@ -54,6 +54,9 @@ class ScanRepository
             'threats_cleaned' => 0,
             'results' => null,
         ]);
+        if ($inserted === false || $inserted === 0) {
+            throw new \RuntimeException('Could not create the scan history record.');
+        }
     }
 
     /**
@@ -70,19 +73,34 @@ class ScanRepository
         // large scans appear silently incomplete to callers that inspect the
         // results JSON. Presentation code can paginate its own view.
         $json = wp_json_encode($results);
+        if (!is_string($json)) {
+            if ($status !== 'failed') {
+                throw new \RuntimeException('Could not encode scan history.');
+            }
+            return;
+        }
 
-        $this->wpdb->update(
-            $this->table('scans'),
-            [
-                'status' => $status,
-                'completed_at' => current_time('mysql', true),
-                'files_total' => $filesTotal,
-                'files_scanned' => $filesScanned,
-                'threats_found' => $threatsFound,
-                'results' => is_string($json) ? $json : null,
-            ],
-            ['scan_id' => $scanId]
-        );
+        $fields = [
+            'status' => $status,
+            'completed_at' => current_time('mysql', true),
+            'files_total' => $filesTotal,
+            'files_scanned' => $filesScanned,
+            'threats_found' => $threatsFound,
+            'results' => $json,
+        ];
+        $updated = $this->wpdb->update($this->table('scans'), $fields, ['scan_id' => $scanId]);
+        if ($updated === 0) {
+            // Zero affected rows can mean an idempotent retry or a missing scan.
+            $row = $this->row($this->wpdb->prepare(
+                "SELECT * FROM " . $this->table('scans') . " WHERE scan_id = %s LIMIT 1",
+                $scanId
+            ));
+            $updated = $row && !array_diff_assoc($fields, $row);
+        }
+        // Failure reporting is best effort. Preserve the original error.
+        if (!$updated && $status !== 'failed') {
+            throw new \RuntimeException('Could not save scan history.');
+        }
     }
 
     public function failRunningScansOlderThan(string $cutoffMysql, string $reason): void
@@ -216,6 +234,25 @@ class ScanRepository
     /**
      * @param array<string,mixed> $file
      */
+    public function refreshFileMetadata(array $file): void
+    {
+        if (!$this->available() || get_option('shieldx_schema_version') !== SchemaInstaller::SCHEMA_VERSION) {
+            return;
+        }
+        // An overlapping scan may already have replaced this baseline.
+        $this->wpdb->query($this->wpdb->prepare(
+            'UPDATE ' . $this->table('files') . ' SET file_size = %d, last_modified = %s, metadata_changed = %s
+             WHERE path_digest = %s AND file_hash = %s AND engine_version = %s',
+            (int) $file['size'],
+            $file['modified_at'],
+            $file['metadata_changed_at'] ?? $file['modified_at'],
+            hash('sha256', $file['path']),
+            $file['hash'],
+            ScanRuleEngine::ENGINE_VERSION
+        ));
+    }
+
+    /** @param array<string,mixed> $file */
     public function recordFileBaseline(array $file): void
     {
         if (!$this->available() || get_option('shieldx_schema_version') !== SchemaInstaller::SCHEMA_VERSION) {
@@ -350,7 +387,7 @@ class ScanRepository
             $record = $this->fileRecord((string) $issue['affected_path']);
             // Older findings predate stored content hashes. Use only a matching scan timestamp.
             if (!empty($record['scan_time']) && $record['scan_time'] === ($issue['last_detected'] ?? '')) {
-                $hash = $this->issueContentHash($record ?? []);
+                $hash = $this->issueContentHash($record);
             }
         }
 
@@ -459,8 +496,9 @@ class ScanRepository
     /**
      * @return array<int,array<string,mixed>>
      */
-    public function activeIssues(int $limit = 100): array
+    public function activeIssues(int $limit = 100, ?bool &$available = null): array
     {
+        $available = false;
         if (!$this->available()) {
             return [];
         }
@@ -469,7 +507,7 @@ class ScanRepository
         if ($limit > 0) {
             $sql .= $this->wpdb->prepare(' LIMIT %d', max(1, $limit));
         }
-        $rows = $this->rows($sql);
+        $rows = $this->rows($sql, $available);
 
         return array_map([$this, 'formatIssue'], $rows);
     }
@@ -538,6 +576,25 @@ class ScanRepository
     public function resolveInventoryIssuesWithoutAdvisoryCoverage(array $activeThreatIds, array $inspectedPaths): void
     {
         $this->resolveInspectedPathIssues($activeThreatIds, $inspectedPaths, true);
+    }
+
+    /**
+     * Resolve vulnerability findings of components that are no longer installed.
+     * @param string $prefix Path prefix, "plugin:" or "theme:".
+     * @param array<int,string> $installedPaths
+     */
+    public function resolveMissingComponentIssues(string $prefix, array $installedPaths): void
+    {
+        if (!$this->available() || !in_array($prefix, ['plugin:', 'theme:'], true)) {
+            return;
+        }
+
+        $sql = 'UPDATE ' . $this->table('threats') . " SET status = 'resolved', resolved_at = %s WHERE source = 'scanner' AND status = 'active' AND rule_id LIKE %s AND affected_path LIKE %s";
+        $installedPaths = array_values(array_unique(array_map('strval', $installedPaths)));
+        if ($installedPaths !== []) {
+            $sql .= ' AND affected_path NOT IN (' . implode(',', array_fill(0, count($installedPaths), '%s')) . ')';
+        }
+        $this->wpdb->query($this->wpdb->prepare($sql, array_merge([current_time('mysql', true), 'SX-VULN-%', $prefix . '%'], $installedPaths)));
     }
 
     private function resolveInspectedPathIssues(array $activeThreatIds, array $inspectedPaths, bool $keepAdvisories): void
@@ -782,24 +839,35 @@ class ScanRepository
         );
 
         // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- prepareTableSql() allowlists the table and prepares both the %i identifier and value placeholders.
-        $activeIssues = $activeIssuesSql !== '' ? (int) $this->wpdb->get_var($activeIssuesSql) : 0;
+        $activeIssues = $activeIssuesSql !== '' ? $this->wpdb->get_var($activeIssuesSql) : null;
         // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- prepareTableSql() allowlists and prepares the %i table identifier.
-        $trackedFiles = $trackedFilesSql !== '' ? (int) $this->wpdb->get_var($trackedFilesSql) : 0;
+        $trackedFiles = $trackedFilesSql !== '' ? $this->wpdb->get_var($trackedFilesSql) : null;
         $lastScan = $lastScanSql !== '' ? $this->row($lastScanSql) : null;
+        $available = is_numeric($activeIssues) && is_numeric($trackedFiles) && $lastScanSql !== '' && empty($this->wpdb->last_error);
         $issues = $issuesSql !== '' ? $this->rows($issuesSql) : [];
+        $available = $available && $issuesSql !== '' && empty($this->wpdb->last_error);
         $scanRuns = $scanRunsSql !== '' ? $this->rows($scanRunsSql) : [];
+        $available = $available && $scanRunsSql !== '' && empty($this->wpdb->last_error);
+        $severityCounts = $this->counts('severity');
+        $available = $available && empty($this->wpdb->last_error);
+        $typeCounts = $this->counts('type');
+        $available = $available && empty($this->wpdb->last_error);
+        $quarantine = $this->quarantinedIssues(10);
+        $available = $available && empty($this->wpdb->last_error);
 
         return [
             'engine_version' => ScanRuleEngine::ENGINE_VERSION,
             'mode' => 'local_quick_scan',
-            'active_issues' => $activeIssues,
-            'tracked_files' => $trackedFiles,
-            'severity_counts' => $this->counts('severity'),
-            'type_counts' => $this->counts('type'),
+            'available' => $available,
+            'partial' => !$available && is_numeric($activeIssues) && is_numeric($trackedFiles),
+            'active_issues' => (int) $activeIssues,
+            'tracked_files' => (int) $trackedFiles,
+            'severity_counts' => $severityCounts,
+            'type_counts' => $typeCounts,
             'last_scan' => $this->formatScan($lastScan),
             'issues' => array_map([$this, 'formatIssue'], $issues),
             'scan_runs' => array_map([$this, 'formatScan'], $scanRuns),
-            'quarantined_issues' => $this->quarantinedIssues(10),
+            'quarantined_issues' => $quarantine,
             'ignored' => $this->ignoredCatalog(),
         ];
     }
@@ -952,7 +1020,7 @@ class ScanRepository
     /**
      * @return array<int,array<string,mixed>>
      */
-    private function rows(string $sql): array
+    private function rows(string $sql, ?bool &$available = null): array
     {
         if ($sql === '') {
             return [];
@@ -961,6 +1029,7 @@ class ScanRepository
         // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Callers pass only wpdb::prepare() or prepareTableSql() output.
         $rows = $this->wpdb->get_results($sql, ARRAY_A);
 
+        $available = is_array($rows) && empty($this->wpdb->last_error);
         return is_array($rows) ? $rows : [];
     }
 

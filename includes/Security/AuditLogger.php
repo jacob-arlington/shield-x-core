@@ -14,7 +14,7 @@ use ShieldX\Storage\FileStorage;
 final class AuditLogger
 {
     private const MAX_DAILY_LOG_BYTES = 10485760;
-    private const MAX_ROTATED_LOG_GENERATIONS = 5;
+    public const MAX_ROTATED_LOG_GENERATIONS = 5;
     private const MAX_RETRY_BUFFER_ENTRIES = 250;
 
     /** @var FileStorage */
@@ -213,9 +213,23 @@ final class AuditLogger
         }
 
         $value = (string) preg_replace('#\bBearer\s+[A-Za-z0-9._~+/\-=]+#i', 'Bearer [redacted]', $value);
-        $value = (string) preg_replace('~((?:^|[?&;\s])(?:license[_-]?key|token|secret|password|passwd|pwd|nonce|api[_-]?key|access[_-]?token|refresh[_-]?token|key|code|signature|session(?:[_-]?id)?|jwt|auth|state)=)[^&#;\s]*~i', '$1[redacted]', $value);
+        $value = (string) preg_replace_callback('~(^|[?&;\s])([^=?&#;\s]{1,200})=[^&#;\s]*~', static function (array $match): string {
+            return self::isSensitiveParameterName($match[2]) ? $match[1] . $match[2] . '=[redacted]' : $match[0];
+        }, $value);
 
         return $value;
+    }
+
+    private static function isSensitiveParameterName(string $name): bool
+    {
+        // Ordinary names that only contain a sensitive word stay readable, such as author and keyword.
+        $name = (string) preg_replace(
+            '~author(?!i[sz])|keywords?|monkey|compass|passenger|estate|statement|meta_key|(?:post|postal|zip|country|currency|language|lang|status|error|http|response)[_-]?code~i',
+            '',
+            rawurldecode($name)
+        );
+
+        return UserProfiler::isSensitiveQueryKey($name);
     }
 
     public function flush(): void

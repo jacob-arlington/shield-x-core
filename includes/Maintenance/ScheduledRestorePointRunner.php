@@ -9,6 +9,7 @@ defined('ABSPATH') || exit;
 use ShieldX\Core\EmailTemplate;
 use ShieldX\Core\NotificationManager;
 use ShieldX\Core\NotificationMail;
+use ShieldX\Core\NotificationSettings;
 use ShieldX\Core\SchedulerBridge;
 use ShieldX\Security\AuditLogger;
 
@@ -17,9 +18,10 @@ final class ScheduledRestorePointRunner
     public const HOOK = 'shieldx_scheduled_restore_point';
     private const LOCK_KEY = 'shieldx_scheduled_restore_point_lock';
     private const LOCK_TTL = 3600;
-    private const PROGRESS_OPTION = 'shieldx_scheduled_restore_point_progress';
+    public const PROGRESS_OPTION = 'shieldx_scheduled_restore_point_progress';
     public const PROGRESS_CONTINUATION_ARG = 'progress';
     private const PROGRESS_CONTINUATION_DELAY = 60;
+    private const HANDOFF_RETRIES = 3;
     private const PROGRESS_BATCH_FILES = 500;
     private const PROGRESS_MAX_SECONDS = 8;
 
@@ -74,14 +76,7 @@ final class ScheduledRestorePointRunner
             return;
         }
 
-        $currentSchedule = function_exists('wp_get_schedule') ? wp_get_schedule(self::HOOK, []) : '';
-        if ($force || ($currentSchedule !== '' && $currentSchedule !== false && $currentSchedule !== $settings->recurrence())) {
-            self::clearScheduledEvents();
-        }
-
-        if (!wp_next_scheduled(self::HOOK, [])) {
-            wp_schedule_event(self::nextRunTimestamp($settings->recurrence()), $settings->recurrence(), self::HOOK, []);
-        }
+        SchedulerBridge::ensureBackupRecurrence(self::HOOK, $settings->recurrence(), self::nextRunTimestamp($settings->recurrence()), $force);
     }
 
     public static function nextRunTimestamp(string $recurrence, ?int $now = null): int
@@ -91,10 +86,18 @@ final class ScheduledRestorePointRunner
         return $now + self::intervalForRecurrence($recurrence);
     }
 
-    public static function clearScheduled(): void
+    public static function clearScheduled(bool $discardProgress = false): void
     {
         self::clearScheduledEvents();
+        if (function_exists('wp_clear_scheduled_hook')) {
+            wp_clear_scheduled_hook(self::HOOK, [ScheduledTransferQueue::ARG]);
+        }
+        // A scheduler handoff or deactivation does not cancel an outstanding upload.
+        if (!$discardProgress) {
+            return;
+        }
         self::deleteProgressState();
+        RestorePointManager::fromWordPress()->clearScheduledCheckpoint();
         self::releaseLock();
     }
 
@@ -106,7 +109,7 @@ final class ScheduledRestorePointRunner
         $next = function_exists('wp_next_scheduled') ? (int) wp_next_scheduled(self::HOOK, []) : 0;
         $schedule = function_exists('wp_get_schedule') ? (string) wp_get_schedule(self::HOOK, []) : '';
 
-        return [
+        return ScheduledTransferQueue::summary(self::HOOK) + [
             'next_run' => $next > 0 ? self::formatTimestamp($next) : '',
             'next_run_timestamp' => $next,
             'wp_schedule' => $schedule,
@@ -119,15 +122,50 @@ final class ScheduledRestorePointRunner
         return self::lockState() !== [];
     }
 
+    /** Cancel only a stopped transfer. Keep the backup and its linked database intact. */
+    public function cancelBlockedUpload(string $id): array
+    {
+        if (!$this->acquireLock()) {
+            return ['ok' => false, 'message' => __('A scheduled backup is busy. Retry when it finishes.', 'xerotact-shield-x-security')];
+        }
+        try {
+            return $this->restorePoints->cancelBlockedTransfer($id);
+        } finally {
+            $this->releaseOwnedLock();
+        }
+    }
+
+    /** Clear upload entries that cannot be read. Backup files are not touched. */
+    public function clearDamagedUploads(): array
+    {
+        if (!$this->acquireLock()) {
+            return ['ok' => false, 'message' => __('A scheduled backup is busy. Retry when it finishes.', 'xerotact-shield-x-security')];
+        }
+        try {
+            $ids = ScheduledTransferQueue::damagedIds(self::HOOK);
+            if (!ScheduledTransferQueue::clearDamaged(self::HOOK)) {
+                return ['ok' => false, 'message' => __('The damaged upload entries could not be cleared. Refresh the page and try again.', 'xerotact-shield-x-security')];
+            }
+            $this->safeLog('warning', 'restore_point.upload_queue_cleared', [
+                'backup_ids' => array_slice($ids, 0, 50),
+                'backup_count' => count($ids),
+                'user_id' => function_exists('get_current_user_id') ? (int) get_current_user_id() : 0,
+            ]);
+            return ['ok' => true];
+        } finally {
+            $this->releaseOwnedLock();
+        }
+    }
+
     /**
      * @return array<string,mixed>
      */
-    public function run(bool $force = false, bool $continuation = false): array
+    public function run(bool $force = false, bool $continuation = false, bool $retryUpload = false, string $requestedId = ''): array
     {
         $lockAcquired = false;
 
         try {
-            if (!$force && !$continuation && !$this->settings->enabled()) {
+            if (!$retryUpload && !$force && !$continuation && !$this->settings->enabled()) {
                 return [
                     'status' => 'skipped',
                     'reason' => 'schedule_disabled',
@@ -135,30 +173,57 @@ final class ScheduledRestorePointRunner
             }
 
             if (!$this->acquireLock()) {
+                if ($retryUpload) {
+                    ScheduledTransferQueue::schedule(self::HOOK);
+                    return ['status' => 'skipped', 'reason' => 'lock_active'];
+                }
                 $this->safeLog('warning', 'restore_point.schedule_skipped', ['reason' => 'lock_active']);
 
-                $result = [
+                return [
                     'status' => 'skipped',
                     'reason' => 'lock_active',
                     'error' => 'Another scheduled restore point is already running.',
                 ];
-                $this->safeRecordRun($result, false);
-
-                return $result;
             }
             $lockAcquired = true;
 
-            $state = self::readProgressState();
+            if ($retryUpload) {
+                return ScheduledTransferQueue::retry(self::HOOK, function (string $id, string $destination): array {
+                    $local = $this->restorePoints->localRestorePointResult($id);
+                    return BackupStorageManager::fromWordPress()->deliverScheduled($id, $local, $destination);
+                }, $requestedId);
+            }
+            $checkpoint = $this->restorePoints->scheduledCheckpoint();
+            if ($checkpoint === null) {
+                throw new \RuntimeException(__('Scheduled backup progress could not be verified. Check local backup storage before resuming.', 'xerotact-shield-x-security'));
+            }
+            $stored = self::readProgressState();
+            $state = $checkpoint ?: $stored;
             if ($continuation && (empty($state['restore_id']) || (!$this->settings->enabled() && empty($state['forced'])))) {
                 return ['status' => 'skipped', 'reason' => 'no_active_scheduled_restore_point'];
             }
+            if ($continuation && (int) ($state['handoff_attempts'] ?? 0) >= self::HANDOFF_RETRIES) {
+                return ['status' => 'skipped', 'reason' => 'handoff_paused'];
+            }
+            if (!$continuation) {
+                // A new schedule window or Run now can retry the same immutable point.
+                unset($state['handoff_attempts']);
+            }
             $started = microtime(true);
-            $progress = $this->runProgressiveRestorePoint($state, $force);
+            if (!$continuation && !empty($state['restore_id']) && empty($state['upload'])) {
+                $this->restorePoints->resumeProgressiveCreate((string) $state['restore_id']);
+            }
+            $progress = $this->runProgressiveRestorePoint($state, $force, !$checkpoint || $stored !== $checkpoint);
             $result = $this->normalizeResult($progress, $started);
 
             if ((string) ($result['status'] ?? '') === 'running') {
+                if (!self::scheduleContinuation()) {
+                    $result = SchedulerBridge::pausedContinuation($result);
+                    $this->safeRecordRun($result, false);
+                    $this->safeLog('warning', 'restore_point.schedule_continuation_failed', ['restore_id' => $result['restore_id']]);
+                    return $result;
+                }
                 $this->safeRecordRun($result, false);
-                $this->safeScheduleContinuation();
                 $this->safeLog('info', 'restore_point.scheduled_continuing', [
                     'restore_id' => (string) ($result['restore_id'] ?? ''),
                     'percent' => (int) ($result['percent'] ?? 0),
@@ -244,11 +309,14 @@ final class ScheduledRestorePointRunner
     /**
      * @param array<string,mixed> $result
      */
-    private function safeRecordRun(array $result, bool $notified): void
+    private function safeRecordRun(array &$result, bool $notified): void
     {
         try {
-            $this->settings->recordRun($result, $notified);
+            if (!$this->settings->recordRun($result, $notified)) {
+                throw new \RuntimeException('WordPress could not confirm the run history write.');
+            }
         } catch (\Throwable $error) {
+            $result['history_save_failed'] = true;
             $this->safeLog('warning', 'restore_point.record_run_failed', ['error' => $error->getMessage()]);
         }
     }
@@ -262,12 +330,23 @@ final class ScheduledRestorePointRunner
         }
     }
 
-    private function safeScheduleContinuation(): void
+    public static function retryContinuation(): void
     {
-        try {
-            self::scheduleContinuation();
-        } catch (\Throwable $error) {
-            $this->safeLog('warning', 'restore_point.schedule_continuation_failed', ['error' => $error->getMessage()]);
+        ScheduledTransferQueue::schedule(self::HOOK);
+        $state = self::readProgressState();
+        if (defined('WPINC')) {
+            $checkpoint = RestorePointManager::fromWordPress()->scheduledCheckpoint();
+            if ($checkpoint === null) {
+                return;
+            }
+            $state = $checkpoint ?: $state;
+        }
+        if (empty($state['retry_continuation']) || empty($state['restore_id']) || self::isLocked()) {
+            return;
+        }
+        if (!empty($state['forced']) || (SchedulerBridge::active() && ScheduledRestorePointSettings::fromWordPress()->enabled())) {
+            $attempt = min(self::HANDOFF_RETRIES, max(0, (int) ($state['handoff_attempts'] ?? 0)));
+            SchedulerBridge::ensureContinuation(self::HOOK, [self::PROGRESS_CONTINUATION_ARG], self::PROGRESS_CONTINUATION_DELAY * (1 << $attempt), true);
         }
     }
 
@@ -310,8 +389,13 @@ final class ScheduledRestorePointRunner
             array_unshift($warningDetails, 'This legacy restore point is marked incomplete; SHIELD-X did not expand it during migration.');
         }
 
+        $pause = $status === 'paused' ? trim((string) ($progress['paused_reason'] ?? '')) : '';
+        if ($status === 'paused' && $pause === '') {
+            $pause = (string) ($progress['message'] ?? $progress['error'] ?? '');
+        }
         return [
             'status' => $status,
+            'reason' => (string) ($progress['reason'] ?? ''),
             'restore_id' => (string) ($progress['restore_id'] ?? ''),
             'files' => (int) ($progress['files'] ?? 0),
             'bytes_exported' => (int) ($progress['bytes_exported'] ?? 0),
@@ -320,9 +404,9 @@ final class ScheduledRestorePointRunner
             'warning_count' => ($truncated ? 1 : 0) + $databaseWarningCount,
             'warning_details' => $this->sanitizeWarningDetails($warningDetails),
             'duration_ms' => (int) round((microtime(true) - $started) * 1000),
-            'error' => $status === 'failed' ? (string) ($progress['error'] ?? $progress['message'] ?? 'Restore point failed.') : '',
+            'error' => $status === 'failed' ? (string) ($progress['error'] ?? $progress['message'] ?? 'Restore point failed.') : $pause,
             'message' => (string) ($progress['message'] ?? ''),
-            'paused_reason' => $status === 'paused' ? (string) ($progress['paused_reason'] ?? $progress['message'] ?? '') : '',
+            'paused_reason' => $pause,
             'percent' => (int) ($progress['percent'] ?? ($status === 'completed' ? 100 : 0)),
             'scheduled_progressive' => true,
         ];
@@ -331,11 +415,14 @@ final class ScheduledRestorePointRunner
     /**
      * @return array<string,mixed>
      */
-    private function runProgressiveRestorePoint(array $state, bool $force): array
+    private function runProgressiveRestorePoint(array $state, bool $force, bool $needsCheckpoint): array
     {
         $restoreId = (string) ($state['restore_id'] ?? '');
         $forced = $force || !empty($state['forced']);
         $upload = !empty($state['upload']);
+        $databaseId = (string) ($state['database_backup_id'] ?? '');
+        $destination = $restoreId === '' ? ScheduledTransferQueue::captureDestination()
+            : (string) ($state['destination'] ?? ScheduledTransferQueue::UNBOUND);
 
         if ($restoreId === '') {
             $started = $this->restorePoints->startProgressiveCreate('scheduled_restore_point', [], 0, $this->settings->includeDatabase());
@@ -345,33 +432,56 @@ final class ScheduledRestorePointRunner
 
                 return $started;
             }
+            $upload = false;
+            $needsCheckpoint = true;
+        }
 
-            self::writeProgressState($restoreId, false, $forced);
+        // Pin the source before a batch can finish and remove its capture job.
+        if (($needsCheckpoint || ($force && empty($state['forced'])))
+            && !$this->writeProgressState($restoreId, $upload, $forced, $destination, !empty($state['retry_continuation']), $databaseId, $state['handoff_attempts'] ?? null)) {
+            return $this->checkpointPause($restoreId);
         }
 
         $progress = $upload ? $this->restorePoints->localRestorePointResult($restoreId)
             : $this->restorePoints->runProgressiveCreateBatch($restoreId, self::PROGRESS_BATCH_FILES, self::PROGRESS_MAX_SECONDS);
+        // A worker may have stopped after publishing the manifest but before saving the upload phase.
+        if (!$upload && ($progress['status'] ?? '') === 'failed' && $this->restorePoints->completedLocalManifest($restoreId) !== []) {
+            $progress = $this->restorePoints->localRestorePointResult($restoreId);
+        }
         $status = (string) ($progress['status'] ?? 'failed');
-        if ($status === 'completed' && BackupStorageSettings::fromWordPress()->usesGoogle()) {
+        $transferAttempted = false;
+        if ($upload && $status === 'failed' && $destination !== '' && $destination !== ScheduledTransferQueue::UNBOUND) {
+            // Verification failed before delivery. Hand the pin to the queue before clearing either cursor.
+            $progress['remote_status'] = 'failed';
+            $progress['transfer_blocked'] = true;
+            $progress['destination'] = $destination;
+            $progress['database_backup_id'] = $databaseId;
+        }
+        if ($status === 'completed' && $destination !== '') {
             if (!$upload) {
                 // The local point is durable, so its remote transfer can start on the next tick.
                 $upload = true;
                 $progress['status'] = $status = 'running';
             } else {
-                $progress = BackupStorageManager::fromWordPress()->handleRestorePointCreated($progress);
+                $transferAttempted = true;
+                $progress = BackupStorageManager::fromWordPress()->deliverScheduled($restoreId, $progress, $destination);
                 $remote = (string) ($progress['remote_status'] ?? '');
                 if ($remote !== 'uploaded') {
                     $progress['status'] = $status = $remote === 'paused' ? 'paused' : 'failed';
+                    $progress['remote_status'] = $status;
                     $progress['message'] = (string) ($progress['storage_message'] ?? 'The scheduled Google Drive upload could not be verified.');
                 }
             }
         }
 
-        if (in_array($status, ['running', 'paused'], true)) {
+        if (!$transferAttempted && in_array($status, ['running', 'paused'], true)) {
             // Preserve a paused job cursor. Removing it here would cause the
             // next cron invocation to start a new restore point and abandon
             // the immutable parts already captured.
-            self::writeProgressState($restoreId, $upload, $forced);
+            $databaseId = (string) ($progress['database_backup_id'] ?? $databaseId);
+            if (!$this->writeProgressState($restoreId, $upload, $forced, $destination, $status === 'running', $databaseId)) {
+                return $this->checkpointPause($restoreId);
+            }
             $progress['reason'] = $status === 'paused'
                 ? 'scheduled_restore_point_paused'
                 : 'scheduled_restore_point_continuing';
@@ -379,8 +489,25 @@ final class ScheduledRestorePointRunner
             return $progress;
         }
 
-        self::deleteProgressState();
+        if (($transferAttempted || $status === 'completed' || !empty($progress['transfer_blocked']))
+            && !ScheduledTransferQueue::captured(self::HOOK, $restoreId, $progress)) {
+            $attempts = isset($state['handoff_attempts']) ? max(0, (int) $state['handoff_attempts']) + 1 : 0;
+            $retry = $attempts < self::HANDOFF_RETRIES;
+            if ($this->writeProgressState($restoreId, true, $forced, $destination, $retry, $databaseId, $attempts)
+                && $retry && SchedulerBridge::ensureContinuation(self::HOOK, [self::PROGRESS_CONTINUATION_ARG],
+                    self::PROGRESS_CONTINUATION_DELAY * (1 << $attempts))) {
+                return $this->checkpointPause($restoreId, true);
+            }
+            return $this->checkpointPause($restoreId);
+        }
 
+        self::deleteProgressState();
+        if (self::readProgressState() !== [] || !$this->restorePoints->clearScheduledCheckpoint()) {
+            return $this->checkpointPause($restoreId);
+        }
+        if (($progress['retire_local'] ?? null) instanceof \Closure) {
+            $progress['retire_local']();
+        }
         return $progress;
     }
 
@@ -459,17 +586,9 @@ final class ScheduledRestorePointRunner
         return $transient ? ['owner' => (string) $transient, 'expires' => time() + self::LOCK_TTL] : [];
     }
 
-    private static function scheduleContinuation(): void
+    private static function scheduleContinuation(): bool
     {
-        if (!function_exists('wp_schedule_single_event')) {
-            return;
-        }
-
-        if (function_exists('wp_next_scheduled') && wp_next_scheduled(self::HOOK, [self::PROGRESS_CONTINUATION_ARG])) {
-            return;
-        }
-
-        wp_schedule_single_event(time() + self::PROGRESS_CONTINUATION_DELAY, self::HOOK, [self::PROGRESS_CONTINUATION_ARG]);
+        return SchedulerBridge::ensureContinuation(self::HOOK, [self::PROGRESS_CONTINUATION_ARG], self::PROGRESS_CONTINUATION_DELAY);
     }
 
     private static function clearScheduledEvents(): void
@@ -496,18 +615,42 @@ final class ScheduledRestorePointRunner
         return is_array($state) ? $state : [];
     }
 
-    private static function writeProgressState(string $restoreId, bool $upload, bool $forced): void
+    public static function checkpointNotice(bool $scheduled): string
     {
-        if ($restoreId === '' || !function_exists('update_option')) {
-            return;
-        }
+        return $scheduled
+            ? __('Could not queue the restore point for delivery. An automatic retry is scheduled.', 'xerotact-shield-x-security')
+            : __('Could not save scheduled backup progress. Check the database and local storage, then select Run now to retry.', 'xerotact-shield-x-security');
+    }
 
-        update_option(self::PROGRESS_OPTION, [
+    private function checkpointPause(string $restoreId, bool $scheduled = false): array
+    {
+        $message = self::checkpointNotice($scheduled);
+        return [
+            'status' => 'paused',
             'restore_id' => $restoreId,
+            'reason' => $scheduled ? 'restore_handoff_retry' : 'restore_progress_write_failed',
+            'paused_reason' => $message,
+            'message' => $message,
+        ];
+    }
+
+    private function writeProgressState(string $restoreId, bool $upload, bool $forced, string $destination, bool $retry, string $databaseId, ?int $attempts = null): bool
+    {
+        $state = [
+            'restore_id' => $restoreId,
+            'destination' => $destination,
+            'database_backup_id' => $databaseId,
             'upload' => $upload,
             'forced' => $forced,
+            'retry_continuation' => $retry,
             'updated_at' => self::formatTimestamp(time()),
-        ], false);
+        ];
+        if ($attempts !== null) {
+            $state['handoff_attempts'] = $attempts;
+        }
+        $local = $this->restorePoints->saveScheduledCheckpoint($state);
+        $updated = update_option(self::PROGRESS_OPTION, $state, false);
+        return $local && \ShieldX\Core\RequestCache::confirmOptionWrite(self::PROGRESS_OPTION, $state, $updated);
     }
 
     private static function deleteProgressState(): void
@@ -529,15 +672,20 @@ final class ScheduledRestorePointRunner
         $failed = (string) ($result['status'] ?? '') === 'failed';
         $warningCount = (int) ($result['warning_count'] ?? 0);
         $critical = $failed;
-        $shouldSend = $this->settings->emailReportsEnabled()
-            || ($warningCount > 0 && $this->settings->alertOnWarning())
-            || ($failed && $this->settings->alertOnFailure());
+        $stored = NotificationSettings::stored(ScheduledRestorePointSettings::OPTION_NAME);
+        if (!$stored) {
+            return false;
+        }
+        $settings = new ScheduledRestorePointSettings($stored);
+        $shouldSend = $settings->emailReportsEnabled()
+            || ($warningCount > 0 && $settings->alertOnWarning())
+            || ($failed && $settings->alertOnFailure());
 
-        if (!$critical || !$shouldSend || !NotificationManager::allowsImmediateMail($critical)) {
+        if ((!$critical && ($warningCount < 1 || ($result['status'] ?? '') !== 'completed')) || !$shouldSend || !NotificationManager::allowsImmediateMail($critical)) {
             return false;
         }
 
-        $recipients = $this->notificationRecipients();
+        $recipients = $settings->deliveryRecipients();
         if (empty($recipients)) {
             return false;
         }
@@ -547,25 +695,9 @@ final class ScheduledRestorePointRunner
         return NotificationMail::send(
             $recipients,
             $subject,
-            EmailTemplate::render($subject, $this->mailContent($result), 'SHIELD-X scheduled restore point report')
+            EmailTemplate::render($subject, $this->mailContent($result), 'SHIELD-X scheduled restore point report'),
+            $failed ? 'restore_point.scheduled_failed' : 'restore_point.scheduled_completed'
         );
-    }
-
-    /**
-     * @return array<int,string>
-     */
-    private function notificationRecipients(): array
-    {
-        $recipients = $this->settings->recipients();
-
-        if (!empty($recipients)) {
-            return $recipients;
-        }
-
-        $adminEmail = function_exists('get_option') ? (string) get_option('admin_email', '') : '';
-        $adminEmail = function_exists('sanitize_email') ? sanitize_email($adminEmail) : $adminEmail;
-
-        return filter_var($adminEmail, FILTER_VALIDATE_EMAIL) ? [$adminEmail] : [];
     }
 
     /**

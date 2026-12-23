@@ -40,7 +40,7 @@ final class TargetedOptionJournal
             return function_exists('is_multisite') && is_multisite();
         };
         $this->siteSource = $siteSource ?: static function (): string {
-            return function_exists('site_url') ? (string) site_url('/') : 'standalone';
+            return function_exists('site_url') ? self::wordpressSiteUrl() : 'standalone';
         };
     }
 
@@ -506,7 +506,7 @@ final class TargetedOptionJournal
     /** Reserve one receipt across interrupted remote tombstone transfers. */
     public function reserveRemoteTombstone(string $id, string $jobId, int $generation, string $receiptHash, array $fence): void
     {
-        if (!function_exists('fsync')) {
+        if (!BackupSync::available()) {
             throw new \RuntimeException('Durable remote deletion storage is unavailable.');
         }
         if (preg_match('/^job-[0-9]{8}-[0-9]{6}-[a-f0-9]{32}$/D', $jobId) !== 1 || $generation < 1
@@ -539,7 +539,7 @@ final class TargetedOptionJournal
                     throw new \RuntimeException('The remote deletion lease could not be created.');
                 }
                 try {
-                    if (!@chmod($path, 0600) || fwrite($handle, $encrypted) !== strlen($encrypted) || !fflush($handle) || !fsync($handle)) {
+                    if (!@chmod($path, 0600) || fwrite($handle, $encrypted) !== strlen($encrypted) || !fflush($handle) || !BackupSync::sync($handle)) {
                         throw new \RuntimeException('The remote deletion lease could not be persisted.');
                     }
                 } finally {
@@ -762,6 +762,16 @@ final class TargetedOptionJournal
             throw new \InvalidArgumentException('The targeted backup receipt is invalid.');
         }
         return $this->decodeReceipt($id, $receipt);
+    }
+
+    /** Pin the scheme to this blog's installation URL even when cron runs without TLS. */
+    public static function wordpressSiteUrl(): string
+    {
+        $configured = function_exists('get_option') ? get_option('siteurl') : '';
+        if (is_string($configured) && preg_match('#^(https?)://#i', $configured, $match)) {
+            return (string) site_url('/', strtolower($match[1]));
+        }
+        return (string) site_url('/');
     }
 
     /** An opaque site identifier; neither the URL nor the site key is exposed. */
@@ -1133,7 +1143,7 @@ final class TargetedOptionJournal
 
     private function persistReceipt(string $dir, string $stored): void
     {
-        if (!function_exists('fsync')) {
+        if (!BackupSync::available()) {
             throw new \RuntimeException('Durable targeted backup storage is unavailable.');
         }
         $temp = $dir . '/.receipt-' . bin2hex(random_bytes(16)) . '.tmp';
@@ -1143,7 +1153,7 @@ final class TargetedOptionJournal
             throw new \RuntimeException('The targeted backup could not be written.');
         }
         try {
-            if (!@chmod($temp, 0600) || fwrite($handle, $stored) !== strlen($stored) || !fflush($handle) || !fsync($handle)) {
+            if (!@chmod($temp, 0600) || fwrite($handle, $stored) !== strlen($stored) || !fflush($handle) || !BackupSync::sync($handle)) {
                 throw new \RuntimeException('The targeted backup could not be durably written.');
             }
         } catch (\Throwable $error) {
@@ -1205,14 +1215,14 @@ final class TargetedOptionJournal
     private function writeRemoteController(string $dir, string $id, array $state): void
     {
         $stored = CryptoBox::protect(serialize($state), $this->key, 'targeted-controller/' . $id);
-        if ($stored === '' || strlen($stored) > 65536 || !function_exists('fsync')) { throw new \RuntimeException('The remote controller record cannot be secured.'); }
+        if ($stored === '' || strlen($stored) > 65536 || !BackupSync::available()) { throw new \RuntimeException('The remote controller record cannot be secured.'); }
         $path = $dir . '/remote-controller';
         $temp = $dir . '/.controller-' . bin2hex(random_bytes(16)) . '.tmp';
         if (is_link($path)) { throw new \RuntimeException('The remote controller path is unsafe.'); }
         $handle = @fopen($temp, 'x+b');
         if (!is_resource($handle)) { throw new \RuntimeException('The remote controller record cannot be written.'); }
         try {
-            if (!chmod($temp, 0600) || fwrite($handle, $stored) !== strlen($stored) || !fflush($handle) || !fsync($handle)) {
+            if (!chmod($temp, 0600) || fwrite($handle, $stored) !== strlen($stored) || !fflush($handle) || !BackupSync::sync($handle)) {
                 throw new \RuntimeException('The remote controller record cannot be written durably.');
             }
         } catch (\Throwable $error) { fclose($handle); @unlink($temp); throw $error; }
@@ -1223,7 +1233,7 @@ final class TargetedOptionJournal
 
     private function syncDirectory(string $directory): void
     {
-        if (!function_exists('fsync') || is_link($directory)) {
+        if (!BackupSync::available() || is_link($directory)) {
             throw new \RuntimeException('Durable targeted backup storage is unavailable.');
         }
         // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Syncs private directory metadata after publication.
@@ -1232,7 +1242,7 @@ final class TargetedOptionJournal
             throw new \RuntimeException('The targeted backup directory cannot be synchronized.');
         }
         try {
-            if (!fsync($handle)) {
+            if (!BackupSync::sync($handle)) {
                 throw new \RuntimeException('The targeted backup directory cannot be synchronized.');
             }
         } finally {

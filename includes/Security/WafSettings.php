@@ -262,6 +262,7 @@ final class WafSettings
     public function assessRequest(array $request): array
     {
         $ip = (string) ($request['ip'] ?? '');
+        $ip = ClientIpResolver::normalizeIp($ip) ?: $ip;
         $userAgent = (string) ($request['user_agent'] ?? '');
         $referrer = $this->referrerFromRequest($request);
         $country = $this->countryFromRequest($request);
@@ -366,10 +367,10 @@ final class WafSettings
             return '';
         }
 
-        $base = self::wordPressBasePath();
+        $base = self::pluginsBasePath();
         foreach ($this->pluginWhitelist() as $slug) {
-            $pluginDirectory = $base . '/wp-content/plugins/' . $slug . '/';
-            $singleFilePlugin = $base . '/wp-content/plugins/' . $slug . '.php';
+            $pluginDirectory = $base . '/' . $slug . '/';
+            $singleFilePlugin = $base . '/' . $slug . '.php';
 
             if (strpos($path, $pluginDirectory) === 0 || $path === $singleFilePlugin) {
                 return $slug;
@@ -415,7 +416,7 @@ final class WafSettings
         bool $clearRuleBlockOverrides = true
     ): array
     {
-        $ip = filter_var($ip, FILTER_VALIDATE_IP) ? $ip : '';
+        $ip = ClientIpResolver::normalizeIp($ip);
         $ipBlockEntriesRemoved = 0;
         $temporaryBlocksRemoved = 0;
         $ruleBlockOverridesRemoved = 0;
@@ -576,8 +577,9 @@ final class WafSettings
             'ip_allowlist' => self::uniqueCleanList(self::coerceList($settings['ip_allowlist'] ?? []), [self::class, 'sanitizeIpRange']),
             'ip_blocklist' => self::uniqueCleanList(self::coerceList($settings['ip_blocklist'] ?? []), [self::class, 'sanitizeIpRange']),
             'country_blocklist' => self::uniqueCleanList(self::coerceList($settings['country_blocklist'] ?? []), [self::class, 'sanitizeCountryCode']),
-            'user_agent_blocklist' => self::uniqueCleanList(self::coerceList($settings['user_agent_blocklist'] ?? []), [self::class, 'sanitizeTextToken']),
-            'referrer_blocklist' => self::uniqueCleanList(self::coerceList($settings['referrer_blocklist'] ?? []), [self::class, 'sanitizeTextToken']),
+            // Browser names and web addresses can contain commas.
+            'user_agent_blocklist' => self::uniqueCleanList(self::coerceList($settings['user_agent_blocklist'] ?? [], false), [self::class, 'sanitizeTextToken']),
+            'referrer_blocklist' => self::uniqueCleanList(self::coerceList($settings['referrer_blocklist'] ?? [], false), [self::class, 'sanitizeTextToken']),
             'hostname_blocklist' => self::uniqueCleanList(self::coerceList($settings['hostname_blocklist'] ?? []), [self::class, 'sanitizeHostnameToken']),
             'hostname_resolution_enabled' => self::toBool($settings['hostname_resolution_enabled'] ?? false),
             'reputation_enabled' => self::toBool($settings['reputation_enabled'] ?? false),
@@ -585,7 +587,7 @@ final class WafSettings
             'reputation_allowlist' => self::uniqueCleanList(self::coerceList($settings['reputation_allowlist'] ?? []), [self::class, 'sanitizeReputationToken']),
             'reputation_ip_blocklist' => self::uniqueCleanList(self::coerceList($settings['reputation_ip_blocklist'] ?? []), [self::class, 'sanitizeIpRange']),
             'reputation_hostname_blocklist' => self::uniqueCleanList(self::coerceList($settings['reputation_hostname_blocklist'] ?? []), [self::class, 'sanitizeHostnameToken']),
-            'reputation_user_agent_blocklist' => self::uniqueCleanList(self::coerceList($settings['reputation_user_agent_blocklist'] ?? []), [self::class, 'sanitizeTextToken']),
+            'reputation_user_agent_blocklist' => self::uniqueCleanList(self::coerceList($settings['reputation_user_agent_blocklist'] ?? [], false), [self::class, 'sanitizeTextToken']),
             'reputation_last_refresh' => max(0, (int) ($settings['reputation_last_refresh'] ?? 0)),
             'reputation_last_attempt' => max(0, (int) ($settings['reputation_last_attempt'] ?? 0)),
             'reputation_last_status' => self::sanitizeTextToken((string) ($settings['reputation_last_status'] ?? '')),
@@ -620,13 +622,28 @@ final class WafSettings
      * @param mixed $value
      * @return array<int,mixed>
      */
-    private static function coerceList($value): array
+    private static function coerceList($value, bool $splitCommas = true): array
     {
         if (is_string($value)) {
-            return preg_split('~[\r\n,]+~', $value) ?: [];
+            return preg_split($splitCommas ? '~[\r\n,]+~' : '~[\r\n]+~', $value) ?: [];
         }
 
         return is_array($value) ? $value : [];
+    }
+
+    /**
+     * Browser names saved by earlier versions could be split at the comma in
+     * "(KHTML, like Gecko)". Each half matches many ordinary browsers. A half has
+     * unbalanced brackets; entries at the length limit may only be shortened.
+     *
+     * @param array<int,mixed> $entries
+     * @return array<int,string>
+     */
+    public static function incompleteUserAgentEntries(array $entries): array
+    {
+        return array_values(array_filter(array_map('strval', $entries), static function (string $entry): bool {
+            return strlen($entry) < 160 && substr_count($entry, '(') !== substr_count($entry, ')');
+        }));
     }
 
     /**
@@ -975,7 +992,8 @@ final class WafSettings
     {
         [$range, $prefix] = explode('/', $cidr, 2);
         $prefix = (int) $prefix;
-        if (!filter_var($ip, FILTER_VALIDATE_IP) || !filter_var($range, FILTER_VALIDATE_IP)) {
+        $ip = ClientIpResolver::normalizeIp($ip);
+        if ($ip === '' || !filter_var($range, FILTER_VALIDATE_IP)) {
             return false;
         }
 
@@ -1063,11 +1081,51 @@ final class WafSettings
             return true;
         }
 
-        if ($this->matchedHostnameToken($hostname, $allowlist) !== '') {
-            return true;
+        // The owner of an address chooses its reverse name, so a name is trusted
+        // only when it also resolves back to that address.
+        return $this->matchedHostnameToken($hostname, $allowlist) !== '' && self::hostnameResolvesToIp($hostname, $ip);
+    }
+
+    private static function hostnameResolvesToIp(string $hostname, string $ip): bool
+    {
+        $hostname = self::sanitizeHostnameToken($hostname);
+        $packedIp = filter_var($ip, FILTER_VALIDATE_IP) && function_exists('inet_pton') ? inet_pton($ip) : false;
+        if ($hostname === '' || !is_string($packedIp)) {
+            return false;
         }
 
-        return false;
+        $cacheKey = 'shieldx_hostok_' . hash('sha256', $ip . '|' . $hostname);
+        if (function_exists('get_transient')) {
+            $cached = get_transient($cacheKey);
+            if (is_string($cached) && in_array($cached, ['yes', 'no'], true)) {
+                return $cached === 'yes';
+            }
+        }
+
+        $addresses = [];
+        if (strlen($packedIp) === 16) {
+            $records = function_exists('dns_get_record') ? @dns_get_record($hostname, DNS_AAAA) : false;
+            foreach (is_array($records) ? $records : [] as $record) {
+                $addresses[] = (string) ($record['ipv6'] ?? '');
+            }
+        } elseif (function_exists('gethostbynamel')) {
+            $addresses = gethostbynamel($hostname) ?: [];
+        }
+
+        $verified = false;
+        foreach ($addresses as $address) {
+            if (filter_var($address, FILTER_VALIDATE_IP) && inet_pton($address) === $packedIp) {
+                $verified = true;
+                break;
+            }
+        }
+
+        if (function_exists('set_transient')) {
+            // Retry a failed lookup sooner, but never on every request.
+            set_transient($cacheKey, $verified ? 'yes' : 'no', $addresses !== [] ? 43200 : 900);
+        }
+
+        return $verified;
     }
 
     /**
@@ -1173,15 +1231,23 @@ final class WafSettings
         return substr($path, -1) === '~';
     }
 
-    private static function wordPressBasePath(): string
+    private static function pluginsBasePath(): string
     {
-        if (!function_exists('home_url')) {
-            return '';
+        // WordPress and its content folder can live below or beside the home address.
+        $url = defined('WP_PLUGIN_URL') ? (string) constant('WP_PLUGIN_URL') : (function_exists('plugins_url') ? (string) plugins_url() : '');
+        $path = self::urlPath($url);
+        if ($path !== '') {
+            return $path;
         }
 
-        $parts = function_exists('wp_parse_url') ? wp_parse_url((string) home_url('/')) : [];
+        return self::urlPath(function_exists('home_url') ? (string) home_url('/') : '') . '/wp-content/plugins';
+    }
+
+    private static function urlPath(string $url): string
+    {
+        $parts = $url !== '' && function_exists('wp_parse_url') ? wp_parse_url($url) : [];
         $path = is_array($parts) && isset($parts['path']) ? $parts['path'] : '';
-        if (!is_string($path) || $path === '' || $path === '/') {
+        if (!is_string($path) || trim($path, '/') === '') {
             return '';
         }
 

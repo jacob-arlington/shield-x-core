@@ -16,6 +16,11 @@ final class Hardening
 {
     private const FILE_EDIT_MARKER_START = '/* BEGIN SHIELD-X DISALLOW_FILE_EDIT */';
     private const FILE_EDIT_MARKER_END = '/* END SHIELD-X DISALLOW_FILE_EDIT */';
+    // https://jetpack.com/ips-v4.txt — the three listed 192.0.x.0/20 networks are within /18.
+    private const JETPACK_NETWORKS = [
+        '122.248.245.244/32', '54.217.201.243/32', '54.232.116.4/32',
+        '192.0.64.0/18', '195.234.108.0/22',
+    ];
     private const ROOT_RULES_MARKER = 'SHIELD-X HARDENING ROOT RULES';
     private const DATA_NO_EXEC_MARKER = 'SHIELD-X HARDENING NO EXEC';
     private const HTACCESS_PREFLIGHT_OPTION = 'shieldx_hardening_htaccess_preflight';
@@ -98,8 +103,10 @@ final class Hardening
             add_filter('wp_sitemaps_add_provider', [$this, 'filterUsersSitemap'], 999, 2);
         }
 
-        if ($this->settings->blockXmlRpc()) {
+        if ($this->settings->xmlRpcMode() === 'block') {
             add_filter('xmlrpc_enabled', '__return_false', 999);
+        } elseif ($this->settings->xmlRpcMode() === 'trusted') {
+            add_filter('xmlrpc_methods', [self::class, 'jetpackMethodsOnly'], PHP_INT_MAX);
         }
 
         if ($this->settings->disablePingbacks()) {
@@ -453,7 +460,7 @@ final class Hardening
 
         $receiptBefore = null;
         $receiptAfter = null;
-        $writeMode = 0644;
+        $writeMode = self::existingFileMode($path);
         if ($setupReceipt !== null) {
             $receiptBefore = self::setupFileState('config', $contents);
             $receiptAfter = self::setupFileState('config', $updated);
@@ -1273,7 +1280,7 @@ final class Hardening
         }
 
         // phpcs:ignore WordPress.Security.NonceVerification.Missing -- This helper only extracts a POSTed nonce; adminWriteGuard() verifies it immediately.
-        $post = isset($_POST) && is_array($_POST) ? $_POST : [];
+        $post = !empty($_POST) && is_array($_POST) ? $_POST : [];
         $post = function_exists('wp_unslash') ? wp_unslash($post) : $post;
 
         foreach (['_wpnonce', '_ajax_nonce'] as $key) {
@@ -1349,7 +1356,11 @@ final class Hardening
 
         return [
             self::measure('default_admin_username', 'Change default administrator username', $adminUsernameStatus, $adminUsernameStatus === 'ready' ? 'No admin login named "admin" detected.' : 'A login named "admin" exists. Rename through a guided user-management workflow.', 'Manual review'),
-            self::measure('xmlrpc', 'Block access to xmlrpc.php', $settings->blockXmlRpc() ? 'ready' : 'warning', $settings->blockXmlRpc() ? 'Blocked by WordPress runtime and supported web-server rules.' : 'Enable XML-RPC blocking if the site does not need Jetpack, mobile apps, or remote publishing.', 'Reversible'),
+            self::measure('xmlrpc', 'XML-RPC protection', $settings->blockXmlRpc() ? 'ready' : 'warning', [
+                'trusted' => 'Only signed Jetpack and WordPress.com requests from Jetpack networks are allowed.',
+                'block' => 'All XML-RPC requests are blocked.',
+                'allow' => 'XML-RPC is unrestricted by this control.',
+            ][$settings->xmlRpcMode()], 'Reversible'),
             self::measure('wp_includes_php', 'Forbid execution of PHP scripts in wp-includes', $settings->directCoreAccessProtection() ? 'ready' : 'warning', $settings->directCoreAccessProtection() ? 'Direct wp-includes PHP requests are denied.' : 'Enable direct core access protection.', 'Reversible'),
             self::measure('uploads_php', 'Forbid execution of PHP scripts in wp-content/uploads', $settings->dataPhpExecutionProtection() ? 'ready' : 'warning', $settings->dataPhpExecutionProtection() ? 'Data-directory PHP execution deny stubs are managed.' : 'Enable data-directory PHP execution protection.', 'Reversible'),
             self::measure('admin_script_concat', 'Disable scripts concatenation for WordPress admin panel', $settings->disableAdminScriptsConcatenation() ? 'ready' : 'warning', $settings->disableAdminScriptsConcatenation() ? 'Admin script concatenation is disabled at runtime.' : 'Enable this if admin asset debugging or proxy compatibility needs it.', 'Reversible'),
@@ -1481,7 +1492,7 @@ final class Hardening
                 && preg_match('/^\d+$/D', (string) wp_unslash($_POST['author'])) === 1,
             // phpcs:enable WordPress.Security.NonceVerification.Missing
             'user_agent' => self::serverText('HTTP_USER_AGENT'),
-        ], $this->settings);
+        ] + self::xmlRpcRequestContext(), $this->settings);
 
         if (($decision['action'] ?? 'allow') !== 'block') {
             return;
@@ -1608,7 +1619,10 @@ final class Hardening
         $query = isset($request['query']) && is_array($request['query']) ? $request['query'] : [];
         $userAgent = (string) ($request['user_agent'] ?? '');
 
-        if ($settings->blockXmlRpc() && self::isXmlRpcPath($path)) {
+        if ($settings->blockXmlRpc()
+            && (self::isXmlRpcPath($path) || !empty($request['xmlrpc_request']))
+            && !($settings->xmlRpcMode() === 'trusted' && self::isTrustedJetpackRequest($request))
+        ) {
             return ['action' => 'block', 'reason' => 'hardening_xmlrpc', 'matched_value' => $path];
         }
 
@@ -2331,11 +2345,136 @@ final class Hardening
         return true;
     }
 
+    /**
+     * Older networks deliver uploads through wp-includes/ms-files.php, so the
+     * direct-access rule must leave that one file reachable on a network.
+     * Its public "files/" addresses may name archives; a real file on disk with
+     * such an address stays blocked.
+     */
+    public static function allowNetworkFileHandler(string $rules): string
+    {
+        if (!function_exists('is_multisite') || !is_multisite()) {
+            return $rules;
+        }
+        $extensions = '[^/]+\.(bak|backup|old|orig|save|sql|zip|tar|gz)$ - [F,L]';
+
+        return str_replace(
+            ['^wp-includes/[^/]+\.php$', 'RewriteRule (^|/)' . $extensions],
+            [
+                '^wp-includes/(?!ms-files\.php$)[^/]+\.php$',
+                'RewriteRule ^(?!([_0-9a-zA-Z-]+/)?files/)(.*/)?' . $extensions . "\n"
+                    . "  RewriteCond %{REQUEST_URI} !/wp-content/uploads/ [NC]\n"
+                    . "  RewriteCond %{REQUEST_FILENAME} -f\n"
+                    . '  RewriteRule (^|/)' . $extensions,
+            ],
+            $rules
+        );
+    }
+
+    /**
+     * Find where root rules must go so an earlier rewrite rule cannot end
+     * processing first. WordPress network rules pass every existing file
+     * through with "RewriteRule ^ - [L]". Null means the end of the file works.
+     */
+    public static function rootRulesOffset(string $contents): ?int
+    {
+        preg_match_all('/^[^\n]*/m', $contents, $lines, PREG_OFFSET_CAPTURE);
+        $group = null;
+        $groupEnd = '';
+        $depth = 0;
+        $run = null;
+        foreach ($lines[0] as [$line, $offset]) {
+            $line = trim($line);
+            if ($group !== null && $groupEnd !== '') {
+                if ($line === $groupEnd) {
+                    $group = null;
+                    $groupEnd = '';
+                    continue;
+                }
+            } elseif (strpos($line, '</') === 0) {
+                $depth = max(0, $depth - 1);
+                $group = $depth === 0 ? null : $group;
+                $run = null;
+                continue;
+            } elseif (strpos($line, '<') === 0) {
+                $group = $group ?? $offset;
+                $depth++;
+                continue;
+            } elseif ($group === null && preg_match('/^# (BEGIN|END) (.+)$/', $line, $marker) === 1) {
+                $run = null;
+                if ($marker[1] === 'BEGIN' && preg_match('/^[ \t]*# END ' . preg_quote($marker[2], '/') . '[ \t]*\r?$/m', $contents, $end, 0, $offset) === 1) {
+                    $group = $offset;
+                    $groupEnd = '# END ' . $marker[2];
+                }
+                continue;
+            }
+            if ($line === '' || $line[0] === '#') {
+                continue;
+            }
+            if (stripos($line, 'Rewrite') !== 0) {
+                $run = null;
+                continue;
+            }
+            $run = $run ?? $offset;
+            if (self::rewriteRulePassesProtectedFiles($line)) {
+                return $group ?? $run;
+            }
+        }
+
+        return null;
+    }
+
+    private static function rewriteRulePassesProtectedFiles(string $line): bool
+    {
+        if (preg_match('/^RewriteRule\s+("(?:[^"\\\\]|\\\\.)*"|\S+)\s+("(?:[^"\\\\]|\\\\.)*"|\S+)\s+\[([^\]]*)\]/i', $line, $rule) !== 1) {
+            return false;
+        }
+        $flags = array_map(static function (string $flag): string {
+            return strtoupper(trim(explode('=', $flag, 2)[0]));
+        }, explode(',', $rule[3]));
+        if (array_intersect($flags, ['L', 'LAST', 'END']) === []
+            || array_intersect($flags, ['F', 'FORBIDDEN', 'G', 'GONE', 'R', 'REDIRECT', 'P', 'PROXY']) !== []) {
+            return false;
+        }
+        $pattern = trim($rule[1], '"');
+        $negated = strpos($pattern, '!') === 0;
+        $pattern = "\x01" . ($negated ? substr($pattern, 1) : $pattern) . "\x01" . (array_intersect($flags, ['NC', 'NOCASE']) !== [] ? 'i' : '');
+        $target = trim($rule[2], '"');
+        foreach (['wp-includes/version.php', 'wp-admin/includes/file.php', 'backup.sql'] as $path) {
+            // An administrator's pattern may be invalid here; it then counts as no match.
+            if (@preg_match($pattern, $path, $matches) !== ($negated ? 0 : 1)) {
+                continue;
+            }
+            $result = preg_replace_callback('/\$(\d)/', static function (array $reference) use ($matches): string {
+                return (string) ($matches[(int) $reference[1]] ?? '');
+            }, $target);
+            if ($target === '-' || ltrim((string) $result, '/') === $path) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static function rootHtaccessBody(HardeningSettings $settings): string
     {
         $parts = [];
 
-        if ($settings->blockXmlRpc()) {
+        if ($settings->xmlRpcMode() === 'trusted') {
+            $networks = implode(' ', self::JETPACK_NETWORKS);
+            $parts[] = implode("\n", [
+                '<Files "xmlrpc.php">',
+                '  <IfModule mod_authz_core.c>',
+                '    Require ip ' . $networks,
+                '  </IfModule>',
+                '  <IfModule !mod_authz_core.c>',
+                '    Order deny,allow',
+                '    Deny from all',
+                '    Allow from ' . $networks,
+                '  </IfModule>',
+                '</Files>',
+            ]);
+        } elseif ($settings->blockXmlRpc()) {
             $parts[] = <<<'HTACCESS'
 <Files "xmlrpc.php">
   <IfModule mod_authz_core.c>
@@ -2361,6 +2500,7 @@ HTACCESS;
   RewriteRule ^wp-includes/theme-compat/ - [F,L]
 </IfModule>
 HTACCESS;
+            $parts[] = self::allowNetworkFileHandler((string) array_pop($parts));
         }
 
         if ($settings->directoryBrowsingProtection()) {
@@ -2386,6 +2526,7 @@ HTACCESS;
   RewriteRule (^|/)[^/]+\.(bak|backup|old|orig|save|sql|zip|tar|gz)$ - [F,L]
 </IfModule>
 HTACCESS;
+            $parts[] = self::allowNetworkFileHandler((string) array_pop($parts));
         }
 
         return implode("\n\n", $parts);
@@ -3465,10 +3606,11 @@ HTACCESS;
         }
 
         $block = self::markedHtaccessBlock($marker, $body);
-        $next = self::normalizeHtaccessContent($without) . $block . "\n";
+        $next = self::insertHtaccessBlock(self::normalizeHtaccessContent($without), $marker, $block);
         if ($next === $existing || (substr_count($existing, '# BEGIN ' . $marker) === 1
             && substr_count($existing, '# END ' . $marker) === 1
-            && strpos("\n" . $existing . "\n", "\n" . $block . "\n") !== false)) {
+            && strpos("\n" . $existing . "\n", "\n" . $block . "\n") !== false
+            && self::htaccessBlockIsEffective($existing, $marker, $block))) {
             return [
                 'changed' => false,
                 'status' => 'active',
@@ -3485,10 +3627,28 @@ HTACCESS;
         ];
     }
 
+    /** Append a block, or put root rules before a rule that would skip them. */
+    private static function insertHtaccessBlock(string $contents, string $marker, string $block): string
+    {
+        $offset = $marker === self::ROOT_RULES_MARKER ? self::rootRulesOffset($contents) : null;
+
+        return $offset === null
+            ? $contents . $block . "\n"
+            : substr($contents, 0, $offset) . $block . "\n" . rtrim(substr($contents, $offset)) . "\n";
+    }
+
+    private static function htaccessBlockIsEffective(string $contents, string $marker, string $block): bool
+    {
+        $position = strpos($contents, $block);
+        $offset = $marker === self::ROOT_RULES_MARKER ? self::rootRulesOffset($contents) : null;
+
+        return $position !== false && ($offset === null || $position < $offset);
+    }
+
     private static function writeSetupHtaccess(string $path, string $marker, ?string $before, ?string $after, ?callable $receipt): bool
     {
         if ($receipt === null) {
-            return $after === null ? self::deleteFile($path) : self::writeHostFile($path, $after, 0644);
+            return $after === null ? self::deleteFile($path) : self::writeHostFile($path, $after, self::existingFileMode($path));
         }
         $kind = $marker === self::ROOT_RULES_MARKER ? 'root' : 'data';
         $beforeState = self::setupFileState($kind, $before);
@@ -3524,6 +3684,15 @@ HTACCESS;
         // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Exact local host-file comparison is required for the scoped restore receipt.
         $current = file_get_contents($path);
         return is_string($current) && hash_equals($expected, $current);
+    }
+
+    /** A rewrite must never widen a file the host or administrator restricted. */
+    private static function existingFileMode(string $path): int
+    {
+        clearstatcache(true, $path);
+        $permissions = is_file($path) ? fileperms($path) : false;
+
+        return is_int($permissions) && ($permissions & 07777) !== 0 ? $permissions & 07777 : 0644;
     }
 
     private static function setupFileMode(string $path): int
@@ -3570,6 +3739,7 @@ HTACCESS;
      * Fragments are not a backup: recovery requires encrypted full preimages.
      * The caller must revalidate every guard under an operation lock before writing.
      *
+     * @param bool $preserveModes Kept for existing callers; current file modes are always preserved.
      * @return array{files:array<int,array<string,mixed>>,guards:array<int,array<string,mixed>>}
      */
     public static function planFileWrites(HardeningSettings $settings, bool $fileEdit, bool $webRules, string $rootDir = '', string $contentDir = '', string $configPath = '', bool $preserveModes = false, bool $includeProjections = false): array
@@ -3623,7 +3793,7 @@ HTACCESS;
                 throw new \RuntimeException((string) $projection['message']);
             }
             if (!empty($projection['changed'])) {
-                $file = self::plannedManagedFile($configPath, 'config', $contents, (string) $projection['contents'], $preserveModes);
+                $file = self::plannedManagedFile($configPath, 'config', $contents, (string) $projection['contents']);
                 $planned[] = $file;
                 if ($includeProjections) {
                     $projections[$configPath] = ['mode' => $file['after']['mode']];
@@ -3671,7 +3841,7 @@ HTACCESS;
                 $guards[] = $guard;
                 $projection = self::projectMarkedHtaccess($before ?? '', $target['marker'], $target['body'], $target['delete_empty']);
                 if ($projection['changed']) {
-                    $file = self::plannedManagedFile($target['path'], $target['kind'], $before, $projection['contents'], $preserveModes);
+                    $file = self::plannedManagedFile($target['path'], $target['kind'], $before, $projection['contents']);
                     $planned[] = $file;
                     if ($includeProjections) {
                         $projections[$target['path']] = ['mode' => $file['after']['mode'], 'rule' => $projection['contents']];
@@ -3768,7 +3938,7 @@ HTACCESS;
     }
 
     /** @return array<string,mixed> */
-    private static function plannedManagedFile(string $path, string $kind, ?string $before, ?string $after, bool $preserveModes): array
+    private static function plannedManagedFile(string $path, string $kind, ?string $before, ?string $after): array
     {
         if (is_link($path) || !is_dir(dirname($path)) || !is_string(realpath(dirname($path)))) {
             throw new \RuntimeException('A hardening file path is unavailable or unsafe.');
@@ -3776,7 +3946,7 @@ HTACCESS;
         $beforeState = self::setupFileState($kind, $before);
         $afterState = self::setupFileState($kind, $after);
         $beforeState['mode'] = $before !== null ? self::setupFileMode($path) : null;
-        $afterState['mode'] = $after === null ? null : ($preserveModes && $before !== null ? $beforeState['mode'] : 0644);
+        $afterState['mode'] = $after === null ? null : ($before !== null ? $beforeState['mode'] : 0644);
         $beforeState['content_hash'] = $before === null ? '' : hash('sha256', $before);
         $afterState['content_hash'] = $after === null ? '' : hash('sha256', $after);
 
@@ -4020,7 +4190,7 @@ HTACCESS;
                     }
                     $restored = substr_replace($restored, $old['fragment'], $position, strlen($new['fragment']));
                 } elseif ($old['fragment'] !== '') {
-                    $restored = rtrim($restored) . "\n" . $old['fragment'] . "\n";
+                    $restored = self::insertHtaccessBlock(rtrim($restored) . "\n", $target['kind'] === 'root' ? self::ROOT_RULES_MARKER : self::DATA_NO_EXEC_MARKER, $old['fragment']);
                 }
                 if (empty($old['exists']) && trim($restored) === '') {
                     $restored = null;
@@ -4101,7 +4271,7 @@ HTACCESS;
             return 'not_applied';
         }
 
-        return strpos($contents, self::markedHtaccessBlock($marker, $body)) !== false ? 'active' : 'needs_apply';
+        return self::htaccessBlockIsEffective($contents, $marker, self::markedHtaccessBlock($marker, $body)) ? 'active' : 'needs_apply';
     }
 
     private static function markedHtaccessBlock(string $marker, string $body): string
@@ -4245,8 +4415,15 @@ HTACCESS;
 
         $temporary = rtrim(str_replace('\\', '/', $directory), '/') . '/.' . $basename . '.shieldx-' . $token . '.tmp';
         $filesystem = FilesystemAdapter::fromWordPress();
-        $written = $filesystem->putContents($temporary, $contents, $mode);
+        // Set the mode on an empty file first, so the credentials are never briefly readable by others.
+        // The owner needs write access for the second step, which then sets the exact mode.
+        $written = $filesystem->putContents($temporary, '', $mode | 0200);
+        if (!empty($written['ok'])) {
+            $written = $filesystem->putContents($temporary, $contents, $mode);
+        }
         if (empty($written['ok'])) {
+            $filesystem->delete($temporary);
+
             return false;
         }
 
@@ -4282,6 +4459,58 @@ HTACCESS;
         }
 
         return strpos($contents, '<?') !== false;
+    }
+
+    /** @return array<string,mixed> */
+    private static function xmlRpcRequestContext(): array
+    {
+        if (!defined('XMLRPC_REQUEST') || !XMLRPC_REQUEST) {
+            return [];
+        }
+
+        return [
+            'xmlrpc_request' => true,
+            'jetpack_target' => ($_GET['for'] ?? null) === 'jetpack',
+            'method' => self::serverText('REQUEST_METHOD'),
+            'remote_addr' => ClientIpResolver::remoteAddr($_SERVER),
+            // Jetpack Connection fires this filter only after signature and nonce verification.
+            // Re-running its verifier in a new manager would consume the same nonce twice.
+            'jetpack_verified' => did_filter('jetpack_signature_check_token') > 0,
+        ];
+    }
+
+    public static function isVerifiedJetpackXmlRpc(): bool
+    {
+        return self::isTrustedJetpackRequest(self::xmlRpcRequestContext())
+            && HardeningSettings::fromWordPress()->xmlRpcMode() === 'trusted';
+    }
+
+    /** @param array<string,mixed> $request */
+    private static function isTrustedJetpackRequest(array $request): bool
+    {
+        if (($request['xmlrpc_request'] ?? false) !== true
+            || ($request['method'] ?? '') !== 'POST'
+            || ($request['jetpack_target'] ?? false) !== true
+            || ($request['jetpack_verified'] ?? false) !== true
+        ) {
+            return false;
+        }
+
+        foreach (self::JETPACK_NETWORKS as $network) {
+            if (ClientIpResolver::ipInCidr((string) ($request['remote_addr'] ?? ''), $network)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** @param array<string,mixed> $methods @return array<string,mixed> */
+    public static function jetpackMethodsOnly(array $methods): array
+    {
+        return array_filter($methods, static function ($name): bool {
+            return strpos((string) $name, 'jetpack.') === 0;
+        }, ARRAY_FILTER_USE_KEY);
     }
 
     private static function isXmlRpcPath(string $path): bool
@@ -4414,15 +4643,22 @@ HTACCESS;
 
     private static function insertFileEditBlock(string $contents, string $block): ?string
     {
-        foreach ([
-            "/* That's all, stop editing! Happy publishing. */",
-            "require_once ABSPATH . 'wp-settings.php';",
-            'require_once ABSPATH . "wp-settings.php";',
-        ] as $anchor) {
-            $position = strpos($contents, $anchor);
-            if ($position !== false) {
-                return substr($contents, 0, $position) . "\n" . $block . substr($contents, $position);
-            }
+        $position = strpos($contents, "/* That's all, stop editing! Happy publishing. */");
+        if ($position === false) {
+            // Older and hand-written files load WordPress with or without parentheses.
+            $loader = '~(?:^|[;{}]|<\?php\b)\s*\K(?:require|include)(?:_once)?\b\s*\(?\s*(?:ABSPATH|__DIR__|dirname\s*\(\s*__FILE__\s*\))\s*\.\s*([\'"])/?wp-settings\.php\1\s*\)?\s*;~i';
+            $masked = self::phpCodeWithCommentsMasked($contents);
+            $position = strlen($masked) === strlen($contents) && preg_match($loader, $masked, $match, PREG_OFFSET_CAPTURE) === 1
+                ? (int) $match[0][1]
+                : false;
+        }
+        if ($position !== false) {
+            return substr($contents, 0, $position) . "\n" . $block . substr($contents, $position);
+        }
+
+        // An unrecognised loader would run before a block at the end of the file.
+        if (stripos(self::phpCodeWithCommentsMasked($contents), 'wp-settings.php') !== false) {
+            return null;
         }
 
         $closingTag = strrpos($contents, '?>');

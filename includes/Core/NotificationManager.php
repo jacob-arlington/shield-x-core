@@ -11,7 +11,7 @@ final class NotificationManager
     public const NOTIFICATIONS_ADDON_ID = 'shieldx-notifications';
     public const DIGEST_CRON_HOOK = 'shieldx_notification_digest_send';
     public const DIGEST_QUEUE_OPTION = 'shieldx_notification_digest_queue';
-    private const DEDUPE_SECONDS = 900;
+    public const DEDUPE_SECONDS = 900;
     private const DIGEST_DETAIL_LIMIT = 50;
 
     /** @var NotificationSettings|null */
@@ -63,8 +63,12 @@ final class NotificationManager
             'audit_severity' => $severity,
             'audit_time' => (string) ($record['time'] ?? gmdate('c')),
         ]);
+        if ($event === 'lockdown.force_reverted') {
+            $payload['operation'] = __('Emergency Lockdown revert', 'xerotact-shield-x-security');
+        }
+        $sent = filter_var($payload['notified'] ?? false, FILTER_VALIDATE_BOOLEAN) ? NotificationMail::takeScheduledRecipients($event) : [];
         foreach ($eventKeys as $eventKey) {
-            $this->notify($eventKey, $payload, $severity);
+            $this->notify($eventKey, $payload, $severity, $sent);
         }
     }
 
@@ -86,28 +90,67 @@ final class NotificationManager
     /**
      * @param array<string,mixed> $context
      */
-    public function notify(string $eventKey, array $context = [], string $severity = 'info'): bool
+    public function notify(string $eventKey, array $context = [], string $severity = 'info', ?array $sent = null): bool
     {
         if (!self::notificationsAddonActive()) {
             return false;
         }
 
         $catalog = NotificationSettings::eventCatalog();
-        if (!isset($catalog[$eventKey]) || !$this->settings()->isEnabled($eventKey)) {
+        if (!isset($catalog[$eventKey])) {
             return false;
         }
 
         $event = $catalog[$eventKey];
-        if (empty($event['critical']) && !empty($event['noisy']) && $this->isThrottled($eventKey, $context)) {
+        $critical = !empty($event['critical']);
+        $current = $this->settings();
+        // A long-running request may have switched to digest delivery since it started.
+        // Explicit digest workers stay bound to their original audience for queue validation.
+        if ($this->settings === null || self::allowsImmediateMail($critical, $current)) {
+            $stored = NotificationSettings::stored();
+            if ($stored === null) {
+                return false;
+            }
+            $current = !$stored && $this->settings !== null ? $this->settings : new NotificationSettings($stored);
+        }
+        if (!$current->isEnabled($eventKey)) {
+            return false;
+        }
+        $immediate = self::allowsImmediateMail($critical, $current);
+        $audience = $current->deliveryRecipients();
+        sort($audience, SORT_STRING);
+        $recipients = $this->remainingRecipients($audience, $context, $sent);
+        if (!$recipients) {
+            return false;
+        }
+        $ip = is_scalar($context['ip'] ?? null) ? (string) $context['ip'] : '';
+        // One blocked client can send hundreds of requests with different addresses.
+        $perClient = $ip !== '' && in_array($eventKey, ['firewall.waf_block', 'firewall.waf_challenge'], true);
+        // A serious block must not disappear behind an earlier trivial one.
+        $client = $ip . ((int) ($context['score'] ?? 0) >= 45 ? '|high' : '');
+        if ($perClient) {
+            $event['description'] .= ' ' . __('Further alerts of similar severity from this address are held back for 15 minutes. The audit log lists every request.', 'xerotact-shield-x-security');
+        }
+        $throttle = $perClient || (empty($event['critical']) && !empty($event['noisy']))
+            ? 'shieldx_notify_' . md5($eventKey . '|' . NotificationDigestQueue::audienceKey($recipients) . '|' . ($perClient ? $client : $this->fingerprint($context))) : '';
+        if ($throttle !== '' && $this->isThrottled($throttle)) {
+            return false;
+        }
+        // A lockout is reported when it starts. Attempts during it only count when that report was not accepted.
+        $auditEvent = (string) ($context['audit_event'] ?? '');
+        $lockout = $ip !== '' && in_array($auditEvent, ['login.lockout_created', 'login.lockout_block'], true)
+            ? 'shieldx_notify_' . md5('login.lockout|' . NotificationDigestQueue::audienceKey($recipients) . '|' . $ip) : '';
+        $lockoutTtl = max(60, min(604800, (int) ($context['retry_after'] ?? 0)));
+        if ($lockout !== '' && $auditEvent === 'login.lockout_block' && $this->isThrottled($lockout)) {
             return false;
         }
 
-        if (!$this->shouldSendImmediately($event, $severity)) {
-            if (!$this->settings()->digestEnabled()) {
+        if (!$immediate) {
+            if (!$current->digestEnabled()) {
                 return false;
             }
 
-            return $this->queueDigest($eventKey, $event, $context, $severity);
+            return $this->recordDelivery($lockout, $this->queueDigest($eventKey, $event, $context, $severity, $audience, $recipients, $throttle), $lockoutTtl);
         }
 
         $subject = $this->subject($eventKey, (string) $event['label'], $severity);
@@ -117,18 +160,58 @@ final class NotificationManager
             (string) $event['description']
         );
 
-        $recipients = $this->recipients();
-        if (!empty($context['notified']) && in_array($context['audit_event'] ?? '', ['scan.scheduled_completed', 'scan.scheduled_failed'], true)) {
-            $sent = \ShieldX\Scanner\ScheduledScanSettings::fromWordPress()->recipients((string) ($context['scan_type'] ?? 'file'));
-            $sent = $sent ?: [(string) get_option('admin_email', '')];
-            $recipients = array_values(array_udiff($recipients, $sent, 'strcasecmp'));
+        $accepted = NotificationMail::send(array_values($recipients), $subject, $message);
+        $this->recordDelivery($lockout, $accepted, $lockoutTtl);
+
+        return $this->recordDelivery($throttle, $accepted);
+    }
+
+    /** Keep the sorted audience indexes for digest delivery without storing email addresses. */
+    private function remainingRecipients(array $audience, array $context, ?array $sent = null): array
+    {
+        $event = (string) ($context['audit_event'] ?? '');
+        if ($event === 'recovery.candidate_prepared' && !empty($context['recovery_admin_mail'])) {
+            // Recovery owns the detailed admin message and its retry schedule.
+            // Preserve audience indexes so a digest can still target the others.
+            $admin = trim((string) get_option('admin_email', ''));
+            return array_diff($audience, NotificationSettings::canonicalRecipients([$admin]));
         }
-        return $recipients !== [] && NotificationMail::send($recipients, $subject, $message);
+        if (!filter_var($context['notified'] ?? false, FILTER_VALIDATE_BOOLEAN)) {
+            return $audience;
+        }
+        $sent = $sent ?? NotificationMail::takeScheduledRecipients($event);
+        if ($sent) {
+            return array_diff($audience, NotificationSettings::canonicalRecipients($sent));
+        }
+        // Older callers supply only the notified flag. Resolve their schedule as a fallback.
+        switch ($event) {
+            case 'scan.scheduled_completed':
+            case 'scan.scheduled_failed':
+                $sent = \ShieldX\Scanner\ScheduledScanSettings::fromWordPress()->recipients((string) ($context['scan_type'] ?? 'file'));
+                break;
+            case 'backup.scheduled_completed':
+            case 'backup.scheduled_failed':
+                $sent = \ShieldX\Maintenance\ScheduledBackupSettings::fromWordPress()->recipients();
+                break;
+            case 'restore_point.scheduled_failed':
+                $sent = \ShieldX\Maintenance\ScheduledRestorePointSettings::fromWordPress()->recipients();
+                break;
+            default:
+                return $audience;
+        }
+        return array_diff($audience, NotificationSettings::canonicalRecipients($sent ?: [(string) get_option('admin_email', '')]));
     }
 
     public static function allowsImmediateMail(bool $critical, ?NotificationSettings $settings = null): bool
     {
-        $settings = $settings ?? NotificationSettings::fromWordPress();
+        if ($settings === null) {
+            // Scheduled jobs can outlive the request's cached delivery policy.
+            $stored = NotificationSettings::stored();
+            if ($stored === null) {
+                return false;
+            }
+            $settings = new NotificationSettings($stored);
+        }
         $mode = $settings->deliveryMode();
 
         if ($mode === NotificationSettings::DELIVERY_IMMEDIATE) {
@@ -148,30 +231,93 @@ final class NotificationManager
             return false;
         }
 
-        $claim = NotificationDigestQueue::claim();
+        $recipients = $this->recipients();
+        sort($recipients, SORT_STRING);
+        $enabled = $this->settings()->enabledEvents();
+        $claim = NotificationDigestQueue::claim(NotificationDigestQueue::audienceKey($recipients), $enabled, count($recipients));
         if ($claim === null) {
             return false;
         }
 
-        $queue = $claim['batch'];
-        $count = count($queue['items']);
-        $sent = false;
+        $remaining = $claim['batch'];
+        $started = false;
         try {
-            $subject = $this->digestSubject($count);
-            $message = EmailTemplate::render(
-                $subject,
-                $this->digestHtml($queue),
-                sprintf(
-                    /* translators: %d: number of queued SHIELD-X notification events in the digest. */
-                    _n('%d accumulated SHIELD-X notification event.', '%d accumulated SHIELD-X notification events.', $count, 'xerotact-shield-x-security'),
-                    $count
-                )
-            );
-            $sent = NotificationMail::send($this->recipients(), $subject, $message);
+            foreach ($this->digestGroups($claim['batch']['items'], $recipients) as $group) {
+                $queue = $claim['batch'];
+                $queue['items'] = array_intersect_key($queue['items'], $group['items']);
+                NotificationDigestQueue::refreshBatch($queue);
+                $count = count($queue['items']);
+                $subject = $this->digestSubject($count);
+                $message = EmailTemplate::render(
+                    $subject,
+                    $this->digestHtml($queue),
+                    sprintf(
+                        /* translators: %d: number of queued SHIELD-X notification events in the digest. */
+                        _n('%d accumulated SHIELD-X notification event.', '%d accumulated SHIELD-X notification events.', $count, 'xerotact-shield-x-security'),
+                        $count
+                    )
+                );
+                $positions = array_keys($group['to']);
+                $inFlight = ['positions' => $positions, 'total' => count($recipients), 'count' => $count];
+                if (!NotificationDigestQueue::beginHandoff($claim['owner'], $started, $enabled, $remaining, $inFlight)) {
+                    return false;
+                }
+                $started = true;
+                if (!NotificationMail::send(array_values($group['to']), $subject, $message)) {
+                    continue;
+                }
+                NotificationDigestQueue::removeTargets($remaining, $positions, count($recipients));
+                foreach ($queue['items'] as $item) {
+                    $ttl = NotificationDigestQueue::dedupeRemaining($item);
+                    if ($ttl > 0 && is_string($item['throttle'] ?? null) && preg_match('/^shieldx_notify_[0-9a-f]{32}$/D', $item['throttle'])) {
+                        $this->recordDelivery($item['throttle'], true, $ttl);
+                    }
+                }
+            }
         } finally {
-            NotificationDigestQueue::finish($claim['owner'], $sent);
+            NotificationDigestQueue::refreshBatch($remaining);
+            NotificationDigestQueue::finish($claim['owner'], !$remaining['items'], $remaining);
         }
-        return $sent;
+        return !$remaining['items'];
+    }
+
+    /** Send one report per distinct set of events, even when scheduled reports overlap. */
+    private function digestGroups(array $items, array $recipients): array
+    {
+        $groups = [];
+        foreach ($recipients as $position => $address) {
+            $visible = [];
+            foreach ($items as $index => $item) {
+                if (!array_key_exists('targets', $item) || (is_array($item['targets']) && in_array($position, $item['targets'], true))) {
+                    $visible[$index] = true;
+                }
+            }
+            if ($visible) {
+                $key = implode(',', array_keys($visible));
+                $groups[$key]['items'] = $visible;
+                $groups[$key]['to'][$position] = $address;
+            }
+        }
+        return $groups;
+    }
+
+    /** Only the argument-free events are owned by the digest scheduler. */
+    public static function digestTimerTimestamps(): array
+    {
+        $timestamps = [];
+        $next = wp_next_scheduled(self::DIGEST_CRON_HOOK);
+        if ($next) {
+            $timestamps[$next] = true;
+        }
+        if (function_exists('_get_cron_array')) {
+            $key = md5(serialize([]));
+            foreach (_get_cron_array() as $timestamp => $hooks) {
+                if (is_array($hooks) && is_array($hooks[self::DIGEST_CRON_HOOK] ?? null) && isset($hooks[self::DIGEST_CRON_HOOK][$key])) {
+                    $timestamps[(int) $timestamp] = true;
+                }
+            }
+        }
+        return array_keys($timestamps);
     }
 
     public function handleDigestCron(): void
@@ -179,9 +325,15 @@ final class NotificationManager
         $this->sendDigest();
     }
 
-    public function clearDigestQueue(): void
+    public function clearDigestQueue(): bool
     {
-        NotificationDigestQueue::clear();
+        return NotificationDigestQueue::clear();
+    }
+
+    public function reconcileDigestQueue(): bool
+    {
+        return NotificationDigestQueue::clear($this->settings()->digestEnabled()
+            ? NotificationDigestQueue::audienceKey($this->recipients()) : null, $this->settings()->enabledEvents(), $this->settings());
     }
 
     /**
@@ -199,6 +351,10 @@ final class NotificationManager
             return $key === '' ? [] : [$key];
         }
 
+        if ($event === 'scan.scheduled_failed' && ($context['status'] ?? '') === 'partial' && (int) ($context['issues_found'] ?? 0) > 0) {
+            $finding = $this->scannerEventKey($context);
+            return $finding === '' ? ['scanner.scan_failed'] : ['scanner.scan_failed', $finding];
+        }
         $eventKey = $this->eventKeyFromAudit($event, $context);
 
         return $eventKey !== '' ? [$eventKey] : [];
@@ -240,7 +396,7 @@ final class NotificationManager
         }
 
         if ($event === 'login.failure') {
-            return 'login.failure_burst';
+            return (int) ($context['failures'] ?? 0) >= 2 ? 'login.failure_burst' : '';
         }
 
         if (in_array($event, ['login.2fa_disabled', 'login.two_factor_disabled', 'login_security.2fa_disabled'], true)) {
@@ -267,20 +423,25 @@ final class NotificationManager
             return 'scanner.scan_failed';
         }
 
-        if (in_array($event, ['scan.schedule_skipped', 'scan.scheduled_continuing', 'scan.scheduled_paused', 'scan.notification_failed'], true)) {
-            return '';
+        // Only findings carry severity. Runner bookkeeping does not describe a scan result.
+        if ($event === 'scanner.finding' || $event === 'scan.finding') {
+            $key = $this->scannerEventKey($context);
+            return $key === 'scanner.scan_completed' ? '' : $key;
         }
-
-        if (strpos($event, 'scanner.') === 0 || strpos($event, 'scan.') === 0) {
-            return $this->scannerEventKey($context);
+        if ($event === 'scan.completed' || $event === 'scanner.completed') {
+            return empty($context['issues_found']) ? 'scanner.scan_completed' : $this->scannerEventKey($context);
+        }
+        if (preg_match('/^(backup|restore_point)\.(notification|record_run|reschedule)_failed$/D', $event)) {
+            return '';
         }
 
         if ($event === 'lockdown.policy_saved') {
             return 'hardening.lockdown_policy_changed';
         }
 
-        if ($event === 'lockdown.reverted') {
-            return 'hardening.lockdown_reverted';
+        if ($event === 'lockdown.reverted' || $event === 'lockdown.force_reverted') {
+            return array_key_exists('ok', $context) && empty($context['ok'])
+                ? 'hardening.lockdown_failure' : 'hardening.lockdown_reverted';
         }
 
         if ($event === 'lockdown.applied' || $event === 'lockdown.reapplied') {
@@ -368,7 +529,7 @@ final class NotificationManager
         }
 
         if (strpos($event, 'backup.') === 0 && strpos($event, 'scheduled_completed') !== false) {
-            if (!empty($context['notified']) || empty($context['report_requested'])) {
+            if (!filter_var($context['report_requested'] ?? false, FILTER_VALIDATE_BOOLEAN)) {
                 return '';
             }
 
@@ -405,29 +566,13 @@ final class NotificationManager
      */
     private function recipients(): array
     {
-        $recipients = $this->settings()->recipients();
-        if (!empty($recipients)) {
-            return $recipients;
-        }
-
-        try {
-            $adminEmail = function_exists('get_option') ? (string) get_option('admin_email', '') : '';
-        } catch (\Throwable $error) {
-            \ShieldX\Support\ErrorLog::write('SHIELD-X notification admin email read failed: ' . $error->getMessage());
-            $adminEmail = '';
-        }
-        $email = NotificationSettings::sanitizeEmails([$adminEmail]);
-
-        return $email;
+        return $this->settings()->deliveryRecipients();
     }
 
     private function settings(): NotificationSettings
     {
-        if (!$this->settings instanceof NotificationSettings) {
-            $this->settings = NotificationSettings::fromWordPress();
-        }
-
-        return $this->settings;
+        // WordPress settings have their own request cache, invalidated on save and import.
+        return $this->settings ?? NotificationSettings::fromWordPress();
     }
 
     private function subject(string $eventKey, string $label, string $severity): string
@@ -623,10 +768,21 @@ final class NotificationManager
         $text = $this->stringify($value);
         $text = preg_replace('/\s+/', ' ', $text) ?: $text;
         if (strlen($text) > 180) {
-            return substr($text, 0, 180) . '... [truncated]';
+            return self::cutText($text, 180) . '... [truncated]';
         }
 
         return $text;
+    }
+
+    /** Cut at a byte limit without leaving half of the last character. */
+    private static function cutText(string $text, int $bytes): string
+    {
+        $cut = substr($text, 0, $bytes);
+        if (strlen($text) > $bytes && (ord($text[$bytes]) & 0xC0) === 0x80) {
+            $cut = (string) preg_replace('/[\xC0-\xFF][\x80-\xBF]{0,2}$/D', '', $cut);
+        }
+
+        return $cut;
     }
 
     private function recommendedStep(string $group, string $eventKey = ''): string
@@ -668,29 +824,28 @@ final class NotificationManager
 
     /**
      * @param array{label:string,group:string,description:string,noisy:bool,critical:bool} $event
-     */
-    private function shouldSendImmediately(array $event, string $severity): bool
-    {
-        unset($severity);
-
-        return self::allowsImmediateMail(!empty($event['critical']), $this->settings());
-    }
-
-    /**
-     * @param array{label:string,group:string,description:string,noisy:bool,critical:bool} $event
      * @param array<string,mixed> $context
      */
-    private function queueDigest(string $eventKey, array $event, array $context, string $severity): bool
+    private function queueDigest(string $eventKey, array $event, array $context, string $severity, array $audience, array $recipients, string $throttle): bool
     {
-        return NotificationDigestQueue::append([
+        $item = [
             'event_key' => $eventKey,
+            'critical' => !empty($event['critical']),
             'label' => (string) $event['label'],
             'group' => (string) $event['group'],
             'description' => (string) $event['description'],
             'severity' => $this->displaySeverity($event, $severity),
             'time' => gmdate('c'),
             'context' => $this->digestContext($this->redactContext($context)),
-        ]);
+        ];
+        if ($recipients !== $audience) {
+            $item['targets'] = array_keys($recipients);
+        }
+        if ($throttle !== '') {
+            $item['throttle'] = $throttle;
+            $item['dedupe_until'] = time() + self::DEDUPE_SECONDS;
+        }
+        return NotificationDigestQueue::append($item, NotificationDigestQueue::audienceKey($audience));
     }
 
     private function digestSubject(int $count): string
@@ -722,7 +877,7 @@ final class NotificationManager
             __('Generated', 'xerotact-shield-x-security') => gmdate('c'),
         ];
         if ($overflow > 0) {
-            $summary[__('Older queued events trimmed', 'xerotact-shield-x-security')] = (string) $overflow;
+            $summary[__('Events omitted at queue capacity', 'xerotact-shield-x-security')] = (string) $overflow;
         }
 
         $html = EmailTemplate::notice(
@@ -749,9 +904,6 @@ final class NotificationManager
         $eventTotals = [];
         foreach ($totals as $label => $total) {
             $eventTotals[$label] = (string) $total;
-            if (count($eventTotals) >= 20) {
-                break;
-            }
         }
 
         $html .= $this->sectionLabel(__('Event totals', 'xerotact-shield-x-security'));
@@ -768,11 +920,20 @@ final class NotificationManager
     private function digestDiagnosticBody(array $items): string
     {
         $count = count($items);
-        $visible = array_slice($items, -self::DIGEST_DETAIL_LIMIT);
+        $critical = [];
+        $routine = [];
+        foreach ($items as $item) {
+            if (!empty($item['critical'])) {
+                $critical[] = $item;
+            } else {
+                $routine[] = $item;
+            }
+        }
+        $visible = array_slice(array_merge($routine, $critical), -self::DIGEST_DETAIL_LIMIT);
         $lines = [
             'SHIELD-X notification digest',
             '',
-            sprintf('Showing latest %d of %d queued events.', count($visible), $count),
+            sprintf('Showing %d of %d queued events with priority for critical alerts.', count($visible), $count),
             '',
         ];
 
@@ -809,29 +970,27 @@ final class NotificationManager
         return $important;
     }
 
-    /**
-     * @param array<string,mixed> $context
-     */
-    private function isThrottled(string $eventKey, array $context): bool
+    private function isThrottled(string $key): bool
     {
-        if (!function_exists('get_transient') || !function_exists('set_transient')) {
-            return false;
-        }
-
-        $key = 'shieldx_notify_' . md5($eventKey . '|' . $this->fingerprint($context));
         try {
-            if (get_transient($key)) {
-                return true;
-            }
-
-            set_transient($key, '1', self::DEDUPE_SECONDS);
+            return function_exists('get_transient') && (bool) get_transient($key);
         } catch (\Throwable $error) {
             \ShieldX\Support\ErrorLog::write('SHIELD-X notification throttle failed: ' . $error->getMessage());
 
             return false;
         }
+    }
 
-        return false;
+    private function recordDelivery(string $key, bool $accepted, int $ttl = self::DEDUPE_SECONDS): bool
+    {
+        if ($accepted && $key !== '' && function_exists('set_transient')) {
+            try {
+                set_transient($key, '1', $ttl);
+            } catch (\Throwable $error) {
+                \ShieldX\Support\ErrorLog::write('SHIELD-X could not record the notification throttle.');
+            }
+        }
+        return $accepted;
     }
 
     /**
@@ -847,6 +1006,9 @@ final class NotificationManager
             (string) ($context['action'] ?? ''),
         ];
 
+        if (isset($context['path'], $context['type']) && is_scalar($context['type'])) {
+            $parts[] = (string) $context['type'];
+        }
         $fingerprint = implode('|', $parts);
         if (trim(str_replace('|', '', $fingerprint)) !== '') {
             return $fingerprint;
@@ -932,7 +1094,7 @@ final class NotificationManager
         if (is_scalar($value)) {
             $text = (string) $value;
             if (strlen($text) > 500) {
-                return substr($text, 0, 500) . '... [truncated]';
+                return self::cutText($text, 500) . '... [truncated]';
             }
 
             return $text;

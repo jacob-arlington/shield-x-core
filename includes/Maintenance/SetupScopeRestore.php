@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace ShieldX\Maintenance;
 
+use ShieldX\Core\RequestCache;
 use ShieldX\Core\SchedulerBridge;
 use ShieldX\Core\SetupModeJob;
 use ShieldX\Scanner\DatabaseRemediation;
@@ -46,9 +47,17 @@ final class SetupScopeRestore
         $queue = is_array($queue) ? $queue : [];
         if (!isset($queue[$restoreId])) {
             $queue[$restoreId] = ['index' => 0, 'plan_hash' => ''];
-            update_option(self::CLEANUP_OPTION, $queue, false);
+            self::saveCleanupQueue($queue);
         }
         self::scheduleCleanup($queue);
+    }
+
+    private static function saveCleanupQueue(array $queue): void
+    {
+        $updated = update_option(self::CLEANUP_OPTION, $queue, false);
+        if (!RequestCache::confirmOptionWrite(self::CLEANUP_OPTION, $queue, $updated)) {
+            throw new \RuntimeException('The setup cleanup queue could not be saved.');
+        }
     }
 
     public static function cleanupPending(string $restoreId): bool
@@ -71,6 +80,9 @@ final class SetupScopeRestore
             /* translators: 1: restore point ID, 2: next cleanup attempt in UTC. */
             $message = $reason . ' ' . sprintf(__('Temporary data for %1$s was retained. Cleanup will retry after %2$s UTC.', 'xerotact-shield-x-security'), $restoreId, gmdate('Y-m-d H:i:s', $retryAt));
         }
+        if ($pending && function_exists('wp_next_scheduled') && !wp_next_scheduled(self::CLEANUP_HOOK)) {
+            $message = __('Temporary data was retained. Background cleanup is not scheduled. Reopen this page to retry and check WordPress cron.', 'xerotact-shield-x-security');
+        }
         return ['cleanup_pending' => $pending, 'cleanup_retry_after' => max(0, $retryAt - time()), 'cleanup_message' => $message];
     }
 
@@ -79,11 +91,11 @@ final class SetupScopeRestore
         $queue = get_option(self::CLEANUP_OPTION, []);
         if (is_array($queue) && isset($queue[$restoreId])) {
             unset($queue[$restoreId]);
-            update_option(self::CLEANUP_OPTION, $queue, false);
+            self::saveCleanupQueue($queue);
         }
     }
 
-    /** Check one remote object per call before dropping a remote-only stage. */
+    /** Check remote objects incrementally and confirm the complete set just before release. */
     public function cleanupStageBatch(): void
     {
         try {
@@ -131,10 +143,10 @@ final class SetupScopeRestore
                 }
                 break;
             }
-            update_option(self::CLEANUP_OPTION, $queue, false);
+            self::saveCleanupQueue($queue);
             self::scheduleCleanup($queue);
         } catch (\Throwable $error) {
-            // A failure before the point-specific check must leave its scheduled worker available.
+            // Retry from durable state if a checkpoint or queue removal could not be saved.
             self::scheduleCleanup((array) get_option(self::CLEANUP_OPTION, []));
         } finally {
             $this->unlock();
@@ -170,27 +182,50 @@ final class SetupScopeRestore
         }
         $failureStage = 'remote_backup';
         $plan = BackupStorageManager::fromWordPress()->scopedSetupDownloadPlan($id);
-        $encoded = wp_json_encode($plan);
-        $hash = is_string($encoded) ? hash('sha256', $encoded) : '';
-        $prior = (string) ($state['plan_hash'] ?? '');
-        $index = max(0, (int) ($state['index'] ?? 0));
-        if ($hash === '' || ($prior !== '' && !hash_equals($prior, $hash)) || $index > count($plan)) {
-            throw new \RuntimeException('The remote cleanup catalog changed and requires review.');
-        }
-        if ($index < count($plan)) {
-            $item = $plan[$index];
-            $drive = new GoogleDriveClient(GoogleDriveSettings::fromWordPress(), null, 12, 2);
-            $remote = $drive->fileAvailable((string) $item['id']);
-            if (empty($remote['ok']) || (string) ($remote['id'] ?? '') !== (string) $item['id']
-                || (int) ($remote['size'] ?? -1) !== (int) $item['size']
-                || !hash_equals((string) $item['md5'], strtolower((string) ($remote['md5Checksum'] ?? '')))) {
-                throw new \RuntimeException('The remote setup backup is unavailable or has changed.');
-            }
-            return ['index' => $index + 1, 'plan_hash' => $hash];
+        $next = $this->verifyCleanupPlan($plan, $state, new GoogleDriveClient(GoogleDriveSettings::fromWordPress(), null, 5, 1));
+        if ($next !== null) {
+            return $next;
         }
         $failureStage = 'local_stage';
         SetupDatabaseSnapshot::fromWordPress()->deleteEventStage($id, true);
         return null;
+    }
+
+    private function verifyCleanupPlan(array $plan, array $state, GoogleDriveClient $drive): ?array
+    {
+        $encoded = wp_json_encode($plan);
+        $hash = is_string($encoded) ? hash('sha256', $encoded) : '';
+        $prior = (string) ($state['plan_hash'] ?? '');
+        $index = $prior === '' ? 0 : (int) ($state['index'] ?? 0);
+        if ($hash === '' || $index < 0 || $index > count($plan)) {
+            throw new \RuntimeException('The remote cleanup catalog changed and requires review.');
+        }
+        if ($prior !== '' && !hash_equals($prior, $hash)) {
+            if (!SetupScopeDownload::matchesLegacyPlan($plan, $prior)) {
+                throw new \RuntimeException('The remote cleanup catalog changed and requires review.');
+            }
+            $index = 0;
+        }
+        if ($index < count($plan)) {
+            $this->verifyCleanupObject($plan[$index], $drive);
+            return ['index' => $index + 1, 'plan_hash' => $hash];
+        }
+        // A checkpoint may be hours old after backoff. Never release a stage on cached checks alone.
+        foreach ($plan as $item) {
+            $this->verifyCleanupObject($item, $drive);
+        }
+        return null;
+    }
+
+    private function verifyCleanupObject(array $item, GoogleDriveClient $drive): void
+    {
+        $remote = $drive->fileAvailable((string) $item['id']);
+        if (empty($remote['ok']) || ($remote['id'] ?? '') !== $item['id']
+            || ($remote['size'] ?? -1) !== $item['size']
+            || !hash_equals($item['md5'], strtolower((string) ($remote['md5Checksum'] ?? '')))
+            || ($item['algorithm'] === 'sha256' && !hash_equals($item['hash'], strtolower((string) ($remote['sha256Checksum'] ?? ''))))) {
+            throw new \RuntimeException('The remote setup backup is unavailable or has changed.');
+        }
     }
 
     private static function scheduleCleanup(array $queue): void
@@ -207,10 +242,12 @@ final class SetupScopeRestore
         if ($scheduled && $scheduled <= $next) {
             return;
         }
-        if ($scheduled) {
-            wp_clear_scheduled_hook(self::CLEANUP_HOOK);
-        }
+        // WordPress may reject an earlier duplicate or refuse the write. Keep the previous worker
+        // until the earlier event is confirmed, then remove only that previous timestamp.
         wp_schedule_single_event($next, self::CLEANUP_HOOK);
+        if ($scheduled && wp_next_scheduled(self::CLEANUP_HOOK) === $next && function_exists('wp_unschedule_event')) {
+            wp_unschedule_event($scheduled, self::CLEANUP_HOOK);
+        }
     }
 
     /** @return array<string,mixed> */
@@ -273,9 +310,11 @@ final class SetupScopeRestore
             if (defined('SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS') && SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS === true) {
                 $state['targeted_quarantine_job'] = 'job-' . gmdate('Ymd-His') . '-' . bin2hex(random_bytes(16));
             }
-            delete_option(self::RETRY_OPTION);
+            if (!RequestCache::deleteOptionConfirmed(self::RETRY_OPTION)) {
+                throw new \RuntimeException('The previous restore retry could not be cleared.');
+            }
             $this->save($state);
-            $this->schedule();
+            $this->schedule($state);
             return $state;
         } finally {
             $this->unlock();
@@ -289,7 +328,11 @@ final class SetupScopeRestore
         $retry = $this->retryFor($this->storedState());
         if ($retry && empty($retry['next'])) {
             $retry['reviewed'] = true;
-            update_option(self::RETRY_OPTION, $retry, false);
+            if (!self::saveRetry($retry)) {
+                $state = $this->status();
+                $state['message'] = __('The review could not be saved. Check database writes and retry.', 'xerotact-shield-x-security');
+                return $state;
+            }
             return $this->status();
         }
         $this->lock();
@@ -302,7 +345,10 @@ final class SetupScopeRestore
                     $state['message'] = '';
                     $this->save($state);
                 } else {
-                    delete_option(self::OPTION);
+                    if (!RequestCache::deleteOptionConfirmed(self::OPTION)) {
+                        $state['message'] = __('The restore acknowledgement could not be saved. Check database writes and retry.', 'xerotact-shield-x-security');
+                        return $state;
+                    }
                 }
                 return ['status' => ''];
             }
@@ -318,14 +364,22 @@ final class SetupScopeRestore
         $this->lock();
         try {
             $state = $this->storedState();
-            if ($this->retryFor($state)) {
-                delete_option(self::RETRY_OPTION);
-                $this->schedule();
-            } elseif (($state['status'] ?? '') === 'paused') {
+            $retry = $this->retryFor($state);
+            if ($retry && empty($retry['next']) && empty($retry['reviewed'])) {
+                return $this->status();
+            }
+            if ($retry && !RequestCache::deleteOptionConfirmed(self::RETRY_OPTION)) {
+                $state = $this->status();
+                $state['message'] = __('The restore retry could not be cleared. Check database writes and retry.', 'xerotact-shield-x-security');
+                return $state;
+            }
+            if (($state['status'] ?? '') === 'paused') {
                 $state['status'] = 'running';
                 $state['message'] = 'Resuming the setup restore.';
                 $this->save($state);
-                $this->schedule();
+            }
+            if (($state['status'] ?? '') === 'running') {
+                $this->schedule($state);
             }
             return $state;
         } finally {
@@ -339,8 +393,8 @@ final class SetupScopeRestore
         $state = $this->storedState();
         $retry = $this->retryFor($state);
         if ($retry && (empty($retry['next']) || $retry['next'] > time())) {
-            if (!empty($retry['next'])) {
-                $this->schedule($retry['next'] - time());
+            if (!empty($retry['next']) && !SchedulerBridge::ensureSingleEvent(self::HOOK, $retry['next'] - time())) {
+                return $this->pauseRetry($state, $retry);
             }
             return $this->status();
         }
@@ -354,13 +408,17 @@ final class SetupScopeRestore
                 if (!$delay) {
                     $message .= ' ' . __('Automatic retries have stopped. Review the restore, then resume when the database lock is available.', 'xerotact-shield-x-security');
                 }
-                update_option(self::RETRY_OPTION, [
+                $retry = [
                     'checkpoint' => hash('sha256', maybe_serialize($state)), 'attempt' => $attempt + 1,
                     'reason' => $reason, 'message' => $message, 'next' => $delay ? time() + $delay : 0,
-                ], false);
-                if ($delay) {
-                    $this->schedule($delay);
-                } else {
+                ];
+                if (!self::saveRetry($retry)) {
+                    // No setup lock: never overwrite the other worker's checkpoint on this path.
+                    $state['status'] = 'paused';
+                    $message = __('Automatic retries stopped because the restore retry could not be saved. Check database writes and resume.', 'xerotact-shield-x-security');
+                } elseif ($delay && !SchedulerBridge::ensureSingleEvent(self::HOOK, $delay)) {
+                    return $this->pauseRetry($state, $retry);
+                } elseif (!$delay) {
                     $state['status'] = 'uncertain';
                 }
             }
@@ -370,9 +428,18 @@ final class SetupScopeRestore
             return $state;
         }
         try {
-            delete_option(self::RETRY_OPTION);
             $state = $this->storedState();
             if (($state['status'] ?? '') !== 'running') {
+                return $state;
+            }
+            $retry = $this->retryFor($state);
+            if ($retry && (empty($retry['next']) || $retry['next'] > time())) {
+                return $this->status();
+            }
+            if ($retry && !RequestCache::deleteOptionConfirmed(self::RETRY_OPTION)) {
+                $state['status'] = 'paused';
+                $state['message'] = __('The previous restore retry could not be cleared. Check database writes and resume.', 'xerotact-shield-x-security');
+                $this->save($state);
                 return $state;
             }
             $phase = (string) ($state['phase'] ?? '');
@@ -480,11 +547,14 @@ final class SetupScopeRestore
                 $state['phase'] = 'download';
                 $state['download_cursor'] = [];
                 $this->save($state);
-                $this->schedule();
+                $this->schedule($state);
                 return $state;
             }
             try {
                 $manifest = $this->verifiedManifestWithArchivePin($manager, $id, (string) ($state['download_cursor']['download_pinned_database_id'] ?? ''));
+                if ($source === 'auto') {
+                    SetupScopeDownload::verifyLocalStream($manager->restoreDirectory() . '/' . $id, $manifest);
+                }
                 $events = (array) ($manifest['scope_events'] ?? []);
                 if (($events['status'] ?? '') === 'captured') {
                     $db = DatabaseBackupManager::fromWordPress();
@@ -606,7 +676,7 @@ final class SetupScopeRestore
                 }
                 $this->save($state);
                 if ($state['status'] === 'running') {
-                    $this->schedule();
+                    $this->schedule($state);
                 }
                 return $state;
             }
@@ -811,7 +881,7 @@ final class SetupScopeRestore
                                 $state['package_publication'] = $publication;
                                 $this->save($state);
                                 if ($publication !== []) {
-                                    $this->schedule();
+                                    SchedulerBridge::ensureSingleEvent(self::HOOK);
                                 }
                             });
                     }
@@ -870,7 +940,7 @@ final class SetupScopeRestore
                     if (($result['status'] ?? '') !== 'completed') {
                         $state['message'] = 'Restoring visitor events.';
                         $this->save($state);
-                        $this->schedule();
+                        $this->schedule($state);
                         return $state;
                     }
                 }
@@ -892,11 +962,15 @@ final class SetupScopeRestore
         if (($state['status'] ?? '') === 'completed' && !$runtimeScoped) {
             // Queue first: a crash before the completed checkpoint leaves an
             // uncertain restore, which the cleanup worker will not touch.
-            self::scheduleStageCleanup($id);
+            try {
+                self::scheduleStageCleanup($id);
+            } catch (\Throwable $error) {
+                $state['message'] .= ' ' . __('Temporary setup data was retained because the cleanup queue could not be saved.', 'xerotact-shield-x-security');
+            }
         }
         $this->save($state);
         if (($state['status'] ?? '') === 'running') {
-            $this->schedule();
+            $this->schedule($state);
         }
         return $state;
     }
@@ -916,7 +990,7 @@ final class SetupScopeRestore
             $state['phase'] = 'database_rows';
             $state['message'] = 'The affected database fields were verified. Restoration is pending.';
             $this->save($state);
-            $this->schedule();
+            $this->schedule($state);
             return $state;
         }
         if ($state['phase'] !== 'database_rows') {
@@ -942,7 +1016,9 @@ final class SetupScopeRestore
     private function advancePackageStream(array $state, string $id, array $reference, array $archive): array
     {
         $state['phase'] = 'package_stream';
-        $this->schedule();
+        if (!$this->schedule($state)) {
+            return $state;
+        }
         $service = NativePackageRestore::fromWordPress();
         $end = microtime(true) + 1.25;
         if ($archive !== [] && empty($state['package_archive_cursor']['done'])) {
@@ -977,7 +1053,9 @@ final class SetupScopeRestore
             $state['phase'] = 'file_stream';
             $this->save($state);
         }
-        $this->schedule();
+        if (!$this->schedule($state)) {
+            return $state;
+        }
         $service = [
             RestorePointManager::SCANNER_QUARANTINE => QuarantineBackup::class,
             RestorePointManager::REVIEWED_FILE_EDIT => ReviewedFileBackup::class,
@@ -1099,7 +1177,7 @@ final class SetupScopeRestore
         $state['download_cursor'] = [];
         $state['message'] = 'The local setup backup could not be verified. Checking its Google Drive copy.';
         $this->save($state);
-        $this->schedule();
+        $this->schedule($state);
         return $state;
     }
 
@@ -1258,11 +1336,36 @@ final class SetupScopeRestore
         return $userId > 0 && function_exists('user_can') && user_can($userId, 'manage_options');
     }
 
-    private function schedule(int $delay = 10): void
+    private static function saveRetry(array $retry): bool
     {
-        if (function_exists('wp_schedule_single_event') && !wp_next_scheduled(self::HOOK)) {
-            wp_schedule_single_event(time() + max(1, $delay), self::HOOK);
+        return RequestCache::confirmOptionWrite(self::RETRY_OPTION, $retry, update_option(self::RETRY_OPTION, $retry, false));
+    }
+
+    private function pauseRetry(array $state, array $retry): array
+    {
+        $retry['next'] = 0;
+        $retry['reviewed'] = true;
+        $retry['message'] = __('WordPress could not schedule the restore retry. Select Resume to retry.', 'xerotact-shield-x-security');
+        $state['status'] = 'paused';
+        $state['message'] = self::saveRetry($retry) ? $retry['message']
+            : __('The restore retry could not be saved. Check database writes and resume.', 'xerotact-shield-x-security');
+        return $state;
+    }
+
+    /** Called only while holding the setup lock. The admin page can also advance work directly. */
+    private function schedule(array &$state): bool
+    {
+        if (SchedulerBridge::ensureSingleEvent(self::HOOK)) {
+            return true;
         }
+        if (function_exists('wp_doing_ajax') && wp_doing_ajax()) {
+            $state['message'] = __('WordPress could not schedule background restoration. Keep this page open to continue.', 'xerotact-shield-x-security');
+            return true;
+        }
+        $state['status'] = 'paused';
+        $state['message'] = __('WordPress could not schedule the restore. Select Resume to retry.', 'xerotact-shield-x-security');
+        $this->save($state);
+        return false;
     }
 
     private function lock(?string &$reason = null): void

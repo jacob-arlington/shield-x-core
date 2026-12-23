@@ -404,10 +404,10 @@ final class ExperimentalBackupReferenceInventory
             || !wp_verify_nonce($nonce, 'shieldx_delete_inventoried_backup_' . $backupId) || $confirmation !== $backupId) {
             throw new \RuntimeException('Confirm and authorize this database backup deletion.');
         }
-        if (!$this->databaseBackups || !$this->databaseBackups->canDeleteBeforeDate($beforeDate)) {
+        $cutoff = DatabaseBackupManager::backupCleanupCutoff($beforeDate);
+        if (!$this->databaseBackups || $cutoff === null) {
             throw new \RuntimeException('The database backup cutoff is invalid.');
         }
-        $cutoff = strtotime($beforeDate . ' 00:00:00 UTC');
         $created = strtotime(substr($backupId, 3, 4) . '-' . substr($backupId, 7, 2) . '-' . substr($backupId, 9, 2) . ' '
             . substr($backupId, 12, 2) . ':' . substr($backupId, 14, 2) . ':' . substr($backupId, 16, 2) . ' UTC');
         if (!is_int($cutoff) || !is_int($created) || $created >= $cutoff) { throw new \RuntimeException('The backup is not older than the cutoff.'); }

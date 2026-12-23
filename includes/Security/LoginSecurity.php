@@ -329,10 +329,14 @@ final class LoginSecurity
         }
 
         $codes = TwoFactor::generateRecoveryCodes(10);
-        update_user_meta($userId, self::META_SECRET, $this->protectSecret($secret));
-        update_user_meta($userId, self::META_ENABLED, '1');
-        update_user_meta($userId, self::META_ENABLED_AT, $this->now());
-        update_user_meta($userId, self::META_RECOVERY_HASHES, $this->hashRecoveryCodes($codes));
+        if (!$this->saveTwoFactorMeta($userId, [
+            self::META_SECRET => $this->protectSecret($secret),
+            self::META_RECOVERY_HASHES => $this->hashRecoveryCodes($codes),
+            self::META_ENABLED_AT => $this->now(),
+            self::META_ENABLED => '1',
+        ])) {
+            return ['ok' => false, 'error' => __('Could not save two-factor settings. Please retry.', 'xerotact-shield-x-security'), 'codes' => []];
+        }
         delete_user_meta($userId, self::META_PENDING_SECRET);
         delete_user_meta($userId, self::META_ENROLMENT_PENDING);
 
@@ -345,6 +349,32 @@ final class LoginSecurity
         ];
     }
 
+    private function saveTwoFactorMeta(int $userId, array $fields): bool
+    {
+        $previous = [];
+        foreach ($fields as $key => $value) {
+            $before = get_user_meta($userId, $key, true);
+            if ($before === $value) {
+                continue;
+            }
+
+            update_user_meta($userId, $key, $value);
+            if (get_user_meta($userId, $key, true) !== $value) {
+                // Only undo values still owned by this request.
+                foreach (array_reverse($previous, true) as $savedKey => $old) {
+                    if ($old === '') {
+                        delete_user_meta($userId, $savedKey, $fields[$savedKey]);
+                    } else {
+                        update_user_meta($userId, $savedKey, $old, $fields[$savedKey]);
+                    }
+                }
+                return false;
+            }
+            $previous[$key] = $before;
+        }
+        return true;
+    }
+
     /**
      * @return array<int,string>
      */
@@ -355,7 +385,9 @@ final class LoginSecurity
         }
 
         $codes = TwoFactor::generateRecoveryCodes(10);
-        update_user_meta($userId, self::META_RECOVERY_HASHES, $this->hashRecoveryCodes($codes));
+        if (!$this->saveTwoFactorMeta($userId, [self::META_RECOVERY_HASHES => $this->hashRecoveryCodes($codes)])) {
+            return [];
+        }
         $this->log('login_security.recovery_codes_regenerated', ['user_id' => $userId]);
 
         return $codes;
@@ -610,29 +642,21 @@ final class LoginSecurity
     public function sendOwnerRecoveryEmail(bool $rotateToken = true, string $reason = 'manual'): array
     {
         $ip = $this->serverRemoteAddress();
-        $token = $rotateToken ? $this->settings->rotateOwnerRecoveryToken(LoginSecuritySettings::hashOwnerRecoveryIp($ip)) : '';
         $email = $this->settings->recoveryEmail();
         $error = '';
         $sent = false;
-        $tokenForEmail = $token;
+        $tokenForEmail = '';
+        if ($rotateToken || ($email !== '' && function_exists('wp_mail'))) {
+            $tokenForEmail = $this->settings->rotateOwnerRecoveryToken(LoginSecuritySettings::hashOwnerRecoveryIp($ip));
+        }
 
         if ($email === '') {
             $error = __('Recovery email is not configured.', 'xerotact-shield-x-security');
         } elseif (!function_exists('wp_mail')) {
             $error = __('WordPress mail is not available in this context.', 'xerotact-shield-x-security');
+        } elseif ($tokenForEmail === '') {
+            $error = __('Could not save the recovery link. Please retry.', 'xerotact-shield-x-security');
         } else {
-            $tokenForEmail = $token !== '' ? $token : TwoFactor::randomToken(32);
-            if ($token === '') {
-                $createdAt = time();
-                $this->settings->save([
-                    'owner_recovery_token_hash' => LoginSecuritySettings::hashOwnerRecoveryToken($tokenForEmail),
-                    'owner_recovery_token_created_at' => gmdate('c', $createdAt),
-                    'owner_recovery_token_expires_at' => gmdate('c', $createdAt + self::OWNER_RECOVERY_TOKEN_TTL),
-                    'owner_recovery_token_used_at' => '',
-                    'owner_recovery_token_ip_hash' => LoginSecuritySettings::hashOwnerRecoveryIp($ip),
-                ]);
-            }
-
             $mailError = '';
             $sent = $this->safeWpMail(
                 $email,
@@ -1125,12 +1149,13 @@ final class LoginSecurity
             return false;
         }
 
-        $user = $this->adminUserByIdentifier($identifier);
-        if (!$this->isTwoFactorProtectedUserObject($user)) {
-            return false;
+        foreach ($this->usersByLoginOrEmail($identifier) as $user) {
+            if ($this->isTwoFactorProtectedUserObject($user) && $this->isTwoFactorEnabled((int) $user->ID)) {
+                return true;
+            }
         }
 
-        return $this->isTwoFactorEnabled((int) $user->ID);
+        return false;
     }
 
     private function loginFormHasTwoFactorError(): bool
@@ -1413,17 +1438,66 @@ final class LoginSecurity
         }
     }
 
+    /** @return string[] */
+    private function protectedSessionRoles(): array
+    {
+        return array_values(array_unique(array_merge($this->settings->sessionProtectedRoles(), $this->settings->twoFactorRequiredRoles())));
+    }
+
+    /**
+     * @param string[] $roles
+     * @return \Generator<int,object>
+     */
+    private function usersInRoles(array $roles): \Generator
+    {
+        if (!$roles || !function_exists('get_users')) {
+            return;
+        }
+        $offset = 0;
+        do {
+            $users = get_users([
+                'role__in' => $roles,
+                'number' => 250,
+                'offset' => $offset,
+                'orderby' => 'ID',
+                'order' => 'ASC',
+                'fields' => 'all',
+            ]);
+            foreach ($users as $user) {
+                if ($this->userHasAnyRole($user, $roles)) {
+                    yield $user;
+                }
+            }
+            $offset += count($users);
+        } while (count($users) === 250);
+    }
+
+    public function excessiveSessionCount(): int
+    {
+        $count = 0;
+        foreach ($this->usersInRoles($this->protectedSessionRoles()) as $user) {
+            $manager = $this->sessionManager((int) $user->ID);
+            if ($manager && count($manager->get_all()) > 5) {
+                ++$count;
+            }
+        }
+
+        return $count;
+    }
+
     /**
      * @return array<int,array<string,mixed>>
      */
     public function sessionReview(int $limit = 100): array
     {
-        if (!function_exists('get_users')) {
+        $roles = $this->protectedSessionRoles();
+        if (!$roles || !function_exists('get_users')) {
             return [];
         }
 
         $limit = max(1, min(250, $limit));
         $users = get_users([
+            'role__in' => $roles,
             'number' => $limit,
             'orderby' => 'user_login',
             'order' => 'ASC',
@@ -1792,7 +1866,8 @@ final class LoginSecurity
             : '';
         $path = explode('?', $requestUri, 2)[0];
 
-        return basename($path) === 'wp-login.php';
+        // Custom login addresses load wp-login.php and set WordPress's own page name.
+        return basename($path) === 'wp-login.php' || ($GLOBALS['pagenow'] ?? '') === 'wp-login.php';
     }
 
     private function currentSessionToken(): string
@@ -1928,18 +2003,11 @@ final class LoginSecurity
             return ['total' => 0, 'enrolled' => 0, 'pending' => 0];
         }
 
-        $users = get_users([
-            'fields' => ['ID', 'roles'],
-            'number' => 5000,
-        ]);
+        $users = $this->usersInRoles($this->settings->twoFactorRequiredRoles());
         $total = 0;
         $enrolled = 0;
 
         foreach ($users as $user) {
-            if (!$this->requiresTwoFactorForUserObject($user)) {
-                continue;
-            }
-
             $userId = is_object($user) && isset($user->ID) ? (int) $user->ID : 0;
             if ($userId <= 0) {
                 continue;
@@ -2000,28 +2068,43 @@ final class LoginSecurity
     }
 
     /**
+     * WordPress tries the username first and then the email address.
+     *
+     * @return array<int,object>
+     */
+    private function usersByLoginOrEmail(string $identifier): array
+    {
+        $identifier = trim($identifier);
+        if ($identifier === '' || !function_exists('get_user_by')) {
+            return [];
+        }
+
+        $users = [get_user_by('login', $identifier)];
+        if (filter_var($identifier, FILTER_VALIDATE_EMAIL)) {
+            $users[] = get_user_by('email', $identifier);
+        }
+
+        return array_values(array_filter($users, [$this, 'isUserObject']));
+    }
+
+    /**
      * @return object|null
      */
     private function adminUserByIdentifier(string $identifier)
     {
-        if (!function_exists('get_user_by')) {
-            return null;
-        }
-
+        $users = $this->usersByLoginOrEmail($identifier);
         $identifier = trim($identifier);
-        if ($identifier === '') {
-            return null;
+        if ($users === [] && ctype_digit($identifier) && function_exists('get_user_by')) {
+            $users[] = get_user_by('id', (int) $identifier);
         }
 
-        if (ctype_digit($identifier)) {
-            $user = get_user_by('id', (int) $identifier);
-            return $this->isSubjectUserObject($user) ? $user : null;
+        foreach ($users as $user) {
+            if ($this->isSubjectUserObject($user)) {
+                return $user;
+            }
         }
 
-        $field = filter_var($identifier, FILTER_VALIDATE_EMAIL) ? 'email' : 'login';
-        $user = get_user_by($field, $identifier);
-
-        return $this->isSubjectUserObject($user) ? $user : null;
+        return null;
     }
 
     private function emergencyRecoveryUrl(string $token): string

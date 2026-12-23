@@ -159,11 +159,28 @@ final class ArchivePinRegistry
 
     public function hasOtherPins(string $archiveId, string $operationId): bool
     {
+        return $this->hasPinsOutside($archiveId, $operationId);
+    }
+
+    /** Automatic fallback can hold both pins until the verified manifest takes ownership. */
+    public function setupDownloadBlocked(string $archiveId, string $restoreId): bool
+    {
+        $owner = SetupScopeRestore::setupArchivePinOwner($restoreId);
+        $download = SetupDownloadPin::operationId($restoreId);
+        if (!$this->hasPin($archiveId, $download) || $this->pins[$archiveId][$download]['purpose'] !== 'remote_restore') {
+            return true;
+        }
+        $setup = ($this->pins[$archiveId][$owner]['purpose'] ?? '') === 'setup' ? $owner : '';
+        return $this->hasPinsOutside($archiveId, $download, $setup);
+    }
+
+    private function hasPinsOutside(string $archiveId, string $operationId, string $setup = ''): bool
+    {
         $this->assertLock();
         $this->validateArchive($archiveId);
         $this->validateOperation($operationId);
         foreach (array_keys($this->pins[$archiveId] ?? []) as $owner) {
-            if ($owner !== $operationId) {
+            if ($owner !== $operationId && $owner !== $setup) {
                 return true;
             }
         }
@@ -222,7 +239,18 @@ final class ArchivePinRegistry
         }
         if (!is_file($path)) {
             if (file_exists($initialized)) {
-                throw new \RuntimeException('The archive pin registry is missing.');
+                if (!$this->setupStoppedBeforeRegistry($initialized)) {
+                    throw new \RuntimeException('The archive pin registry is missing.');
+                }
+                try {
+                    $this->write([]);
+                } catch (\Throwable $error) {
+                    // The removed temporary file changed the folder. Keep this unfinished setup recognizable for the next try.
+                    // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_touch -- Date the private marker after the failed attempt.
+                    @touch($initialized);
+                    throw $error;
+                }
+                return [];
             }
             // Create the marker first: interruption during initialization must fail closed.
             $marker = @fopen($initialized, 'x+b');
@@ -231,7 +259,7 @@ final class ArchivePinRegistry
             }
             try {
                 if (!@chmod($initialized, 0600) || fwrite($marker, self::FORMAT) !== strlen(self::FORMAT)
-                    || !fflush($marker) || !function_exists('fsync') || !fsync($marker)) {
+                    || !fflush($marker) || !BackupSync::available() || !BackupSync::sync($marker)) {
                     throw new \RuntimeException('The archive pin registry initialization could not be synchronized.');
                 }
             } finally {
@@ -258,6 +286,22 @@ final class ArchivePinRegistry
         return $data['pins'];
     }
 
+    /**
+     * Earlier releases stopped here on PHP 7.4 and 8.0, after the marker and before any registry was written.
+     * Writing or deleting a registry changes the folder, so a folder no newer than the marker never had one.
+     */
+    private function setupStoppedBeforeRegistry(string $initialized): bool
+    {
+        clearstatcache();
+        $folder = @filemtime($this->directory);
+        $marker = @filemtime($initialized);
+        $entries = @scandir($this->directory);
+
+        return is_int($folder) && is_int($marker) && $folder <= $marker
+            && is_array($entries) && array_diff($entries, ['.', '..', 'registry.lock']) === []
+            && @file_get_contents($initialized) === self::FORMAT;
+    }
+
     /** @param array<string,array<string,array{purpose:string,created_at:string}>> $pins */
     private function write(array $pins): void
     {
@@ -276,7 +320,7 @@ final class ArchivePinRegistry
         try {
             @chmod($temp, 0600);
             $written = fwrite($handle, $encrypted);
-            if ($written !== strlen($encrypted) || !fflush($handle) || !function_exists('fsync') || !fsync($handle)) {
+            if ($written !== strlen($encrypted) || !fflush($handle) || !BackupSync::available() || !BackupSync::sync($handle)) {
                 throw new \RuntimeException('The archive pin registry could not be written completely.');
             }
         } catch (\Throwable $error) {
@@ -301,7 +345,7 @@ final class ArchivePinRegistry
             throw new \RuntimeException('The archive pin directory cannot be synchronized.');
         }
         try {
-            if (!function_exists('fsync') || !@fsync($handle)) {
+            if (!BackupSync::available() || !@BackupSync::sync($handle)) {
                 throw new \RuntimeException('The archive pin directory cannot be synchronized.');
             }
         } finally {

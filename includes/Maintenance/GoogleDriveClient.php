@@ -47,6 +47,16 @@ final class GoogleDriveClient
         $this->maxAttempts = max(1, min(5, $maxAttempts));
     }
 
+    /** The same connection with one short attempt per request, for optional checks. */
+    public function quick(): self
+    {
+        $client = clone $this;
+        $client->timeoutLimit = 5;
+        $client->maxAttempts = 1;
+
+        return $client;
+    }
+
     /**
      * @return array<string,mixed>
      */
@@ -65,7 +75,16 @@ final class GoogleDriveClient
         ]);
 
         $decoded = $this->decodeResponse($response);
-        if (!$this->isHttpOk($response['code'] ?? 0) || empty($decoded['device_code'])) {
+        $url = $decoded['verification_url'] ?? $decoded['verification_uri'] ?? '';
+        $expires = array_key_exists('expires_in', $decoded) ? $decoded['expires_in'] : 1800;
+        $poll = array_key_exists('interval', $decoded) ? $decoded['interval'] : 5;
+        $lifetime = is_int($expires) || is_string($expires) ? filter_var($expires, FILTER_VALIDATE_INT) : false;
+        $interval = is_int($poll) || is_string($poll) ? filter_var($poll, FILTER_VALIDATE_INT) : false;
+        if (!$this->isHttpOk($response['code'] ?? 0)
+            || $interval < 1 || min(3600, $lifetime) <= $interval
+            || !is_string($decoded['device_code'] ?? null) || trim($decoded['device_code']) === ''
+            || !is_string($decoded['user_code'] ?? null) || !GoogleDriveSettings::validUserCode($decoded['user_code'])
+            || !is_string($url) || !filter_var($url, FILTER_VALIDATE_URL) || strpos($url, 'https://') !== 0) {
             return $this->googleError($decoded, 'Google did not start device authorization.');
         }
 
@@ -73,9 +92,9 @@ final class GoogleDriveClient
             'ok' => true,
             'device_code' => (string) ($decoded['device_code'] ?? ''),
             'user_code' => (string) ($decoded['user_code'] ?? ''),
-            'verification_url' => (string) ($decoded['verification_url'] ?? $decoded['verification_uri'] ?? ''),
-            'expires_in' => (int) ($decoded['expires_in'] ?? 1800),
-            'interval' => (int) ($decoded['interval'] ?? 5),
+            'verification_url' => $url,
+            'expires_in' => $lifetime,
+            'interval' => $interval,
         ];
     }
 
@@ -100,7 +119,10 @@ final class GoogleDriveClient
 
         $decoded = $this->decodeResponse($response);
         if (!$this->isHttpOk($response['code'] ?? 0)) {
-            $error = (string) ($decoded['error'] ?? '');
+            $error = is_string($decoded['error'] ?? null) ? $decoded['error'] : '';
+            if (in_array($error, ['access_denied', 'expired_token'], true)) {
+                return $this->error('Google authorization was denied or expired. Start sign-in again.', $error);
+            }
             if (in_array($error, ['authorization_pending', 'slow_down'], true)) {
                 return [
                     'ok' => false,
@@ -114,10 +136,14 @@ final class GoogleDriveClient
             return $this->googleError($decoded, 'Google authorization failed.');
         }
 
+        if (!is_string($decoded['refresh_token'] ?? null) || trim($decoded['refresh_token']) === '') {
+            return $this->error('Google did not return a usable refresh token. Start sign-in again.', 'missing_refresh_token');
+        }
+
         return [
             'ok' => true,
-            'access_token' => (string) ($decoded['access_token'] ?? ''),
-            'refresh_token' => (string) ($decoded['refresh_token'] ?? ''),
+            'access_token' => is_string($decoded['access_token'] ?? null) ? $decoded['access_token'] : '',
+            'refresh_token' => trim($decoded['refresh_token']),
             'expires_in' => (int) ($decoded['expires_in'] ?? 3600),
         ];
     }
@@ -164,7 +190,9 @@ final class GoogleDriveClient
 
         $response = $this->authorizedRequest('GET', self::DRIVE_ENDPOINT . '/about?fields=user', (string) $token['access_token']);
         $decoded = $this->decodeResponse($response);
-        if (!$this->isHttpOk($response['code'] ?? 0)) {
+        if (!$this->isHttpOk($response['code'] ?? 0)
+            || !is_string($decoded['user']['emailAddress'] ?? null)
+            || !filter_var($decoded['user']['emailAddress'], FILTER_VALIDATE_EMAIL)) {
             return $this->googleError($decoded, 'Google Drive connection test failed.');
         }
 
@@ -207,6 +235,12 @@ final class GoogleDriveClient
                 return $root;
             }
             $rootId = (string) ($root['id'] ?? '');
+        } else {
+            $root = $this->usableRootFolder($rootId, (string) $token['access_token']);
+            if (empty($root['ok'])) {
+                return $root;
+            }
+            $rootId = (string) $root['id'];
         }
 
         $parentId = $rootId;
@@ -222,6 +256,37 @@ final class GoogleDriveClient
             'ok' => true,
             'id' => $parentId,
         ];
+    }
+
+    /**
+     * Replace the saved root only when Drive confirms that it was deleted or moved to trash.
+     *
+     * @return array<string,mixed>
+     */
+    private function usableRootFolder(string $rootId, string $accessToken): array
+    {
+        $response = $this->authorizedRequest(
+            'GET',
+            self::DRIVE_ENDPOINT . '/files/' . rawurlencode($rootId) . '?fields=id,trashed',
+            $accessToken
+        );
+        $decoded = $this->decodeResponse($response);
+        $code = (int) ($response['code'] ?? 0);
+        $trashed = $this->isHttpOk($code) && ($decoded['id'] ?? null) === $rootId && ($decoded['trashed'] ?? null) === true;
+        if (!$trashed && !$this->confirmedMissing($code, $decoded)) {
+            // An unclear answer keeps the saved folder. The next lookup reports any real connection error.
+            return ['ok' => true, 'id' => $rootId];
+        }
+
+        $root = $this->ensureFolderWithToken('SHIELD-X Backups', 'root', $accessToken);
+        if (empty($root['ok'])) {
+            return $root;
+        }
+        if (!$this->settings->replaceRootFolder((string) $root['id'])) {
+            return $this->error('The new Google Drive backup folder could not be saved. Check the current connection and retry.');
+        }
+
+        return $root;
     }
 
     /**
@@ -326,15 +391,18 @@ final class GoogleDriveClient
                     $code = (int) ($response['code'] ?? 0);
                     if ($code === 308) {
                         $confirmedOffset = $this->uploadRangeOffset($response['headers'] ?? [], $offset);
-                        if ($confirmedOffset <= $offset && strlen($chunk) > 0) {
+                        if ($confirmedOffset <= $offset || $confirmedOffset > $end + 1) {
                             return $this->error('Google Drive upload did not confirm chunk progress.');
                         }
 
-                        $offset = min($size, $confirmedOffset);
+                        $offset = $confirmedOffset;
                         continue;
                     }
 
                     if (in_array($code, [200, 201], true)) {
+                        if ($end + 1 !== $size) {
+                            return $this->error('Google Drive reported completion before all bytes were sent.');
+                        }
                         $final = $response;
                         break;
                     }
@@ -347,7 +415,8 @@ final class GoogleDriveClient
         }
 
         $decoded = $this->decodeResponse($final);
-        if (empty($decoded['id'])) {
+        if (!in_array((int) ($final['code'] ?? 0), [200, 201], true)
+            || !$this->validUploadReceipt($decoded, $size)) {
             return $this->error('Google Drive upload could not be verified.');
         }
 
@@ -381,16 +450,15 @@ final class GoogleDriveClient
         }
         // One bounded request per worker invocation. An ambiguous session-start
         // response cannot have uploaded file bytes and may safely be retried.
-        $response = $this->request('POST', self::DRIVE_UPLOAD_ENDPOINT . '/files?uploadType=resumable&fields=id,name,size,md5Checksum', [
+        $response = $this->authorizedRequest('POST', self::DRIVE_UPLOAD_ENDPOINT . '/files?uploadType=resumable&fields=id,name,size,md5Checksum', (string) $token['access_token'], [
             'headers' => [
-                'Authorization' => 'Bearer ' . (string) $token['access_token'],
                 'Content-Type' => 'application/json; charset=UTF-8',
                 'X-Upload-Content-Type' => $mimeType,
                 'X-Upload-Content-Length' => (string) $size,
             ],
             'body' => $metadata,
             'timeout' => 15,
-        ]);
+        ], null, 1);
         $url = $this->headerValue($response['headers'] ?? [], 'location');
         if (!in_array((int) ($response['code'] ?? 0), [200, 201], true) || !$this->validUploadSessionUrl($url)) {
             return $this->error('Google Drive could not start a secure upload session.');
@@ -416,6 +484,9 @@ final class GoogleDriveClient
     {
         if (!$this->validUploadSessionUrl($url) || $size < 0 || $offset < 0 || $offset > $size || !is_file($path) || !is_readable($path) || (int) filesize($path) !== $size) {
             return $this->error('Invalid Google Drive upload checkpoint or local file.');
+        }
+        if ($size > 0 && $offset === $size) {
+            return $this->probeUploadSession($url, $size);
         }
         $handle = fopen($path, 'rb');
         if (!is_resource($handle)) {
@@ -453,11 +524,15 @@ final class GoogleDriveClient
             if ($offset < $minimum || $offset > $maximum || (!$probe && $offset <= $minimum)) {
                 return $this->error('Google Drive returned an invalid upload range.');
             }
+            if ($offset === $size && $size > 0) {
+                // All bytes arrived, but only a final receipt proves completion.
+                return $this->error('Waiting for Google Drive to confirm the upload.', 'paused');
+            }
             return ['ok' => true, 'status' => 'running', 'offset' => $offset];
         }
         if (in_array($code, [200, 201], true)) {
             $decoded = $this->decodeResponse($response);
-            if ((!$probe && $maximum !== $size) || empty($decoded['id']) || !isset($decoded['size']) || (int) $decoded['size'] !== $size) {
+            if ((!$probe && $maximum !== $size) || !$this->validUploadReceipt($decoded, $size)) {
                 return $this->error('Google Drive upload could not be verified.');
             }
             return ['ok' => true, 'status' => 'completed', 'id' => (string) $decoded['id'], 'size' => $size, 'md5Checksum' => (string) ($decoded['md5Checksum'] ?? '')];
@@ -467,6 +542,24 @@ final class GoogleDriveClient
         }
         // A failed request may have reached Drive. Probe before sending more.
         return ['ok' => false, 'status' => 'paused', 'message' => 'Google Drive upload was interrupted; it can be resumed.'];
+    }
+
+    private function validUploadReceipt(array $decoded, int $size): bool
+    {
+        $id = $decoded['id'] ?? null;
+        return is_string($id) && $id !== '' && $this->cleanId($id) === $id
+            && $this->fileSizeBytes($decoded['size'] ?? null) === $size
+            && (!isset($decoded['md5Checksum']) || is_string($decoded['md5Checksum']))
+            && (!isset($decoded['name']) || is_string($decoded['name']));
+    }
+
+    /** Drive encodes byte counts as decimal strings. Reject lossy casts and overflow. */
+    private function fileSizeBytes($value): ?int
+    {
+        if ((!is_int($value) && !is_string($value)) || (string) (int) $value !== (string) $value || (int) $value < 0) {
+            return null;
+        }
+        return (int) $value;
     }
 
     private function validUploadSessionUrl(string $url): bool
@@ -488,11 +581,12 @@ final class GoogleDriveClient
     private function uploadRangeOffset($headers, int $fallbackOffset): int
     {
         $range = $this->headerValue($headers, 'range');
-        if (preg_match('/bytes=0-([0-9]+)/i', $range, $matches) === 1) {
-            return ((int) $matches[1]) + 1;
+        if ($range === '') {
+            return $fallbackOffset;
         }
-
-        return $fallbackOffset;
+        $end = preg_match('/^bytes=0-([0-9]+)$/iD', $range, $matches) === 1
+            ? $this->fileSizeBytes($matches[1]) : null;
+        return $end === null || $end === PHP_INT_MAX ? -1 : $end + 1;
     }
 
     /**
@@ -628,23 +722,24 @@ final class GoogleDriveClient
             $params['pageToken'] = $pageToken;
         }
         $url = self::DRIVE_ENDPOINT . '/files?' . http_build_query($params, '', '&', PHP_QUERY_RFC3986);
-        $response = $this->request('GET', $url, ['headers' => ['Authorization' => 'Bearer ' . (string) $token['access_token']], 'timeout' => 12]);
+        $response = $this->authorizedRequest('GET', $url, (string) $token['access_token'], ['timeout' => 12], null, 1);
         $decoded = $this->decodeResponse($response);
         if (!$this->isHttpOk($response['code'] ?? 0) || !array_key_exists('files', $decoded)
             || !is_array($decoded['files']) || !empty($decoded['incompleteSearch']) || count($decoded['files']) > 100
+            || ($pageToken !== '' && ($decoded['nextPageToken'] ?? '') === $pageToken)
             || (isset($decoded['nextPageToken']) && (!is_string($decoded['nextPageToken']) || strlen($decoded['nextPageToken']) > 2048
                 || preg_match('/[\x00-\x1f\x7f]/', $decoded['nextPageToken'])))) {
             return $this->error('The targeted Drive listing is incomplete or unavailable.');
         }
         $files = [];
         foreach ($decoded['files'] as $file) {
+            $size = is_array($file) ? $this->fileSizeBytes($file['size'] ?? null) : null;
             if (!is_array($file) || !is_string($file['id'] ?? null) || preg_match('/^[A-Za-z0-9_-]{1,200}$/D', $file['id']) !== 1
-                || !is_string($file['name'] ?? null) || strlen($file['name']) > 160 || !isset($file['size'])
-                || !is_scalar($file['size']) || !ctype_digit((string) $file['size']) || (int) $file['size'] < 1
-                || (int) $file['size'] > 4194304 || !empty($file['trashed'])) {
+                || !is_string($file['name'] ?? null) || strlen($file['name']) > 160
+                || $size === null || $size < 1 || $size > 4194304 || !empty($file['trashed'])) {
                 return $this->error('The targeted Drive listing contains invalid metadata.');
             }
-            $files[] = ['id' => $file['id'], 'name' => $file['name'], 'size' => (int) $file['size']];
+            $files[] = ['id' => $file['id'], 'name' => $file['name'], 'size' => $size];
         }
         return ['ok' => true, 'files' => $files, 'next_page_token' => (string) ($decoded['nextPageToken'] ?? '')];
     }
@@ -671,18 +766,31 @@ final class GoogleDriveClient
         );
         $decoded = $this->decodeResponse($response);
         if (!$this->isHttpOk($response['code'] ?? 0)) {
-            return $this->googleError($decoded, 'Google Drive file is not available.');
+            $failure = $this->googleError($decoded, 'Google Drive file is not available.');
+            $code = (int) ($response['code'] ?? 0);
+            if ($this->confirmedMissing($code, $decoded)) {
+                $failure['status'] = 'missing';
+            }
+            return $failure;
         }
 
+        if (($decoded['id'] ?? null) !== $fileId || !is_bool($decoded['trashed'] ?? false)) {
+            return $this->error('Google Drive did not confirm the requested file.');
+        }
         if (!empty($decoded['trashed'])) {
-            return $this->error('Google Drive file is in trash.');
+            return $this->error('Google Drive file is in trash.', 'missing');
+        }
+        $size = $this->fileSizeBytes($decoded['size'] ?? null);
+        if ($size === null || !is_string($decoded['name'] ?? '') || !is_string($decoded['md5Checksum'] ?? '')
+            || !is_string($decoded['sha256Checksum'] ?? '')) {
+            return $this->error('Google Drive returned invalid file metadata.');
         }
 
         return [
             'ok' => true,
-            'id' => (string) ($decoded['id'] ?? $fileId),
+            'id' => $fileId,
             'name' => (string) ($decoded['name'] ?? ''),
-            'size' => (int) ($decoded['size'] ?? 0),
+            'size' => $size,
             'md5Checksum' => (string) ($decoded['md5Checksum'] ?? ''),
             'sha256Checksum' => (string) ($decoded['sha256Checksum'] ?? ''),
         ];
@@ -705,7 +813,7 @@ final class GoogleDriveClient
 
         $response = $this->authorizedRequest('DELETE', self::DRIVE_ENDPOINT . '/files/' . rawurlencode($fileId), (string) $token['access_token']);
         $code = (int) ($response['code'] ?? 0);
-        if ($code === 204 || $code === 404) {
+        if ($code === 204 || $this->confirmedMissing($code, $this->decodeResponse($response))) {
             return [
                 'ok' => true,
                 'deleted' => $code === 204,
@@ -713,6 +821,13 @@ final class GoogleDriveClient
         }
 
         return $this->googleError($this->decodeResponse($response), 'Google Drive file cleanup failed.');
+    }
+
+    /** @param array<string,mixed> $decoded */
+    private function confirmedMissing(int $code, array $decoded): bool
+    {
+        return in_array($code, [404, 410], true) && ($decoded['error']['code'] ?? null) === $code
+            && in_array($decoded['error']['errors'][0]['reason'] ?? '', ['notFound', 'gone'], true);
     }
 
     /**
@@ -744,12 +859,15 @@ final class GoogleDriveClient
         ]);
 
         $decoded = $this->decodeResponse($response);
-        if (!$this->isHttpOk($response['code'] ?? 0) || empty($decoded['access_token'])) {
+        $lifetime = array_key_exists('expires_in', $decoded) ? $decoded['expires_in'] : 3600;
+        $seconds = is_int($lifetime) || is_string($lifetime) ? filter_var($lifetime, FILTER_VALIDATE_INT) : false;
+        if (!$this->isHttpOk($response['code'] ?? 0) || $seconds === false || $seconds <= 0
+            || !is_string($decoded['access_token'] ?? null) || trim($decoded['access_token']) === '') {
             return $this->googleError($decoded, 'Google Drive token refresh failed.');
         }
 
-        $accessToken = (string) ($decoded['access_token'] ?? '');
-        $this->settings->cacheAccessToken($accessToken, (int) ($decoded['expires_in'] ?? 3600));
+        $accessToken = trim($decoded['access_token']);
+        $this->settings->cacheAccessToken($accessToken, $seconds);
 
         return [
             'ok' => true,
@@ -761,19 +879,40 @@ final class GoogleDriveClient
      * @param array<string,mixed> $extra
      * @return array<string,mixed>
      */
-    private function authorizedRequest(string $method, string $url, string $accessToken, array $extra = [], ?int $maximumBytes = null): array
+    private function authorizedRequest(string $method, string $url, string $accessToken, array $extra = [], ?int $maximumBytes = null, int $attempts = 3): array
     {
         $headers = isset($extra['headers']) && is_array($extra['headers']) ? $extra['headers'] : [];
+        // A previous folder lookup in this operation may have renewed the token.
+        $cached = $this->settings->cachedAccessToken();
+        if ($cached !== '') {
+            $accessToken = $cached;
+        }
         $headers['Authorization'] = 'Bearer ' . $accessToken;
         $extra['headers'] = $headers;
 
-        return $this->requestWithRetries($method, $url, $extra, 3, $maximumBytes);
+        $response = $this->requestWithRetries($method, $url, $extra, $attempts, $maximumBytes);
+        if ((int) ($response['code'] ?? 0) === 401) {
+            if ($this->settings->cachedAccessToken() === $accessToken) {
+                $this->settings->clearAccessTokenCache();
+            }
+            if ($method === 'GET') {
+                $token = $this->accessToken();
+                if (!empty($token['ok'])) {
+                    $extra['headers']['Authorization'] = 'Bearer ' . $token['access_token'];
+                    $response = $this->requestWithRetries($method, $url, $extra, $attempts, $maximumBytes);
+                    if ((int) ($response['code'] ?? 0) === 401 && $this->settings->cachedAccessToken() === $token['access_token']) {
+                        $this->settings->clearAccessTokenCache();
+                    }
+                }
+            }
+        }
+        return $response;
     }
 
     /**
      * @return array<string,mixed>
      */
-    private function ensureFolderWithToken(string $name, string $parentId, string $accessToken): array
+    private function ensureFolderWithToken(string $name, string $parentId, string $accessToken, bool $lookupOnly = false): array
     {
         $parentId = $this->cleanId($parentId);
         if ($parentId === '') {
@@ -786,22 +925,36 @@ final class GoogleDriveClient
             $this->driveQueryLiteral(self::FOLDER_MIME),
             $this->driveQueryLiteral($parentId)
         );
-        $url = self::DRIVE_ENDPOINT . '/files?fields=files(id,name)&q=' . rawurlencode($query);
+        $url = self::DRIVE_ENDPOINT . '/files?fields=files(id,name),nextPageToken,incompleteSearch&q=' . rawurlencode($query);
         $response = $this->authorizedRequest('GET', $url, $accessToken);
         $decoded = $this->decodeResponse($response);
-        if (!$this->isHttpOk($response['code'] ?? 0)) {
+        if (!$this->isHttpOk($response['code'] ?? 0) || !is_array($decoded['files'] ?? null)) {
             return $this->googleError($decoded, 'Google Drive folder lookup failed.');
         }
 
-        $files = isset($decoded['files']) && is_array($decoded['files']) ? $decoded['files'] : [];
+        $files = $decoded['files'];
+        $ids = [];
         foreach ($files as $file) {
-            if (is_array($file) && !empty($file['id'])) {
-                return [
-                    'ok' => true,
-                    'id' => (string) $file['id'],
-                    'created' => false,
-                ];
+            $id = $file['id'] ?? null;
+            if (!is_string($id) || $id === '' || $this->cleanId($id) !== $id
+                || (array_key_exists('name', $file) && $file['name'] !== $name)) {
+                return $this->error('Google Drive returned mismatched folder metadata.');
             }
+            $ids[$id] = $id;
+        }
+        $known = $parentId === 'root' ? $this->settings->rootFolderId() : '';
+        if ($known !== '' && isset($ids[$known])) {
+            return ['ok' => true, 'id' => $known, 'created' => false];
+        }
+        if ((array_key_exists('nextPageToken', $decoded) && $decoded['nextPageToken'] !== '') || !empty($decoded['incompleteSearch']) || count($ids) > 1) {
+            return $this->error('Google Drive could not identify a unique folder. Check for duplicate folders and retry.');
+        }
+        if ($ids) {
+            return ['ok' => true, 'id' => reset($ids), 'created' => false];
+        }
+
+        if ($lookupOnly) {
+            return $this->error('Google Drive folder could not be confirmed. Retry the lookup later.');
         }
 
         $metadata = wp_json_encode([
@@ -816,9 +969,14 @@ final class GoogleDriveClient
         $create = $this->authorizedRequest('POST', self::DRIVE_ENDPOINT . '/files?fields=id,name', $accessToken, [
             'headers' => ['Content-Type' => 'application/json; charset=UTF-8'],
             'body' => $metadata,
-        ]);
+        ], null, 1);
+        // A lost response may follow a committed creation. Never replay the POST.
         $created = $this->decodeResponse($create);
-        if (!$this->isHttpOk($create['code'] ?? 0) || empty($created['id'])) {
+        $status = (int) ($create['code'] ?? 0);
+        if (!$status || $status >= 500 || $status === 429 || ($this->isHttpOk($status) && empty($created['id']))) {
+            return $this->ensureFolderWithToken($name, $parentId, $accessToken, true);
+        }
+        if ((array_key_exists('name', $created) && $created['name'] !== $name) || !$this->isHttpOk($create['code'] ?? 0) || empty($created['id']) || !is_string($created['id']) || $this->cleanId($created['id']) !== $created['id']) {
             return $this->googleError($created, 'Google Drive folder creation failed.');
         }
 
@@ -912,6 +1070,11 @@ final class GoogleDriveClient
                 return $response;
             }
 
+            // Leave a delayed retry to the caller instead of sleeping inside a WordPress request.
+            $retry = $this->headerValue($response['headers'], 'retry-after');
+            if ($retry !== '' && (ctype_digit($retry) ? (int) $retry > 0 : strtotime($retry) > time())) {
+                return $response;
+            }
             if ($attempt < $attempts) {
                 usleep(100000 * $attempt);
             }
@@ -1067,7 +1230,7 @@ final class GoogleDriveClient
         }
 
         if ($this->isDeviceCodeAlreadyExchangedError($message)) {
-            return $this->error('This Google authorization code was already used. Start Google authentication again to get a fresh code.');
+            return $this->error('This Google authorization code was already used. Start Google authentication again to get a fresh code.', 'code_already_exchanged');
         }
 
         return $this->error($message !== '' ? $message : $fallback);
@@ -1094,7 +1257,16 @@ final class GoogleDriveClient
         $name = trim(preg_replace('/[\x00-\x1F\x7F\/\\\\]+/', '-', $name) ?: '');
         $name = trim($name, " .\t\n\r\0\x0B");
 
-        return substr($name !== '' ? $name : 'backup', 0, 160);
+        $name = $name !== '' ? $name : 'backup';
+        if (strlen($name) <= 160) {
+            return $name;
+        }
+        // Retain a stable suffix so names sharing the first 160 bytes stay distinct.
+        $prefix = substr($name, 0, 143);
+        while ($prefix !== '' && preg_match('//u', $prefix) !== 1) {
+            $prefix = substr($prefix, 0, -1);
+        }
+        return $prefix . '-' . substr(hash('sha256', $name), 0, 16);
     }
 
     private function cleanId(string $id): string

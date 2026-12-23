@@ -152,7 +152,7 @@ final class EmailTemplate
 
     public static function escape(string $value): string
     {
-        return htmlspecialchars($value, ENT_QUOTES, 'UTF-8');
+        return htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
     }
 
     private static function logo(): string
@@ -259,7 +259,10 @@ final class EmailTemplate
         $lines = explode("\n", $normalized);
 
         foreach ($lines as $index => $line) {
-            $lines[$index] = wordwrap($line, 120, "\n", true);
+            // Byte-based cutting would split characters. Only break long words after whole characters.
+            $lines[$index] = preg_match('/[\x80-\xFF]/', $line) === 1 && preg_match('//u', $line) === 1
+                ? (string) preg_replace('/\S{120}(?=\S)/u', "$0\n", wordwrap($line, 120, "\n", false))
+                : wordwrap($line, 120, "\n", true);
         }
 
         return implode("\n", $lines);

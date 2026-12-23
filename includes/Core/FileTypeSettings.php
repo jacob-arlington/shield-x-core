@@ -55,15 +55,23 @@ final class FileTypeSettings
     /**
      * @param array<string,mixed> $settings
      */
-    public function save(array $settings): void
+    public function save(array $settings): bool
     {
-        $this->settings = self::normalize($settings);
-
+        if (!self::validSelections($settings)) {
+            return false;
+        }
+        $current = function_exists('get_option') ? get_option(self::OPTION_NAME, $this->settings) : $this->settings;
+        $next = self::normalize($settings + (is_array($current) ? $current : $this->settings));
         if (function_exists('update_option')) {
-            update_option(self::OPTION_NAME, $this->settings, false);
+            $updated = update_option(self::OPTION_NAME, $next, false);
+            if (!RequestCache::confirmOptionWrite(self::OPTION_NAME, $next, $updated)) {
+                return false;
+            }
         }
 
+        $this->settings = $next;
         RequestCache::rememberOption(self::class, self::OPTION_NAME, $this);
+        return true;
     }
 
     /**
@@ -244,6 +252,29 @@ final class FileTypeSettings
      */
     public static function sanitizeTypes(array $types): array
     {
+        return self::selectedTypes($types) ?: self::defaultTypes();
+    }
+
+    public static function validSelections(array $settings): bool
+    {
+        foreach ([self::CONTEXT_MALWARE, self::CONTEXT_BACKUP] as $context) {
+            if (!array_key_exists($context, $settings)) {
+                continue;
+            }
+            if (!is_array($settings[$context])) {
+                return false;
+            }
+            foreach ($settings[$context] as $type) {
+                if (!self::selectedTypes([$type])) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static function selectedTypes(array $types): array
+    {
         $allowed = array_fill_keys(array_keys(self::labels()), true);
         $selected = [];
 
@@ -253,14 +284,15 @@ final class FileTypeSettings
             }
 
             $type = strtolower(trim((string) $type));
-            $type = ltrim($type, '.');
-            $type = preg_replace('~[^a-z0-9_-]+~', '', $type) ?: '';
+            if (substr($type, 0, 1) === '.') {
+                $type = substr($type, 1);
+            }
             if ($type !== '' && isset($allowed[$type])) {
                 $selected[$type] = $type;
             }
         }
 
-        return $selected ? array_values($selected) : self::defaultTypes();
+        return array_values($selected);
     }
 
     public static function tokenForPath(string $path): string

@@ -54,9 +54,14 @@ final class PackageUpdateBackup
             'label' => $type . '/' . ($item ?? $new), 'action' => $install ? 'install' : 'update',
         ];
         $storage = ScopedLocalFile::stagingDirectory();
-        $lock = self::lock($storage, $context);
+        // The preceding ZIP verifier can hold the shared plugins lock for a four-second slice.
+        // Only plugin update preparation waits. Workers and restores still fail fast.
+        $lock = self::lock($storage, $context, $type === 'plugin' && !$install ? 5000 : 0);
         $remote = null;
         try {
+            // A different updater may have replaced files while we waited.
+            clearstatcache(true);
+            ScopedLocalFile::assertParent($base . '/.package-scope', $context['parent']);
             $currentTarget = self::entry($installed);
             if (!$install) {
                 if (dirname($installed) !== $base || (!$standalone && $old !== $new)
@@ -521,8 +526,8 @@ final class PackageUpdateBackup
     }
 
     /** @return resource */
-    public static function lock(string $storage, array $scope)
+    public static function lock(string $storage, array $scope, int $waitMilliseconds = 0)
     {
-        return ScopedLocalFile::lock($storage, 'package-update:' . $scope['base']);
+        return ScopedLocalFile::lock($storage, 'package-update:' . $scope['base'], $waitMilliseconds);
     }
 }

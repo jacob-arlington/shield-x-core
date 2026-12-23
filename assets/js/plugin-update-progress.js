@@ -31,7 +31,9 @@
     close.onclick = () => { stopped = true; window.location.reload(); };
 
     async function post(action, fields) {
-        const response = await fetch(ajaxurl, {
+        const url = new URL(ajaxurl, window.location.href);
+        if (action === 'update-plugin') url.searchParams.set('shieldx_plugin_update', '1');
+        const response = await fetch(url, {
             method: 'POST', credentials: 'same-origin',
             body: new URLSearchParams({ action, ...fields })
         });
@@ -89,11 +91,17 @@
         const skipRequested = job.skipped;
         job.status.textContent = skipRequested || job.pending ? config.installing : config.starting;
         job.bar.hidden = false;
-        const result = await postUpdate({
-            plugin: job.plugin, slug: offer.slug, shieldx_request: job.id,
-            progress_nonce: config.progressNonce, _ajax_nonce: config.nonce,
-            shieldx_skip_backup: skipRequested ? offer.skip : ''
-        });
+        const waiting = setTimeout(() => { job.status.textContent = config.waiting; }, 30000);
+        let result;
+        try {
+            result = await postUpdate({
+                plugin: job.plugin, slug: offer.slug, shieldx_request: job.id,
+                progress_nonce: config.progressNonce, _ajax_nonce: config.nonce,
+                shieldx_skip_backup: skipRequested ? offer.skip : ''
+            });
+        } finally {
+            clearTimeout(waiting);
+        }
         if (result.success) {
             finish(job, config.done, false);
             return;
@@ -104,7 +112,9 @@
             return;
         }
         const message = new DOMParser().parseFromString(error.errorMessage || '', 'text/html');
-        finish(job, message.body.textContent || config.failed, true);
+        finish(job, (message.body.textContent || '').trim() || config.failed, true);
+        job.canContinue = result.success === false && !!(error.errorMessage || error.errorCode)
+            && !['shieldx_update_native_rollback_pending', 'shieldx_update_backup_pending', 'unable_to_connect_to_filesystem'].includes(error.errorCode);
         if (!skipRequested && error.errorCode === 'shieldx_grouped_backup_unavailable') {
             job.canSkip = true;
             job.skip.hidden = job.skip.disabled = false;
@@ -124,6 +134,11 @@
         bar.setAttribute('aria-labelledby', 'shieldx-update-title');
         bar.hidden = true;
         const skip = element(actions, 'button', config.skip);
+        const next = element(actions, 'button', config.next);
+        next.className = 'button button-primary';
+        next.hidden = true;
+        actions.insertBefore(next, close);
+        const failures = element(list, 'ul');
         actions.insertBefore(skip, close);
         skip.className = 'button';
         let current;
@@ -135,7 +150,8 @@
             current = { plugin, id, status, bar, skip, retries: 0 };
             heading.textContent = (plugins.length > 1 ? (index + 1) + '/' + plugins.length + ' · ' : '') + config.offers[plugin].name;
             status.textContent = config.queued;
-            skip.disabled = skip.hidden = false;
+            skip.disabled = skip.hidden = !!config.offers[plugin].noPackage;
+            next.hidden = true;
             bar.hidden = true;
         }
 
@@ -143,7 +159,12 @@
             begin.hidden = true;
             try {
                 while (!stopped) {
-                    await install(current);
+                    if (config.offers[current.plugin].noPackage) {
+                        finish(current, config.missingPackage, true);
+                        current.canContinue = true;
+                    } else {
+                        await install(current);
+                    }
                     while (!stopped && !current.finished) {
                         if (!current.skipped) {
                             const progress = await post('shieldx_plugin_backup_progress', {
@@ -163,20 +184,37 @@
                         current.retries++;
                         await install(current);
                     }
-                    if (stopped || current.failed) return;
+                    if (stopped) return;
+                    if (current.failed) {
+                        next.hidden = !current.canContinue || index + 1 >= plugins.length;
+                        if (!next.hidden) next.focus();
+                        return;
+                    }
                     if (++index === plugins.length) {
+                        if (failures.childElementCount) {
+                            close.textContent = config.dismiss;
+                            return;
+                        }
                         window.location.reload();
                         return;
                     }
                     selectPlugin();
                 }
             } catch (error) {
-                finish(current, error.message || config.failed, true);
+                finish(current, config.uncertain || error.message || config.failed, true);
             }
         }
 
         selectPlugin();
+        next.onclick = () => {
+            if (next.hidden || !current.canContinue || index + 1 >= plugins.length) return;
+            element(failures, 'li', config.offers[current.plugin].name + ' — ' + status.textContent);
+            index++;
+            selectPlugin();
+            run();
+        };
         skip.onclick = () => {
+            next.hidden = true;
             current.skipped = true;
             skip.disabled = true;
             status.textContent = config.skipping;

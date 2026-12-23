@@ -16,7 +16,7 @@ final class DatabaseCommand
     /**
      * Create, list, or restore SHIELD-X database backups and restore points.
      *
-     * @synopsis [<backup|backups|list|restore|restore-point|restore-points|restore-point-restore|restore-point-manual|restore-setup|recover-setup>] [<id>] [<restore-id>] [--tables=<tables>] [--max-rows=<rows>] [--limit=<limit>] [--reason=<reason>] [--paths=<paths>] [--skip-db] [--source=<auto|local|google>] [--yes] [--format=<format>]
+     * @synopsis [<backup|backups|list|restore|restore-point|restore-points|restore-point-restore|restore-point-manual|restore-setup|recover-setup>] [<id>] [<restore-id>] [--tables=<tables>] [--max-rows=<rows>] [--limit=<limit>] [--reason=<reason>] [--paths=<paths>] [--skip-db] [--detach] [--batch-size=<batch-size>] [--source=<auto|local|google>] [--yes] [--format=<format>]
      *
      * @param array<int,string>   $args
      * @param array<string,mixed> $assocArgs
@@ -132,8 +132,9 @@ final class DatabaseCommand
             'phase' => (string) ($state['phase'] ?? ''),
             'message' => (string) ($state['message'] ?? ''),
         ];
-        $failedStep = $action === 'step' && !empty($state['lock_failure']);
-        if ($failedStep) {
+        $failedStep = ($action === 'step' && !empty($state['lock_failure']))
+            || ($action !== 'status' && in_array($result['status'], ['failed', 'uncertain'], true));
+        if (!empty($state['lock_failure'])) {
             $result['lock_failure'] = $state['lock_failure'];
         }
         if ($json) {
@@ -159,13 +160,21 @@ final class DatabaseCommand
     /**
      * @param array<string,mixed> $assocArgs
      */
+    private function selection(array $assocArgs, string $key): array
+    {
+        if (!array_key_exists($key, $assocArgs)) {
+            return [];
+        }
+        $items = is_string($assocArgs[$key]) ? array_map('trim', explode(',', $assocArgs[$key])) : [];
+        if (!$items || in_array('', $items, true) || in_array('0', $items, true)) {
+            \WP_CLI::error('Supply a nonempty list for --' . $key . ' or omit it for a full backup.');
+        }
+        return $items;
+    }
+
     private function backup(array $assocArgs, bool $json): void
     {
-        $tables = isset($assocArgs['tables'])
-            ? array_values(array_filter(array_map('trim', explode(',', (string) $assocArgs['tables']))))
-            : [];
-        // --max-rows remains accepted as a deprecated compatibility flag, but
-        // new CLI backups are complete and resumable by default.
+        $tables = $this->selection($assocArgs, 'tables');
         $result = DatabaseBackupManager::fromWordPress()->create($tables, 0, true, 0, true);
 
         if (empty($result['ok'])) {
@@ -264,9 +273,7 @@ final class DatabaseCommand
     private function restorePoint(array $assocArgs, bool $json): void
     {
         $reason = isset($assocArgs['reason']) ? (string) $assocArgs['reason'] : 'cli';
-        $paths = isset($assocArgs['paths'])
-            ? array_values(array_filter(array_map('trim', explode(',', (string) $assocArgs['paths']))))
-            : [];
+        $paths = $this->selection($assocArgs, 'paths');
         $includeDb = !isset($assocArgs['skip-db']);
         $result = RestorePointManager::fromWordPress()->create($reason, $paths, 0, $includeDb);
 
@@ -356,6 +363,9 @@ final class DatabaseCommand
         }
 
         $jobId = (string) ($start['job_id'] ?? '');
+        if ($jobId === '' || ($start['restore_id'] ?? '') !== $restoreId) {
+            \WP_CLI::error('The active job does not match the requested restore point.');
+        }
         unset($start['browser_token']);
         if (isset($assocArgs['detach'])) {
             if ($json) {
@@ -433,8 +443,8 @@ final class DatabaseCommand
         }
 
         $this->printManualRestoreSummary($summary);
-        \WP_CLI::line('This core-only restore has no resume or rollback. SHIELD-X and recovery runtime files will be preserved.');
-        \WP_CLI::line('Type "' . ManualRestoreConfirmation::DANGER_PHRASE . '" to restore this live site:');
+        $this->restorePrompt('This core-only restore has no resume or rollback. SHIELD-X and recovery runtime files will be preserved.');
+        $this->restorePrompt('Type "' . ManualRestoreConfirmation::DANGER_PHRASE . '" to restore this live site:');
         $providedPhrase = defined('STDIN') ? fgets(STDIN, 256) : false;
         $confirmationError = ManualRestoreConfirmation::error($assocArgs, is_string($providedPhrase) ? $providedPhrase : '');
         if ($confirmationError !== '') {
@@ -467,19 +477,23 @@ final class DatabaseCommand
         \WP_CLI::success('SHIELD-X manual full restore completed. Verify the site before making further changes.');
     }
 
-    /**
-     * @param array<string,mixed> $summary
-     */
+    private function restorePrompt(string $line): void
+    {
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite -- WP_Filesystem cannot write to the CLI error stream. Keep stdout clean for JSON.
+        fwrite(STDERR, $line . PHP_EOL);
+    }
+
+    /** @param array<string,mixed> $summary */
     private function printManualRestoreSummary(array $summary): void
     {
         $database = isset($summary['database']) && is_array($summary['database']) ? $summary['database'] : [];
-        \WP_CLI::line('Restore ID: ' . (string) ($summary['restore_id'] ?? ''));
-        \WP_CLI::line('Created: ' . (string) ($summary['created_at'] ?? 'unknown'));
-        \WP_CLI::line('Reason: ' . (string) ($summary['reason'] ?? 'manual'));
-        \WP_CLI::line('Snapshot: ' . (string) ($summary['snapshot_mode'] ?? 'full'));
-        \WP_CLI::line('Files to restore: ' . (string) ($summary['files_total'] ?? 0));
-        \WP_CLI::line('Protected files preserved: ' . (string) ($summary['protected_files'] ?? 0));
-        \WP_CLI::line(
+        $this->restorePrompt('Restore ID: ' . (string) ($summary['restore_id'] ?? ''));
+        $this->restorePrompt('Created: ' . (string) ($summary['created_at'] ?? 'unknown'));
+        $this->restorePrompt('Reason: ' . (string) ($summary['reason'] ?? 'manual'));
+        $this->restorePrompt('Snapshot: ' . (string) ($summary['snapshot_mode'] ?? 'full'));
+        $this->restorePrompt('Files to restore: ' . (string) ($summary['files_total'] ?? 0));
+        $this->restorePrompt('Protected files preserved: ' . (string) ($summary['protected_files'] ?? 0));
+        $this->restorePrompt(
             !empty($database['included'])
                 ? 'Database: ' . (string) ($database['tables'] ?? 0) . ' tables from ' . (string) ($database['backup_id'] ?? '')
                 : 'Database: not included in this restore point'

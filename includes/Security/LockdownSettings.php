@@ -17,6 +17,8 @@ final class LockdownSettings
      */
     private $settings;
 
+    private bool $tracksStoredPolicy = false;
+
     /**
      * @param array<string,mixed> $settings
      */
@@ -35,6 +37,7 @@ final class LockdownSettings
         $settings = function_exists('get_option') ? get_option(self::OPTION_NAME, []) : [];
 
         $instance = new self(is_array($settings) ? $settings : []);
+        $instance->tracksStoredPolicy = true;
         RequestCache::rememberOption(self::class, self::OPTION_NAME, $instance);
 
         return $instance;
@@ -64,8 +67,16 @@ final class LockdownSettings
     /**
      * @param array<string,mixed> $settings
      */
-    public function save(array $settings): void
+    public function save(array $settings): bool
     {
+        if ($this->tracksStoredPolicy && function_exists('get_option')) {
+            RequestCache::refreshOption(self::OPTION_NAME);
+            $stored = get_option(self::OPTION_NAME, []);
+            if (!is_array($stored) || self::normalize($stored) !== $this->settings) {
+                return false;
+            }
+        }
+
         // Policy fields may be supplied partially, but its ordered allowlist
         // must be replaced as one value. Recursive replacement would merge
         // numeric keys and resurrect entries an administrator removed.
@@ -74,28 +85,35 @@ final class LockdownSettings
             $merged['policy'] = array_replace($this->policy(), $settings['policy']);
         }
 
-        $this->settings = self::normalize($merged);
+        $next = self::normalize($merged);
 
         if (function_exists('update_option')) {
-            update_option(self::OPTION_NAME, $this->settings, false);
+            $updated = update_option(self::OPTION_NAME, $next, false);
+            if (!RequestCache::confirmOptionWrite(self::OPTION_NAME, $next, $updated)) {
+                return false;
+            }
         }
 
+        $this->settings = $next;
+        $this->tracksStoredPolicy = true;
         RequestCache::rememberOption(self::class, self::OPTION_NAME, $this);
+        return true;
     }
 
     /** Refresh this request's Lockdown object after a conditional option write. */
     public function rememberStoredState(array $settings): void
     {
         $this->settings = self::normalize($settings);
+        $this->tracksStoredPolicy = true;
         RequestCache::rememberOption(self::class, self::OPTION_NAME, $this);
     }
 
     /**
      * @param array<string,mixed> $policy
      */
-    public function savePolicy(array $policy): void
+    public function savePolicy(array $policy): bool
     {
-        $this->save([
+        return $this->save([
             'policy' => self::normalizePolicy(array_replace($this->policy(), $policy)),
         ]);
     }
@@ -103,9 +121,9 @@ final class LockdownSettings
     /**
      * @param array<string,mixed> $coverage
      */
-    public function markEnabled(array $coverage): void
+    public function markEnabled(array $coverage): bool
     {
-        $this->save([
+        return $this->save([
             'enabled' => true,
             'applied_at' => gmdate('c'),
             'last_action' => 'enabled',
@@ -114,9 +132,9 @@ final class LockdownSettings
         ]);
     }
 
-    public function markDisabled(string $action = 'disabled', string $error = ''): void
+    public function markDisabled(string $action = 'disabled', string $error = ''): bool
     {
-        $this->save([
+        return $this->save([
             'enabled' => false,
             'last_action' => $action,
             'last_error' => $error,
@@ -222,8 +240,9 @@ final class LockdownSettings
                 continue;
             }
 
-            $path = (string) preg_replace('/[^A-Za-z0-9._\/-]/', '', $path);
-            $path = trim($path, '/');
+            if (!preg_match('/^[A-Za-z0-9._\/-]+$/D', $path)) {
+                continue;
+            }
 
             if ($path !== '') {
                 $clean[$path] = $path;

@@ -8,6 +8,14 @@ defined('ABSPATH') || exit;
 
 use ShieldX\Core\RequestCache;
 
+/**
+ * @phpstan-type NormalizedRateSettings array{
+ *     request_rate_enabled:bool, request_rate_mode:string, request_limit:int, request_window_seconds:int,
+ *     burst_limit:int, burst_window_seconds:int, login_protection_enabled:bool, login_failure_limit:int,
+ *     login_window_seconds:int, login_lockout_seconds:int,
+ *     endpoint_profiles:array<string,array{enabled:bool,mode:string,limit:int,window_seconds:int,burst_limit:int,burst_window_seconds:int}>
+ * }
+ */
 final class RateLimitSettings
 {
     public const OPTION_NAME = 'shieldx_rate_limit_settings';
@@ -22,7 +30,7 @@ final class RateLimitSettings
     ];
 
     /**
-     * @var array{request_rate_enabled:bool,request_rate_mode:string,request_limit:int,request_window_seconds:int,burst_limit:int,burst_window_seconds:int,login_protection_enabled:bool,login_failure_limit:int,login_window_seconds:int,login_lockout_seconds:int}
+     * @var NormalizedRateSettings
      */
     private $settings;
 
@@ -50,7 +58,7 @@ final class RateLimitSettings
     }
 
     /**
-     * @return array{request_rate_enabled:bool,request_rate_mode:string,request_limit:int,request_window_seconds:int,burst_limit:int,burst_window_seconds:int,login_protection_enabled:bool,login_failure_limit:int,login_window_seconds:int,login_lockout_seconds:int}
+     * @return NormalizedRateSettings
      */
     public function all(): array
     {
@@ -231,7 +239,7 @@ final class RateLimitSettings
 
     /**
      * @param array<string,mixed> $settings
-     * @return array{request_rate_enabled:bool,request_rate_mode:string,request_limit:int,request_window_seconds:int,burst_limit:int,burst_window_seconds:int,login_protection_enabled:bool,login_failure_limit:int,login_window_seconds:int,login_lockout_seconds:int}
+     * @return NormalizedRateSettings
      */
     private static function normalize(array $settings): array
     {

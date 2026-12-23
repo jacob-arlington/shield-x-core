@@ -580,7 +580,8 @@ final class DatabaseCleanup
             throw new \RuntimeException('permission');
         }
         $phase = $s['phase'];
-        if ($cron && (!$s['scheduled'] || $phase !== 'scan' || $action !== 'step')) {
+        if ($cron && (!$s['scheduled'] || $phase !== 'scan' ||
+            ($action !== 'step' && !($action === 'cancel' && ($s['paused'] || CleanupReports::settings()['job'] !== $id))))) {
             throw new \RuntimeException('permission');
         }
         if (!$cron && (!current_user_can('manage_options') ||

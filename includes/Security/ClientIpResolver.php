@@ -41,7 +41,7 @@ final class ClientIpResolver
         $headerValue = (string) ($server[self::HEADER_SERVER_KEYS[$header]] ?? '');
         $candidate = $header === self::HEADER_X_FORWARDED_FOR
             ? self::clientIpFromForwardedFor($headerValue, $settings)
-            : self::firstValidIp($headerValue);
+            : self::normalizeIp(explode(',', $headerValue, 2)[0]);
 
         return $candidate !== '' ? $candidate : $remote;
     }
@@ -51,9 +51,35 @@ final class ClientIpResolver
      */
     public static function remoteAddr(array $server): string
     {
-        $remote = trim((string) ($server['REMOTE_ADDR'] ?? ''));
+        return self::normalizeIp((string) ($server['REMOTE_ADDR'] ?? ''));
+    }
 
-        return filter_var($remote, FILTER_VALIDATE_IP) ? $remote : '';
+    /**
+     * Remove a valid port or IPv6 brackets and write IPv4-mapped IPv6 addresses
+     * as IPv4, so one visitor has one address in every list. Returns an empty
+     * string when the value is not an IP address.
+     */
+    public static function normalizeIp(string $value): string
+    {
+        $value = trim($value);
+        if (preg_match('/^\[([^\[\]]+)\](?::(\d{1,5}))?$/', $value, $matches) === 1 && strpos($matches[1], ':') !== false) {
+            $value = $matches[1];
+        } elseif (preg_match('/^(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})$/', $value, $matches) === 1) {
+            $value = $matches[1];
+        }
+
+        if ((int) ($matches[2] ?? 0) > 65535 || !filter_var($value, FILTER_VALIDATE_IP)) {
+            return '';
+        }
+
+        if (strpos($value, ':') !== false && function_exists('inet_pton')) {
+            $packed = @inet_pton($value);
+            if (is_string($packed) && strlen($packed) === 16 && strncmp($packed, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12) === 0) {
+                return implode('.', array_map('ord', str_split(substr($packed, 12))));
+            }
+        }
+
+        return $value;
     }
 
     /**
@@ -136,6 +162,11 @@ final class ClientIpResolver
             return '';
         }
 
+        if (strpos($ip, ':') === false && strpos((string) $matches[1], ':') !== false) {
+            // A range wider than the IPv4-mapped block cannot become an IPv4 range.
+            $prefix -= 96;
+        }
+
         $max = strpos($ip, ':') !== false ? 128 : 32;
 
         return ($prefix > 0 && $prefix <= $max) ? $ip . '/' . (string) $prefix : '';
@@ -177,35 +208,16 @@ final class ClientIpResolver
         return (ord($ipBin[$bytes]) & $mask) === (ord($rangeBin[$bytes]) & $mask);
     }
 
-    private static function firstValidIp(string $headerValue): string
-    {
-        foreach (explode(',', $headerValue) as $part) {
-            $ip = trim($part);
-            if ($ip !== '' && filter_var($ip, FILTER_VALIDATE_IP)) {
-                return $ip;
-            }
-        }
-
-        return '';
-    }
-
     private static function clientIpFromForwardedFor(string $headerValue, WafSettings $settings): string
     {
-        $ips = [];
-        foreach (explode(',', $headerValue) as $part) {
-            $ip = trim($part);
-            if ($ip !== '' && filter_var($ip, FILTER_VALIDATE_IP)) {
-                $ips[] = $ip;
+        foreach (array_reverse(explode(',', $headerValue)) as $part) {
+            $ip = self::normalizeIp($part);
+            if ($ip === '') {
+                // Values left of an unreadable hop can come from the visitor.
+                return '';
             }
-        }
-
-        if (empty($ips)) {
-            return '';
-        }
-
-        for ($index = count($ips) - 1; $index >= 0; $index--) {
-            if (!self::isTrustedProxyIp($ips[$index], $settings)) {
-                return $ips[$index];
+            if (!self::isTrustedProxyIp($ip, $settings)) {
+                return $ip;
             }
         }
 
@@ -227,6 +239,7 @@ final class ClientIpResolver
 
     private static function canonicalIp(string $ip): string
     {
+        $ip = filter_var($ip, FILTER_VALIDATE_IP) ? self::normalizeIp($ip) : '';
         if (!filter_var($ip, FILTER_VALIDATE_IP) || !function_exists('inet_pton') || !function_exists('inet_ntop')) {
             return filter_var($ip, FILTER_VALIDATE_IP) ? $ip : '';
         }

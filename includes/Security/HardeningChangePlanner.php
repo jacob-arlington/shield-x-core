@@ -85,7 +85,7 @@ final class HardeningChangePlanner
     public static function fileChanges(array $before, array $after, bool $retry = false): array
     {
         $webRules = $retry;
-        foreach (['block_xmlrpc', 'direct_core_access_protection', 'sensitive_file_protection', 'directory_browsing_protection', 'data_php_execution_protection'] as $key) {
+        foreach (['block_xmlrpc', 'allow_jetpack_xmlrpc', 'direct_core_access_protection', 'sensitive_file_protection', 'directory_browsing_protection', 'data_php_execution_protection'] as $key) {
             $webRules = $webRules || $before[$key] !== $after[$key];
         }
 

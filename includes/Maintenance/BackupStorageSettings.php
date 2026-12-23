@@ -17,6 +17,7 @@ final class BackupStorageSettings
 
     /** @var array<string,mixed> */
     private $settings;
+    private $persisted = false;
 
     /**
      * @param array<string,mixed> $settings
@@ -36,6 +37,7 @@ final class BackupStorageSettings
         $stored = function_exists('get_option') ? get_option(self::OPTION_NAME, []) : [];
 
         $instance = new self(is_array($stored) ? $stored : []);
+        $instance->persisted = true;
         RequestCache::rememberOption(self::class, self::OPTION_NAME, $instance);
 
         return $instance;
@@ -59,26 +61,68 @@ final class BackupStorageSettings
         return in_array($this->mode(), [self::MODE_GOOGLE, self::MODE_BOTH], true);
     }
 
-    public function keepsLocal(): bool
+    public function keepsLocal(string $destination = ''): bool
     {
-        return $this->mode() !== self::MODE_GOOGLE;
+        return !$this->matchesDrivePolicy($destination, [self::MODE_GOOGLE]);
+    }
+
+    public function allowsGoogleTransfer(string $destination): bool
+    {
+        return $destination !== '' && $this->matchesDrivePolicy($destination, [self::MODE_GOOGLE, self::MODE_BOTH]);
+    }
+
+    /** @param string[] $modes */
+    private function matchesDrivePolicy(string $destination, array $modes): bool
+    {
+        if (!in_array($this->mode(), $modes, true)) {
+            return false;
+        }
+        if (!$this->persisted) {
+            return true;
+        }
+        // A long upload can outlive a policy change in another request. Bypass both caches.
+        try {
+            $stored = \ShieldX\Security\RateLimitOptionStore::read(self::OPTION_NAME)['value'];
+            if (!in_array($stored['mode'] ?? '', $modes, true)) {
+                return false;
+            }
+            if ($destination === '') {
+                return true;
+            }
+            $drive = \ShieldX\Security\RateLimitOptionStore::read(GoogleDriveSettings::OPTION_NAME)['value'];
+            $current = new GoogleDriveSettings(is_array($drive) ? $drive : []);
+            return $current->connected() && ScheduledTransferQueue::destination($current) === $destination;
+        } catch (\Throwable $error) {
+            return false;
+        }
     }
 
     /**
      * @param array<string,mixed> $settings
      */
-    public function save(array $settings, bool $exactName = false): void
+    public function save(array $settings, bool $exactName = false): bool
     {
+        if (!array_key_exists('mode', $settings)) {
+            return true;
+        }
+        if (!is_string($settings['mode']) || self::sanitizeMode($settings['mode']) !== strtolower(trim($settings['mode']))) {
+            return false;
+        }
         $settings = self::normalize(array_merge($this->settings, $settings));
 
         if ($exactName) {
             \ShieldX\Security\RateLimitOptionStore::saveFromForm(self::OPTION_NAME, $settings, false);
         } elseif (function_exists('update_option')) {
-            update_option(self::OPTION_NAME, $settings, false);
+            $updated = update_option(self::OPTION_NAME, $settings, false);
+            if (!RequestCache::confirmOptionWrite(self::OPTION_NAME, $settings, $updated)) {
+                return false;
+            }
         }
 
         $this->settings = $settings;
+        $this->persisted = true;
         RequestCache::rememberOption(self::class, self::OPTION_NAME, $this);
+        return true;
     }
 
     /**
@@ -87,7 +131,7 @@ final class BackupStorageSettings
      */
     private static function normalize(array $settings): array
     {
-        $mode = isset($settings['mode']) ? self::sanitizeMode((string) $settings['mode']) : self::MODE_LOCAL;
+        $mode = is_string($settings['mode'] ?? null) ? self::sanitizeMode($settings['mode']) : self::MODE_LOCAL;
 
         return [
             'mode' => $mode,

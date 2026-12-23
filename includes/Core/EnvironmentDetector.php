@@ -57,11 +57,13 @@ final class EnvironmentDetector
         $memoryLimit = (string) ini_get('memory_limit');
         $memoryLimitBytes = self::parseSizeToBytes($memoryLimit);
         $maxExecutionTime = (int) ini_get('max_execution_time');
+        $limiter = new \ShieldX\Security\RateLimiter(\ShieldX\Storage\FileStorage::fromWordPress(), new \ShieldX\Security\RateLimitSettings());
         $capabilities = [
             'waf' => 'php_log_only',
-            'rasp' => $hasUopz ? 'uopz_limited' : 'heuristic',
-            'file_monitor' => $hasINotify ? 'realtime' : 'scheduled',
-            'rate_limit' => $hasRedis ? 'redis' : ($hasAPCu ? 'apcu' : 'file_db'),
+            // Extension availability alone does not establish a running monitor.
+            'rasp' => 'heuristic',
+            'file_monitor' => 'scheduled',
+            'rate_limit' => $limiter->storageDriver(),
             'ai_inference' => $hasFFI ? 'onnx_local' : 'classical_php',
             'cron' => 'wp_cron',
         ];
@@ -75,9 +77,10 @@ final class EnvironmentDetector
             'extensions' => $extensions,
             'functions' => $functions,
             'content_writable' => is_writable($this->contentDir),
+            'storage_writable' => \ShieldX\Storage\FileStorage::fromWordPress()->isWritable(),
             'has_auto_prepend' => $hasAutoPrepend,
             'capabilities' => $capabilities,
-            'wpdb_available' => isset($GLOBALS['wpdb']) || class_exists('\wpdb'),
+            'wpdb_available' => isset($GLOBALS['wpdb']) && $GLOBALS['wpdb'] instanceof \wpdb,
             'wp_cron_disabled' => defined('DISABLE_WP_CRON') && DISABLE_WP_CRON,
         ];
 
@@ -142,28 +145,28 @@ final class EnvironmentDetector
         $wpVersion = $signals['wp_version'] ?? null;
         $memoryLimitBytes = (int) ($signals['memory_limit_bytes'] ?? -1);
         $maxExecutionTime = (int) ($signals['max_execution_time'] ?? 0);
-        $contentWritable = !empty($signals['content_writable']);
+        $storageWritable = !empty($signals['storage_writable'] ?? $signals['content_writable'] ?? false);
         $wpdbAvailable = !empty($signals['wpdb_available']);
         $wpCronDisabled = !empty($signals['wp_cron_disabled']);
         $phpOk = version_compare($phpVersion, '7.4', '>=');
         $wpKnown = is_scalar($wpVersion) && (string) $wpVersion !== '';
-        $wpOk = $wpKnown && version_compare((string) $wpVersion, '6.0', '>=');
+        $wpOk = $wpKnown && version_compare((string) $wpVersion, '6.5', '>=');
         $jsonOk = self::signalEnabled($extensions, 'json') && self::signalEnabled($functions, 'json_encode') && self::signalEnabled($functions, 'json_decode');
         $pcreOk = self::signalEnabled($extensions, 'pcre') && self::signalEnabled($functions, 'preg_match');
-        $fileStateOk = self::signalEnabled($functions, 'file_put_contents') && self::signalEnabled($functions, 'flock') && $contentWritable;
+        $fileStateOk = self::signalEnabled($functions, 'file_put_contents') && self::signalEnabled($functions, 'flock') && $storageWritable;
         $cryptoOk = self::signalEnabled($functions, 'hash_hmac') && self::signalEnabled($functions, 'random_bytes');
-        $curlOk = self::signalEnabled($extensions, 'curl') || self::signalEnabled($functions, 'curl_init');
-        $stringOk = self::signalEnabled($extensions, 'mbstring') || self::signalEnabled($functions, 'mb_strlen');
-        $dbOk = $wpdbAvailable || self::signalEnabled($extensions, 'mysqli') || self::signalEnabled($extensions, 'pdo_mysql');
+        $curlOk = self::signalEnabled($functions, 'curl_init');
+        $stringOk = self::signalEnabled($functions, 'mb_strlen');
+        $dbOk = $wpdbAvailable;
         $memoryOk = $memoryLimitBytes === -1 || $memoryLimitBytes >= 67108864;
         $memoryRecommended = $memoryLimitBytes === -1 || $memoryLimitBytes >= 134217728;
         $executionOk = $maxExecutionTime === 0 || $maxExecutionTime >= 30;
         $checks = [
             self::compatCheck('php_version', 'PHP runtime', $phpOk ? 'ready' : 'missing', 'required', $phpVersion, '>= 7.4', ['All SHIELD-X modules'], 'Runtime code is PHP 7.4-compatible and requires PHP 7.4 or newer.'),
-            self::compatCheck('wordpress_version', 'WordPress version', $wpOk ? 'ready' : ($wpKnown ? 'warning' : 'warning'), 'recommended', $wpKnown ? (string) $wpVersion : 'unknown', '>= 6.0 recommended', ['Admin UI', 'REST API', 'WP hooks'], 'Older WordPress versions may miss hooks or REST behavior used by the dashboard.'),
+            self::compatCheck('wordpress_version', 'WordPress version', $wpOk ? 'ready' : ($wpKnown ? 'missing' : 'warning'), 'required', $wpKnown ? (string) $wpVersion : 'unknown', '>= 6.5', ['Admin UI', 'REST API', 'WP hooks'], 'SHIELD-X requires WordPress 6.5 or newer.'),
             self::compatCheck('json', 'JSON support', $jsonOk ? 'ready' : 'missing', 'required', $jsonOk ? 'loaded' : 'missing', 'json extension and functions', ['REST status', 'Audit logging', 'Rate state'], 'SHIELD-X stores status and log records as JSON.'),
             self::compatCheck('pcre', 'PCRE regex support', $pcreOk ? 'ready' : 'missing', 'required', $pcreOk ? 'loaded' : 'missing', 'pcre extension and preg_match', ['WAF engine'], 'The bundled WAF rules are regex based.'),
-            self::compatCheck('file_state', 'Writable local state', $fileStateOk ? 'ready' : 'missing', 'required', $fileStateOk ? 'writable' : 'not writable', 'writable wp-content plus file locks', ['Audit logging', 'Rate limiting', 'Login lockouts', 'File monitor'], 'Shared-hosting mode needs local storage for logs, state, and snapshots.'),
+            self::compatCheck('file_state', 'Writable local state', $fileStateOk ? 'ready' : 'missing', 'required', $fileStateOk ? 'writable' : 'not writable', 'writable SHIELD-X storage plus file locks', ['Audit logging', 'Rate limiting', 'Login lockouts', 'File monitor'], 'Shared-hosting mode needs local storage for logs, state, and snapshots.'),
             self::compatCheck('crypto', 'Crypto primitives', $cryptoOk ? 'ready' : 'missing', 'required', $cryptoOk ? 'available' : 'missing', 'hash_hmac and random_bytes', ['Audit chain', 'Admin gate cookie'], 'HMAC and secure random values are needed for trustworthy local state.'),
             self::compatCheck('database', 'WordPress database layer', $dbOk ? 'ready' : 'warning', 'required', $dbOk ? 'available' : 'unknown', 'wpdb with MySQL-compatible database', ['Schema installer', 'Settings'], 'Activation creates SHIELD-X tables through WordPress database APIs.'),
             self::compatCheck('memory', 'PHP memory limit', $memoryOk ? ($memoryRecommended ? 'ready' : 'warning') : 'missing', 'recommended', (string) ($signals['memory_limit'] ?? 'unknown'), '64M minimum, 128M recommended', ['Scanner jobs', 'File monitor', 'Admin dashboard'], 'Low memory can interrupt scans and larger admin reports.'),
@@ -387,11 +390,9 @@ final class EnvironmentDetector
             'Rate Limiting',
             $baseOk && !empty($signals['file_state_ok']) ? 'ready' : 'missing',
             (string) ($capabilities['rate_limit'] ?? 'file_db'),
-            'File storage; Redis/APCu optional',
+            'APCu, private files or WordPress options',
             $baseOk && !empty($signals['file_state_ok']) ? [] : ['Writable locked state file'],
-            self::signalEnabled($extensions, 'redis') || self::signalEnabled($extensions, 'apcu')
-                ? 'Fast cache backend is available.'
-                : 'File-backed shared-hosting fallback is active.'
+            'Selected storage driver: ' . (string) ($capabilities['rate_limit'] ?? 'unknown') . '.'
         );
         $modules[] = self::moduleStatus(
             'Login Brute-Force Protection',

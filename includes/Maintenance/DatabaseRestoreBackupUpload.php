@@ -15,6 +15,9 @@ defined('ABSPATH') || exit;
 /** One resumable transfer of the encrypted tables captured before a database restore. */
 final class DatabaseRestoreBackupUpload
 {
+    /** PHP hashes a file of this size within seconds. Larger files use the slower digests that can resume. */
+    private const NATIVE_DIGEST_BYTES = 536870912;
+
     public static function prepare(string $path): array
     {
         PrivateStoragePath::assertOutsideServedRoot(dirname($path));
@@ -102,6 +105,17 @@ final class DatabaseRestoreBackupUpload
 
     private static function digest(string $path, array $state, int $size): array
     {
+        if ((int) $state['digest_offset'] === 0 && $size <= self::NATIVE_DIGEST_BYTES) {
+            // Visitors see the maintenance page during this step, so do not spend minutes on it.
+            $sha256 = hash_file('sha256', $path);
+            $md5 = hash_file('md5', $path);
+            if (!is_string($sha256) || !is_string($md5)) {
+                throw new \RuntimeException('The private database backup could not be read.');
+            }
+            self::assertIdentity($path, $state);
+            return ['phase' => 'session', 'digest_offset' => $size, 'sha_context' => [], 'md5_context' => [],
+                'sha256' => $sha256, 'md5' => $md5];
+        }
         $file = fopen($path, 'rb');
         if (!is_resource($file)) {
             throw new \RuntimeException('The private database backup could not be read.');

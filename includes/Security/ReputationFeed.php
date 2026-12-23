@@ -65,36 +65,55 @@ final class ReputationFeed
 
     public static function runScheduled(): void
     {
-        $wafSettings = WafSettings::fromWordPress();
-        $current = $wafSettings->all();
-        $url = (string) ($current['reputation_feed_url'] ?? '');
-        if ($url === '') {
-            $current['reputation_last_attempt'] = time();
-            $current['reputation_last_status'] = 'skipped';
-            $current['reputation_last_error'] = '';
-            $wafSettings->save((array) ($current['disabled_rules'] ?? []), (array) ($current['plugin_whitelist'] ?? []), $current);
+        self::runNow();
+    }
 
-            return;
+    /** @return array{ok:bool,message:string} */
+    public static function runNow(): array
+    {
+        try {
+            $before = RateLimitOptionStore::read(WafSettings::OPTION_NAME);
+            $settings = (new WafSettings($before['value'] ?? []))->all();
+            $url = (string) $settings['reputation_feed_url'];
+            $refresh = $url === ''
+                ? self::result(false, [], __('Refresh skipped. Configure a reputation feed URL first.', 'xerotact-shield-x-security'))
+                : self::refresh($url);
+            $next = [
+                'reputation_last_attempt' => time(),
+                'reputation_last_status' => $url === '' ? 'skipped' : 'failed',
+                'reputation_last_error' => $url !== '' && !$refresh['ok'] ? $refresh['message'] : '',
+            ];
+            if ($refresh['ok']) {
+                $next['reputation_last_status'] = 'completed';
+                foreach (['reputation_ip_blocklist', 'reputation_hostname_blocklist', 'reputation_user_agent_blocklist'] as $key) {
+                    $next[$key] = (array) ($refresh['settings'][$key] ?? []);
+                }
+                $next['reputation_last_refresh'] = (int) ($refresh['settings']['reputation_last_refresh'] ?? time());
+            }
+
+            // A request can outlive a settings edit. Merge only our fields into the current row.
+            $current = RateLimitOptionStore::read(WafSettings::OPTION_NAME);
+            $fields = ['reputation_feed_url' => true] + array_fill_keys(array_keys($next), true);
+            $latest = $current['value'] ?? [];
+            if ($before['exists'] !== $current['exists']
+                || array_intersect_key($before['value'] ?? [], $fields) !== array_intersect_key($latest, $fields)) {
+                return self::supersededRefresh();
+            }
+            $normalized = (new WafSettings(array_replace($latest, $next)))->all();
+            $desired = array_replace($latest, array_intersect_key($normalized, $next));
+            if (!RateLimitOptionStore::compareAndSwap($current, ['exists' => true, 'value' => $desired], WafSettings::OPTION_NAME)) {
+                return self::supersededRefresh();
+            }
+            return ['ok' => $refresh['ok'], 'message' => $refresh['message']];
+        } catch (\Throwable $error) {
+            \ShieldX\Support\ErrorLog::write('SHIELD-X reputation refresh failed: ' . $error->getMessage());
+            return ['ok' => false, 'message' => __('Could not read or save the reputation feed settings. Please retry.', 'xerotact-shield-x-security')];
         }
+    }
 
-        $refresh = self::refresh($url);
-        $next = $current;
-        $next['reputation_last_attempt'] = time();
-        if (!empty($refresh['ok'])) {
-            $feedSettings = isset($refresh['settings']) && is_array($refresh['settings']) ? $refresh['settings'] : [];
-            $next['reputation_ip_blocklist'] = (array) ($feedSettings['reputation_ip_blocklist'] ?? []);
-            $next['reputation_hostname_blocklist'] = (array) ($feedSettings['reputation_hostname_blocklist'] ?? []);
-            $next['reputation_user_agent_blocklist'] = (array) ($feedSettings['reputation_user_agent_blocklist'] ?? []);
-            $next['reputation_last_refresh'] = (int) ($feedSettings['reputation_last_refresh'] ?? time());
-            $next['reputation_last_status'] = 'completed';
-            $next['reputation_last_error'] = '';
-        } else {
-            $next['reputation_last_status'] = 'failed';
-            $next['reputation_last_error'] = (string) ($refresh['message'] ?? __('Reputation feed refresh failed.', 'xerotact-shield-x-security'));
-        }
-
-        $wafSettings->save((array) ($current['disabled_rules'] ?? []), (array) ($current['plugin_whitelist'] ?? []), $next);
-
+    private static function supersededRefresh(): array
+    {
+        return ['ok' => false, 'message' => __('Refresh skipped because the settings changed. Review the current feed and retry.', 'xerotact-shield-x-security')];
     }
 
     /**
@@ -171,7 +190,7 @@ final class ReputationFeed
         return [
             'reputation_ip_blocklist' => self::listFromPayload($payload, ['ips', 'ip_blocklist', 'ip_blocklist_cidrs'], 'ip'),
             'reputation_hostname_blocklist' => self::listFromPayload($payload, ['hostnames', 'hosts', 'hostname_blocklist'], 'hostname'),
-            'reputation_user_agent_blocklist' => self::listFromPayload($payload, ['user_agents', 'user_agent_blocklist']),
+            'reputation_user_agent_blocklist' => self::listFromPayload($payload, ['user_agents', 'user_agent_blocklist'], 'user_agent'),
             'reputation_allowlist' => self::listFromPayload($payload, ['allowlist', 'allowed']),
         ];
     }
@@ -191,7 +210,8 @@ final class ReputationFeed
 
             $value = $payload[$key];
             if (is_string($value)) {
-                $value = preg_split('~[\r\n,]+~', $value) ?: [];
+                // Keep the comma inside a browser name such as "(KHTML, like Gecko)".
+                $value = preg_split($type === 'user_agent' ? '~[\r\n]+|\([^()\r\n]*+\)(*SKIP)(*FAIL)|,~' : '~[\r\n,]+~', $value) ?: [];
             }
 
             if (!is_array($value)) {

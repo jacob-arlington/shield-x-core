@@ -12,6 +12,7 @@ use ShieldX\Storage\FileStorage;
 use ShieldX\Security\RateLimitRecoveryMetadata;
 use ShieldX\Security\RateLimitSettings;
 use ShieldX\Core\RequestCache;
+use ShieldX\Security\AuditLogger;
 use ShieldX\Maintenance\BackupStorageSettings;
 use ShieldX\Maintenance\RemoteSettingsSave;
 use ShieldX\Maintenance\RestorePointManager;
@@ -19,6 +20,7 @@ use ShieldX\Maintenance\RestorePointSettings;
 use ShieldX\Maintenance\SetupFieldDiff;
 use ShieldX\Maintenance\TargetedMutationFence;
 use ShieldX\Support\CryptoBox;
+use ShieldX\Support\Json;
 use ShieldX\Support\PrivateStoragePath;
 
 final class DatabaseRemediation
@@ -198,6 +200,9 @@ final class DatabaseRemediation
         if ($action === 'disable_autoload') {
             return $this->remediateAutoload($issue, $target, $userId);
         }
+        if ($action === 'accept_baseline') {
+            return $this->acceptBaseline($issue, $target, $userId);
+        }
         if (defined('WPINC') && TargetedDatabaseRepair::supports($action)) {
             return $this->remediateContent($issue, $target, $action, $userId);
         }
@@ -312,6 +317,27 @@ final class DatabaseRemediation
         ]);
     }
 
+    /** Record the reviewed value as the new baseline. The database row itself is not changed. */
+    private function acceptBaseline(array $issue, array $target, int $userId): array
+    {
+        $path = $target['path'];
+        if (!$this->databaseScanner()->acceptCurrentState($path, (string) ($issue['description'] ?? '') . "\n" . (string) ($issue['evidence'] ?? ''))) {
+            return $this->result(false, $this->text('The current state was not accepted because it changed after this finding was recorded, or because it could not be read. Recheck the finding, review it, and try again.'), $path);
+        }
+        (new AuditLogger($this->storage))->warning('scanner.baseline_accepted', [
+            'user_id' => $userId,
+            'rule_id' => (string) ($issue['rule_id'] ?? ''),
+            'path' => $path,
+            'threat_id' => (string) ($issue['threat_id'] ?? ''),
+        ]);
+        $notice = $this->text('The current state was accepted as the new baseline. Later changes will be reported again.');
+
+        return $this->result(true, $notice, $path, [
+            'remediation_notice' => $notice,
+            'recheck' => $this->runRecheckForPaths($this->recheckPathsForTarget($target)),
+        ]);
+    }
+
     private function remediateContent(array $issue, array $target, string $action, int $userId): array
     {
         $path = $target['path'];
@@ -360,7 +386,7 @@ final class DatabaseRemediation
                         'format' => self::CONTENT_BACKUP_FORMAT, 'backup_id' => $id, 'created_at' => gmdate('c'),
                         'created_by' => $userId, 'action' => $action, 'path' => $target['path'], 'threat_id' => $issue['threat_id'],
                         'rule_id' => (string) ($issue['rule_id'] ?? ''),
-                        'scope_fields' => $fields,
+                        'scope_fields' => $fields, 'site_url' => site_url('/'),
                         'scope_status' => 'prepared', 'scope' => $scope,
                     ];
                     if (!$this->writeBackup($id, $backup)) {
@@ -447,16 +473,14 @@ final class DatabaseRemediation
             }
             $raw = (string) $row['option_value'];
             $clean = $this->sanitizeStoredColumn($raw);
-            if ($clean === $raw) {
-                return null;
-            }
             $rate = $editor->matchesNamedOption(RateLimitSettings::OPTION_NAME, $row);
-            if ($rate) {
+            if ($rate && $clean !== $raw) {
                 $clean = RateLimitRecoveryMetadata::stripFromSerialized($clean);
             }
             $values = ['option_value' => $clean];
             $scope = ['option_id' => $row['option_id'], 'rate_option' => $rate];
-            if (!$rate && $clean !== $raw) {
+            // A PHP reference changes several fields at once. Then the whole value is backed up and restored.
+            if (!$rate && $clean !== $raw && !preg_match('~[;{][rR]:[0-9]+;~', $raw)) {
                 $beforeMap = $this->canonicalOptionValue($raw);
                 $afterMap = $this->canonicalOptionValue($clean);
                 if ($beforeMap !== null && $afterMap !== null) {
@@ -470,14 +494,14 @@ final class DatabaseRemediation
             $values = $this->sanitizedContent($action, $row);
         }
         $next = array_diff_assoc($values, $row);
-        if ($next === []) {
-            return null;
-        }
         $issues = $this->databaseScanner()->inspectRepairContent($target['kind'], array_replace($row, $next));
         foreach ($issues as $issue) {
             if (TargetedDatabaseRepair::protectsFinding($action, (string) $issue['type'])) {
                 throw new \RuntimeException('The reviewed content still contains a scanner finding after the proposed repair.');
             }
+        }
+        if ($next === []) {
+            return null;
         }
         $before = array_intersect_key($row, $next);
         $labels = array_keys($next);
@@ -495,9 +519,30 @@ final class DatabaseRemediation
         return is_array($value) && serialize($value) === $raw ? $value : null;
     }
 
-    private function contentBackupContext(string $id): string
+    private function contentBackupContext(string $id, ?string $siteUrl = null): string
     {
-        return self::CONTENT_BACKUP_FORMAT . '/' . $id . '/' . site_url('/');
+        return self::CONTENT_BACKUP_FORMAT . '/' . $id . '/' . ($siteUrl ?? site_url('/'));
+    }
+
+    /**
+     * The scope is encrypted for the address the site had when the backup was
+     * made. The signed backup names that address. Earlier backups do not, so
+     * also try the current address with the other scheme.
+     */
+    private function revealBackupScope(array $backup, string $id, bool $content): string
+    {
+        $current = function_exists('site_url') ? (string) site_url('/') : '';
+        $addresses = is_string($backup['site_url'] ?? null) ? [$backup['site_url']]
+            : [$current, (string) preg_replace('~^https~i', 'http', $current), (string) preg_replace('~^http:~i', 'https:', $current)];
+        foreach (array_unique($addresses) as $address) {
+            $bytes = CryptoBox::reveal((string) ($backup['scope'] ?? ''), $this->repairBackupSignatureKey(),
+                $content ? $this->contentBackupContext($id, $address) : $this->autoloadBackupContext($id, $address));
+            if ($bytes !== '') {
+                return $bytes;
+            }
+        }
+
+        return '';
     }
 
     private function queueDatabaseRepair(array $receipt, int $userId): array
@@ -684,6 +729,7 @@ final class DatabaseRemediation
                     'format' => self::AUTOLOAD_BACKUP_FORMAT, 'backup_id' => $id, 'created_at' => gmdate('c'),
                     'created_by' => $userId, 'action' => 'disable_autoload', 'path' => $path, 'threat_id' => $issue['threat_id'],
                     'rule_id' => (string) ($issue['rule_id'] ?? ''), 'scope_fields' => $fields, 'scope_status' => 'prepared', 'scope' => $scope,
+                    'site_url' => function_exists('site_url') ? site_url('/') : '',
                 ];
                 if (!$this->writeBackup($id, $backup) || $this->backupById($id) === null) {
                     throw new \RuntimeException('Could not verify the autoload backup.');
@@ -723,9 +769,9 @@ final class DatabaseRemediation
         }
     }
 
-    private function autoloadBackupContext(string $id): string
+    private function autoloadBackupContext(string $id, ?string $siteUrl = null): string
     {
-        return self::AUTOLOAD_BACKUP_FORMAT . '/' . $id . '/' . (function_exists('site_url') ? site_url('/') : '');
+        return self::AUTOLOAD_BACKUP_FORMAT . '/' . $id . '/' . ($siteUrl ?? (function_exists('site_url') ? site_url('/') : ''));
     }
 
     private function beginTransaction(): bool
@@ -915,7 +961,7 @@ final class DatabaseRemediation
             if (($backup['format'] ?? '') !== self::CONTENT_BACKUP_FORMAT || !empty($backup['restored_at']) || !TargetedDatabaseRepair::supports($action)) {
                 throw new \RuntimeException('The targeted database restore is unavailable.');
             }
-            $bytes = CryptoBox::reveal((string) $backup['scope'], $this->repairBackupSignatureKey(), $this->contentBackupContext($id));
+            $bytes = $this->revealBackupScope($backup, $id, true);
             $plan = $bytes !== '' ? unserialize($bytes, ['allowed_classes' => false]) : null;
             $target = $this->targetFromIssue(['affected_path' => $path]);
             if (!is_array($plan) || $target === null || ($plan['target'] ?? null) !== $target) {
@@ -978,7 +1024,7 @@ final class DatabaseRemediation
             if (!empty($backup['restored_at'])) {
                 throw new \RuntimeException('The targeted backup has already been restored.');
             }
-            $decoded = CryptoBox::reveal((string) ($backup['scope'] ?? ''), $this->repairBackupSignatureKey(), $this->autoloadBackupContext($id));
+            $decoded = $this->revealBackupScope($backup, $id, false);
             $plan = \ShieldX\Support\Json::decodeArray($decoded, 65536);
             if (!is_array($plan) || ($plan['path'] ?? null) !== $path || !$this->autoloadDisableAllowed((string) ($plan['option_name'] ?? ''))) {
                 throw new \RuntimeException('The targeted autoload backup cannot be verified.');
@@ -1217,6 +1263,14 @@ final class DatabaseRemediation
     {
         $ruleId = (string) ($issue['rule_id'] ?? '');
 
+        if (DatabaseScanner::acceptsCurrentState($ruleId)) {
+            $accept = [['id' => 'accept_baseline', 'label' => $this->text('Accept current state'), 'tone' => 'warning']];
+
+            return $target['kind'] === 'users'
+                ? array_merge($accept, [['id' => 'flag_admin', 'label' => $this->text('Flag admin for review'), 'tone' => 'warning']])
+                : $accept;
+        }
+
         if ($target['kind'] === 'cron') {
             return [['id' => 'delete_cron_hook', 'label' => $this->text('Delete cron hook'), 'tone' => 'danger']];
         }
@@ -1393,17 +1447,28 @@ final class DatabaseRemediation
 
     private function sanitizedContent(string $action, array $row): array
     {
-        if ($action === 'sanitize_post') {
-            return [
-                'post_content' => $this->sanitizeString((string) ($row['post_content'] ?? '')),
-                'post_excerpt' => $this->sanitizeString((string) ($row['post_excerpt'] ?? '')),
-            ];
-        }
-        if ($action === 'sanitize_comment') {
-            return [
-                'comment_content' => $this->sanitizeString((string) ($row['comment_content'] ?? '')),
-                'comment_author_url' => $this->sanitizeString((string) ($row['comment_author_url'] ?? '')),
-            ];
+        $columns = ['sanitize_post' => ['post_content', 'post_excerpt'], 'sanitize_comment' => ['comment_content', 'comment_author_url']][$action] ?? [];
+        if ($columns !== []) {
+            $values = [];
+            foreach ($columns as $column) {
+                $values[$column] = (string) ($row[$column] ?? '');
+            }
+            $clean = $values;
+            foreach ([self::CLEAN_REPORTED, self::CLEAN_ACTIVE, self::CLEAN_STARTING] as $scope) {
+                // The scanner reads the fields together, so a finding can need more than one of them.
+                if ($scope === self::CLEAN_ACTIVE && $clean !== $values && !$this->databaseScanner()->containsPayload(implode("\n", $clean), false)) {
+                    continue;
+                }
+                if ($scope === self::CLEAN_STARTING && $clean === $values) {
+                    break;
+                }
+                $clean = array_map(function (string $value) use ($scope): string {
+                    // Posts and comments may show code, and the scanner does not report it there.
+                    return $this->holdsPayload($value, $scope, $scope === self::CLEAN_ACTIVE) ? $this->sanitizeString($value, false) : $value;
+                }, $clean);
+            }
+
+            return $clean;
         }
         return ['meta_value' => $this->sanitizeStoredColumn((string) ($row['meta_value'] ?? ''))];
     }
@@ -1421,14 +1486,255 @@ final class DatabaseRemediation
             throw new \RuntimeException('The stored value cannot be sanitized safely.');
         }
 
-        $clean = $this->sanitizeStoredValue($decoded);
-        if ($clean === $decoded) {
+        $clean = $value;
+        foreach ([self::CLEAN_REPORTED, self::CLEAN_ACTIVE, self::CLEAN_ACTIVE_AND_PHP] as $scope) {
+            // The scanner reads the whole value, so a finding can need more than one of its strings.
+            if (($clean !== $value || $scope === self::CLEAN_ACTIVE_AND_PHP) && !$this->databaseScanner()->containsPayload($clean)) {
+                break;
+            }
+            $clean = $this->sanitizeStoredText($clean, $scope);
+        }
+
+        return $clean === $value ? $value : $this->sanitizeStoredText($clean, self::CLEAN_STARTING);
+    }
+
+    /**
+     * Clean only the strings that hold a payload. Every other byte of a
+     * serialized or JSON value stays as it was stored.
+     */
+    private function sanitizeStoredText(string $value, int $scope, int $depth = 0): string
+    {
+        // WordPress also reads a serialized value with white space around it.
+        $inner = trim($value);
+        if ($depth < 8 && preg_match('~^(?:a:[0-9]+:\{|[sS]:[0-9]+:")~', $inner) && @unserialize($inner, ['allowed_classes' => false]) !== false) {
+            return (string) substr($value, 0, (int) strpos($value, $inner)) . $this->sanitizeSerializedText($inner, $scope, $depth)
+                . (string) substr($value, (int) strpos($value, $inner) + strlen($inner));
+        }
+        $first = substr(ltrim($value), 0, 1);
+        $tooDeep = $depth >= 8;
+        if ($first === '[' || $first === '{') {
+            if (!$tooDeep && is_array(Json::decodeArrayRaw($value, self::MAX_UNSERIALIZE_BYTES, 128))) {
+                return $this->sanitizeJsonText($value, $scope, $depth);
+            }
+            $tooDeep = $tooDeep || json_last_error() === JSON_ERROR_DEPTH;
+        }
+        if (!$this->holdsPayload($value, $scope)) {
             return $value;
         }
-        if (is_string($decoded)) {
-            return $serialized ? serialize($clean) : (string) $clean;
+        if ($tooDeep) {
+            throw new \RuntimeException('The stored value cannot be sanitized safely.');
         }
-        return $this->maybeSerialize($clean);
+
+        return $this->sanitizeString($value);
+    }
+
+    private function sanitizeSerializedText(string $value, int $scope, int $depth): string
+    {
+        $result = '';
+        $offset = 0;
+        $length = strlen($value);
+        // Each open array alternates between a key and its value.
+        $expectsKey = [];
+        while ($offset < $length) {
+            if (preg_match('~\G(?:a:[0-9]+:\{|\}|N;|[bidrR]:[^;]*;|s:([0-9]+):")~', $value, $match, 0, $offset) !== 1) {
+                throw new \RuntimeException('The stored value cannot be sanitized safely.');
+            }
+            $token = $match[0];
+            $level = count($expectsKey) - 1;
+            $isKey = $level >= 0 && $token !== '}' && $expectsKey[$level];
+            if ($level >= 0 && $token !== '}') {
+                $expectsKey[$level] = !$expectsKey[$level];
+            }
+            if ($token[0] === 'a') {
+                $expectsKey[] = true;
+            } elseif ($token === '}') {
+                array_pop($expectsKey);
+            }
+            $offset += strlen($token);
+            if (!isset($match[1])) {
+                $result .= $token;
+                continue;
+            }
+            $text = substr($value, $offset, (int) $match[1]);
+            $offset += (int) $match[1];
+            if (strlen($text) !== (int) $match[1] || substr($value, $offset, 2) !== '";') {
+                throw new \RuntimeException('The stored value cannot be sanitized safely.');
+            }
+            $offset += 2;
+            $clean = $isKey ? $text : $this->sanitizeStoredText($text, $scope, $depth + 1);
+            $result .= 's:' . ($clean === $text ? $match[1] : (string) strlen($clean)) . ':"' . $clean . '";';
+        }
+        if (@unserialize($result, ['allowed_classes' => false]) === false) {
+            throw new \RuntimeException('The stored value cannot be sanitized safely.');
+        }
+
+        return $result;
+    }
+
+    private function sanitizeJsonText(string $value, int $scope, int $depth): string
+    {
+        $clean = preg_replace_callback('~"((?:[^"\\\\]++|\\\\.)*+)"(\s*+:)?~s', function (array $match) use ($scope, $depth): string {
+            $text = isset($match[2]) ? null : Json::decodeStringRaw('"' . $match[1] . '"');
+            if (!is_string($text) || $text === '') {
+                return $match[0];
+            }
+            $clean = $this->sanitizeStoredText($text, $scope, $depth + 1);
+            if ($clean === $text) {
+                return $match[0];
+            }
+            // Keep the escaping style of the original text.
+            $flags = (strpos($match[1], '\\/') === false ? JSON_UNESCAPED_SLASHES : 0)
+                | (preg_match('~[\x80-\xff]~', $match[1]) ? JSON_UNESCAPED_UNICODE : 0)
+                | (stripos($match[1], '\\u003c') === false ? 0 : JSON_HEX_TAG)
+                | (stripos($match[1], '\\u0022') === false ? 0 : JSON_HEX_QUOT)
+                | (stripos($match[1], '\\u0027') === false ? 0 : JSON_HEX_APOS)
+                | (stripos($match[1], '\\u0026') === false ? 0 : JSON_HEX_AMP);
+            $encoded = wp_json_encode($clean, $flags);
+            if (!is_string($encoded)) {
+                throw new \RuntimeException('The stored value cannot be sanitized safely.');
+            }
+
+            return $encoded;
+        }, $value);
+        if (!is_string($clean) || !is_array(Json::decodeArrayRaw($clean, self::MAX_UNSERIALIZE_BYTES, 128))) {
+            throw new \RuntimeException('The stored value cannot be sanitized safely.');
+        }
+
+        return $clean;
+    }
+
+    /** Which strings of a row are cleaned: those the scanner reports, */
+    private const CLEAN_REPORTED = 0;
+    /** those with markup that runs as soon as the page shows it, */
+    private const CLEAN_STARTING = 1;
+    /** those with any script or event handler, */
+    private const CLEAN_ACTIVE = 2;
+    /** or also those with a PHP mark. */
+    private const CLEAN_ACTIVE_AND_PHP = 3;
+
+    private function holdsPayload(string $value, int $scope, bool $code = true): bool
+    {
+        return $this->databaseScanner()->containsPayload($value, $code)
+            || ($scope === self::CLEAN_STARTING && $this->startsByItself($value))
+            || ($scope >= self::CLEAN_ACTIVE && $this->hasActiveMarkup($value))
+            || ($scope === self::CLEAN_ACTIVE_AND_PHP && preg_match('~<\?(?!xml)~i', $value));
+    }
+
+    /** Whether a tag runs hostile code without any user action. The scanner does not report these forms on their own. */
+    private function startsByItself(string $value): bool
+    {
+        if (!preg_match('~srcdoc|[\s"\'/]on[a-z]|script|&\#~i', $value) || !preg_match_all('~<([a-z][a-z0-9:-]*+)' . self::TAG_INSIDE . '>?~i', $value, $tags, PREG_SET_ORDER)) {
+            return false;
+        }
+        foreach ($tags as $tag) {
+            preg_match_all('~(?:[\s/]++|(?<=["\']))([a-z][a-z0-9:-]*+)(?:\s*+=\s*+("[^"]*+"|\'[^\']*+\'|[^\s>"\'][^\s>]*+))?~i', substr($tag[0], strlen($tag[1]) + 1), $attributes, PREG_SET_ORDER);
+            $names = array_flip(array_map('strtolower', array_column($attributes, 1)));
+            foreach ($attributes as $attribute) {
+                $name = strtolower($attribute[1]);
+                $text = (string) preg_replace('~&\#(x[0-9a-f]++|[0-9]++);?~i', '&#$1;', (string) preg_replace('~^(["\'])(.*)\1$~sD', '$2', $attribute[2] ?? ''));
+                $text = html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+                if (preg_match('~^(?:iframe|frame|object|embed)$~iD', $tag[1])
+                    && (($name === 'srcdoc' && $this->holdsPayload($text, self::CLEAN_ACTIVE))
+                        || preg_match('~^(?:java|vb)script:(?!void\(0\);?$)~i', (string) preg_replace('~[\x00-\x20]+~', '', $text)))) {
+                    return true;
+                }
+                if (((isset($names['autofocus']) && ($name === 'onfocus' || $name === 'onfocusin')) || (isset($names['open']) && $name === 'ontoggle')
+                    || preg_match('~^on(?:(?:webkit)?(?:animation|transition)\w+|begin|end|repeat|start|pageshow|loadstart|loadeddata|loadedmetadata|canplay|canplaythrough)$~D', $name))
+                    && !$this->isOrdinaryHandler($text)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /** Themes use handlers that adjust their own element or make one plain call. Neither can carry code of its own. */
+    private function isOrdinaryHandler(string $code): bool
+    {
+        if (strlen($code) > 500) {
+            return false;
+        }
+        $code = (string) preg_replace('~"[^"\'<>()=\\\\`/%]*+"|\'[^"\'<>()=\\\\`/%]*+\'~', '0', $code);
+        if (preg_match('~\b(?:alert|confirm|prompt|eval|Function|setTimeout|setInterval|getScript|globalEval|writeln?|execScript|import|fetch|constructor|location)\b~', $code)) {
+            return false;
+        }
+        $value = '(?:[0-9.]++|(?:true|false|null|this|event)\b)';
+        $own = 'this\.(?:value|defaultValue|placeholder|title|className|id|checked|hidden|disabled|muted|volume|currentTime|playbackRate|controls|loop|style\.\w++)';
+
+        return preg_match('~^\s*+(?:(?:if\s*+\(\s*+!?' . $own . '\s*+(?:[!=]==?\s*+(?:' . $own . '|' . $value . ')\s*+)?\)\s*+)?+\{?\s*+(?:return\s++)?+(?:' . $own . '\s*+=\s*+(?:' . $own . '|' . $value . ')|[\w$]++(?:\.[\w$]++)*+\(\s*+(?:' . $value . '\s*+,?+\s*+)*+\)|' . $value . ')\s*+(?:[;}]\s*+)*+(?:(?<=[;}\s])|$))*+$~D', $code) === 1;
+    }
+
+    /** The inside of a tag, as browsers read it: a quote groups text only after an equals sign. */
+    private const TAG_INSIDE = '(?:=\s*+(?:"[^"]*+"|\'[^\']*+\'|[^\s>"\'][^\s>]*+)?|[^>=]++)*+';
+
+    /** The text a browser sees in an attribute, without the spacing it ignores in an address. */
+    private function decodedAttribute(string $value): string
+    {
+        // Browsers also accept numbered characters without the closing semicolon.
+        $value = (string) preg_replace('~&\#(x[0-9a-f]++|[0-9]++);?~i', '&#$1;', $value);
+
+        return (string) preg_replace('~[\x00-\x20]+~', '', html_entity_decode($value, ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+    }
+
+    private function hasActiveMarkup(string $value): bool
+    {
+        if (preg_match('~<\s*/?\s*(?:script|object|embed|applet|base)\b|<[^>]*[\s"\'/]on[a-z]{3,}\s*=~i', $value)) {
+            return true;
+        }
+        $found = preg_match_all('~<[a-z]' . self::TAG_INSIDE . '>?~i', $value, $tags);
+        if (!$found) {
+            return $found === false;
+        }
+        foreach ($tags[0] as $tag) {
+            if (preg_match('~[\s"\'/]on[a-z]{3,}\s*=~i', $tag) || preg_match('~^<iframe\b.*[\s"\'/]srcdoc\s*=~is', $tag)) {
+                return true;
+            }
+            $decoded = $this->decodedAttribute($tag);
+            $decoded = (string) preg_replace('~href=(["\'])javascript:void\(0\);?\1~i', '', $decoded);
+            if (preg_match('~(?:java|vb)script:|=["\']?data:text/html~i', $decoded)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** Remove active elements and attributes, and leave the layout around them alone. */
+    private function removeActiveMarkup(string $value): string
+    {
+        $scanner = $this->databaseScanner();
+        for ($pass = 0; $pass < 10; ++$pass) {
+            $before = $value;
+            $value = (string) preg_replace([
+                // An opening mark without its end hides text only up to the next bracket. Keep what follows.
+                '~<\?(?!xml)(?:(?:[^?<]++|\?(?!>)|<(?!\?))*+\?>|[^>]*+(?:>|\z))~i',
+                '~<script\b[^>]*+>.*?</script\b[^>]*+>~is',
+                '~<(object|applet)\b[^>]*+>.*?</\1\s*+>~is',
+                '~</?(?:script|object|applet|embed|base)\b[^>]*+>~i',
+                '~<meta\b[^>]*?http-equiv\s*=\s*["\']?refresh[^>]*+>~i',
+            ], '', $value);
+            foreach (['iframe', 'svg'] as $element) {
+                $value = (string) preg_replace_callback('~(?:<noscript>\s*)?<' . $element . '\b' . self::TAG_INSIDE . '>(?:.*?</' . $element . '\s*+>(?:\s*</noscript>)?)?~is', function (array $match) use ($scanner): string {
+                    return $scanner->containsPayload($match[0]) || $this->hasActiveMarkup($match[0]) ? '' : $match[0];
+                }, $value);
+            }
+            $value = (string) preg_replace_callback('~<[a-z]' . self::TAG_INSIDE . '>~i', function (array $match): string {
+                return (string) preg_replace_callback('~(?:[\s/]++|(?<=["\']))([a-z][a-z0-9:-]*+)\s*+=\s*+("[^"]*+"|\'[^\']*+\'|[^\s>"\'][^\s>]*+)~i', function (array $attribute): string {
+                    if (stripos($attribute[1], 'on') === 0) {
+                        return '';
+                    }
+                    $link = trim($this->decodedAttribute($attribute[2]), '"\'');
+
+                    return preg_match('~^(?:javascript|vbscript|data:text/html)~i', $link) && !preg_match('~^javascript:void\(0\);?$~iD', $link) ? '' : $attribute[0];
+                }, $match[0]);
+            }, $value);
+            if ($value === $before) {
+                break;
+            }
+        }
+
+        return $value;
     }
 
     /**
@@ -1631,8 +1937,13 @@ final class DatabaseRemediation
     /**
      * @param mixed $value
      */
-    private function flattenText($value): string
+    private function flattenText($value, int $depth = 0, ?int &$budget = null): string
     {
+        // A stored value can contain itself or repeat a part without end.
+        $budget = $budget ?? 200000;
+        if (--$budget < 0 || $depth > 32) {
+            return '';
+        }
         if (is_scalar($value) || $value === null) {
             return (string) $value;
         }
@@ -1641,7 +1952,7 @@ final class DatabaseRemediation
             $parts = [];
             foreach ($value as $key => $item) {
                 $parts[] = (string) $key;
-                $parts[] = $this->flattenText($item);
+                $parts[] = $this->flattenText($item, $depth + 1, $budget);
             }
 
             return implode("\n", $parts);
@@ -2096,27 +2407,13 @@ final class DatabaseRemediation
         return false;
     }
 
-    /**
-     * @param mixed $value
-     * @return mixed
-     */
-    private function sanitizeStoredValue($value)
+    private function sanitizeString(string $value, bool $code = true): string
     {
-        if (is_string($value)) {
-            return $this->sanitizeString($value);
+        $layout = $this->removeActiveMarkup($value);
+        if (preg_last_error() === PREG_NO_ERROR && !$this->holdsPayload($layout, self::CLEAN_ACTIVE, $code)) {
+            return $layout;
         }
-
-        if (is_array($value)) {
-            foreach ($value as $key => $item) {
-                $value[$key] = $this->sanitizeStoredValue($item);
-            }
-        }
-
-        return $value;
-    }
-
-    private function sanitizeString(string $value): string
-    {
+        // Reduce the text to basic markup when a payload cannot be removed on its own.
         $clean = $this->sanitizeHtml($value);
         $swept = $this->removeDangerousTextPayloads($clean);
         if ($swept !== $clean) {
@@ -2182,9 +2479,11 @@ final class DatabaseRemediation
     /**
      * @param mixed $value
      */
-    private function containsObjectValue($value, int $depth = 0): bool
+    private function containsObjectValue($value, int $depth = 0, ?int &$budget = null): bool
     {
-        if ($depth > 32 || is_object($value)) {
+        // A small stored value can repeat its own parts almost without end.
+        $budget = $budget ?? 1000000;
+        if (--$budget < 0 || $depth > 32 || is_object($value)) {
             return true;
         }
 
@@ -2193,7 +2492,7 @@ final class DatabaseRemediation
         }
 
         foreach ($value as $item) {
-            if ($this->containsObjectValue($item, $depth + 1)) {
+            if ($this->containsObjectValue($item, $depth + 1, $budget)) {
                 return true;
             }
         }
@@ -2359,6 +2658,10 @@ final class DatabaseRemediation
         $trimmed = trim($value);
         if (strlen($trimmed) > self::MAX_UNSERIALIZE_BYTES || !preg_match('~^(?:a|O|C):~', $trimmed)) {
             return null;
+        }
+        if (preg_match('~[;{][rR]:[0-9]+;~', $trimmed)) {
+            // References can repeat a part of the value without end.
+            return '[complex value]';
         }
 
         $decoded = @unserialize($trimmed, ['allowed_classes' => false, 'max_depth' => 32]);

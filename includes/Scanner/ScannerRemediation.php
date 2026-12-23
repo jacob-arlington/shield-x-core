@@ -151,6 +151,12 @@ final class ScannerRemediation
             return false;
         }
 
+        // FileShadowCopyManager excludes PHP error logs. Back up only their
+        // scanner metadata during a review, as for protected configuration.
+        if (strtolower(basename($path)) === 'error_log') {
+            return true;
+        }
+
         return in_array(strtolower($path), [
             '.env',
             'wp-config-docker.php',
@@ -199,7 +205,7 @@ final class ScannerRemediation
         } catch (\RuntimeException $error) {
             $identity = null;
         }
-        if ($identity === null) {
+        if ($identity === null || !isset($source, $parent)) {
             return $this->result(false, $this->text('The affected file is missing, outside the site root, or cannot be quarantined.'), $path);
         }
 

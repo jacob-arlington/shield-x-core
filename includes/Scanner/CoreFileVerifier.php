@@ -45,6 +45,12 @@ final class CoreFileVerifier
     /** @var array<string,bool> */
     private $temporaryWorkspaceRoots;
 
+    /** @var string Language of the package in use, when it differs from the installed one. */
+    private $packageLocale = '';
+
+    /** @var string */
+    private $prepareError = '';
+
     public function __construct(FileStorage $storage, string $rootDir, string $version, string $releaseBaseUrl = self::RELEASE_BASE_URL, string $preparedSourceDir = '')
     {
         $this->storage = $storage;
@@ -88,7 +94,9 @@ final class CoreFileVerifier
      */
     public function prepareRelease(): array
     {
-        $guardError = $this->adminReadGuard();
+        // Scheduled and command-line scans have no signed-in administrator.
+        $background = self::isTrustedBackgroundRun();
+        $guardError = $background ? '' : $this->adminReadGuard();
         if ($guardError !== '') {
             throw new \RuntimeException($guardError);
         }
@@ -109,11 +117,39 @@ final class CoreFileVerifier
             return $this->state();
         }
 
+        // A scan asks once per file. Do not repeat a failed download for each one.
+        $retryKey = 'shieldx_core_hashes_retry_' . substr(sha1($this->hashManifestPath()), 0, 16);
+        if ($this->prepareError === '' && $background && function_exists('get_transient')) {
+            $this->prepareError = (string) (get_transient($retryKey) ?: '');
+        }
+        if ($this->prepareError !== '') {
+            throw new \RuntimeException($this->prepareError);
+        }
+
+        try {
+            return $this->downloadReleaseHashes();
+        } catch (\Throwable $error) {
+            $this->prepareError = $error->getMessage() !== '' ? $error->getMessage() : 'Official WordPress core files are unavailable.';
+            if ($background && function_exists('set_transient')) {
+                set_transient($retryKey, $this->prepareError, 900);
+            }
+            throw $error;
+        }
+    }
+
+    private static function isTrustedBackgroundRun(): bool
+    {
+        return (defined('WP_CLI') && WP_CLI) || (function_exists('wp_doing_cron') && wp_doing_cron());
+    }
+
+    /** @return array<string,mixed> */
+    private function downloadReleaseHashes(): array
+    {
         $workspace = $this->createTemporaryWorkspace('core-release');
         try {
             $archive = $workspace . '/wordpress-' . $this->versionSlug() . '.zip';
             $extractDir = $workspace . '/extracted';
-            $this->downloadArchive($this->archiveUrl(), $archive);
+            $this->downloadRelease($archive);
             $this->makeDirectory($extractDir);
             $this->extractArchive($archive, $extractDir);
             $sourceDir = $this->sourceDirectoryForWorkspace($workspace);
@@ -157,6 +193,7 @@ final class CoreFileVerifier
         if ($force) {
             $this->removePath($this->hashManifestPath());
             $this->officialHashesCache = null;
+            $this->packageLocale = '';
         }
 
         $releaseDir = $this->releaseDirectory();
@@ -233,6 +270,7 @@ final class CoreFileVerifier
             return $this->publicProgressivePrepareState($job);
         }
 
+        $this->packageLocale = ($job['package_locale'] ?? '') === 'en_US' ? 'en_US' : '';
         $started = microtime(true);
         $hashBatchSize = max(25, min(500, $hashBatchSize));
         $maxSeconds = max(2, min(20, $maxSeconds));
@@ -472,7 +510,7 @@ final class CoreFileVerifier
 
     public function archiveUrl(): string
     {
-        $locale = $this->locale();
+        $locale = $this->packageLocale !== '' ? $this->packageLocale : $this->locale();
         if ($locale !== 'en_US') {
             return 'https://downloads.wordpress.org/release/' . rawurlencode($locale) . '/wordpress-' . rawurlencode($this->version) . '.zip';
         }
@@ -482,10 +520,25 @@ final class CoreFileVerifier
 
     private function locale(): string
     {
-        $locale = function_exists('get_locale') ? (string) get_locale() : 'en_US';
+        // Only localized packages name their language. Without it the English files are installed, whatever the site language is.
+        $locale = isset($GLOBALS['wp_local_package']) && is_string($GLOBALS['wp_local_package']) ? $GLOBALS['wp_local_package'] : '';
         $locale = (string) preg_replace('/[^A-Za-z0-9_-]/', '', $locale);
 
         return $locale !== '' ? $locale : 'en_US';
+    }
+
+    /** Some languages have no package of their own. Those sites use the English files with separate translations. */
+    private function downloadRelease(string $archive): void
+    {
+        try {
+            $this->downloadArchive($this->archiveUrl(), $archive);
+        } catch (\RuntimeException $error) {
+            if ($error->getCode() !== 404 || $this->packageLocale === 'en_US' || $this->locale() === 'en_US') {
+                throw $error;
+            }
+            $this->packageLocale = 'en_US';
+            $this->downloadArchive($this->archiveUrl(), $archive);
+        }
     }
 
     private function sourceDirectory(): string
@@ -631,7 +684,7 @@ final class CoreFileVerifier
         try {
             $archive = $workspace . '/wordpress-' . $this->versionSlug() . '.zip';
             $extractDir = $workspace . '/extracted';
-            $this->downloadArchive($this->archiveUrl(), $archive);
+            $this->downloadRelease($archive);
             $this->makeDirectory($extractDir);
             $this->extractArchive($archive, $extractDir);
             $sourceDir = $this->sourceDirectoryForWorkspace($workspace);
@@ -799,7 +852,7 @@ final class CoreFileVerifier
 
     private function hashManifestPath(): string
     {
-        return $this->releaseDirectory() . '/core-hashes.json';
+        return $this->releaseDirectory() . '/core-hashes-' . $this->locale() . '.json';
     }
 
     /**
@@ -814,7 +867,8 @@ final class CoreFileVerifier
 
         $json = file_get_contents($path);
         $decoded = is_string($json) ? \ShieldX\Support\Json::decodeArray($json) : null;
-        if (!is_array($decoded) || !$this->hashManifestSignatureValid($decoded) || (string) ($decoded['version'] ?? '') !== $this->version || !isset($decoded['hashes']) || !is_array($decoded['hashes'])) {
+        if (!is_array($decoded) || !$this->hashManifestSignatureValid($decoded) || (string) ($decoded['version'] ?? '') !== $this->version
+            || (string) ($decoded['locale'] ?? '') !== $this->locale() || !isset($decoded['hashes']) || !is_array($decoded['hashes'])) {
             return [];
         }
 
@@ -826,6 +880,7 @@ final class CoreFileVerifier
                 $hashes[$filePath] = strtolower($hash);
             }
         }
+        $this->packageLocale = (string) ($decoded['package_locale'] ?? '') === 'en_US' ? 'en_US' : '';
 
         return $hashes;
     }
@@ -875,6 +930,8 @@ final class CoreFileVerifier
         $this->makeDirectory(dirname($this->hashManifestPath()));
         $manifest = [
             'version' => $this->version,
+            'locale' => $this->locale(),
+            'package_locale' => $this->packageLocale !== '' ? $this->packageLocale : $this->locale(),
             'generated_at' => gmdate('c'),
             'source' => $this->preparedSourceDir !== '' ? 'provided-source' : 'official-transient-download',
             'count' => count($hashes),
@@ -885,6 +942,8 @@ final class CoreFileVerifier
             'value' => $this->signHashManifest($manifest),
         ];
         file_put_contents($this->hashManifestPath(), (string) wp_json_encode($manifest));
+        // Earlier releases kept one file without its language, so its hashes cannot be trusted for this site.
+        $this->removePath($this->releaseDirectory() . '/core-hashes.json');
     }
 
     /**
@@ -994,7 +1053,7 @@ final class CoreFileVerifier
 
         if ((int) wp_remote_retrieve_response_code($response) !== 200) {
             $this->removePath($tmp);
-            throw new \RuntimeException('Official WordPress release download returned an unexpected status.');
+            throw new \RuntimeException('Official WordPress release download returned an unexpected status.', (int) wp_remote_retrieve_response_code($response));
         }
 
         if (!is_file($tmp) || filesize($tmp) < 1024) {
@@ -1209,7 +1268,7 @@ final class CoreFileVerifier
             throw new \RuntimeException('The WordPress HTTP API is required to verify official WordPress checksums.');
         }
 
-        $url = 'https://api.wordpress.org/core/checksums/1.0/?version=' . rawurlencode($this->version) . '&locale=' . rawurlencode($this->locale());
+        $url = 'https://api.wordpress.org/core/checksums/1.0/?version=' . rawurlencode($this->version) . '&locale=' . rawurlencode($this->packageLocale !== '' ? $this->packageLocale : $this->locale());
         try {
             $response = wp_remote_get($url, [
                 'timeout' => 30,
@@ -1261,9 +1320,10 @@ final class CoreFileVerifier
 
         $job['current_message'] = 'Downloading official WordPress core ' . $this->version . '.';
         if (!is_file($archive)) {
-            $this->downloadArchive($this->archiveUrl(), $archive);
+            $this->downloadRelease($archive);
         }
 
+        $job['package_locale'] = $this->packageLocale;
         $job['stage'] = 'extract';
         $job['stage_index'] = 1;
         $job['current_message'] = 'Extracting official WordPress core package.';

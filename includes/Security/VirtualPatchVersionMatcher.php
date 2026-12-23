@@ -10,7 +10,7 @@ final class VirtualPatchVersionMatcher
 {
     public static function matches(string $version, string $constraint): bool
     {
-        $version = trim($version);
+        $version = (string) preg_replace('/^v(?=[0-9])/i', '', trim($version));
         $constraint = trim($constraint);
         if ($version === '' || $constraint === '' || !self::isValidConstraint($constraint)) {
             return false;

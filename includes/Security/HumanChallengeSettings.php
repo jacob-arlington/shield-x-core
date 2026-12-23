@@ -17,6 +17,8 @@ final class HumanChallengeSettings
     /** @var array<string,mixed> */
     private $settings;
 
+    private $persisted = false;
+
     /**
      * @param array<string,mixed> $settings
      */
@@ -35,6 +37,7 @@ final class HumanChallengeSettings
         $settings = function_exists('get_option') ? get_option(self::OPTION_NAME, []) : [];
 
         $instance = new self(is_array($settings) ? $settings : []);
+        $instance->persisted = true;
         RequestCache::rememberOption(self::class, self::OPTION_NAME, $instance);
 
         return $instance;
@@ -62,15 +65,27 @@ final class HumanChallengeSettings
     /**
      * @param array<string,mixed> $settings
      */
-    public function save(array $settings): void
+    public function save(array $settings): bool
     {
-        $this->settings = self::normalize(array_merge($this->settings, $settings));
-
-        if (function_exists('update_option')) {
-            update_option(self::OPTION_NAME, $this->settings, false);
+        $base = $this->settings;
+        if ($this->persisted && function_exists('get_option')) {
+            RequestCache::refreshOption(self::OPTION_NAME);
+            $base = get_option(self::OPTION_NAME, []);
+            if (!is_array($base)) {
+                return false;
+            }
         }
-
+        $next = self::normalize(array_merge($base, $settings));
+        if (function_exists('update_option')) {
+            $updated = update_option(self::OPTION_NAME, $next, false);
+            if (!RequestCache::confirmOptionWrite(self::OPTION_NAME, $next, $updated)) {
+                return false;
+            }
+            $this->persisted = true;
+        }
+        $this->settings = $next;
         RequestCache::rememberOption(self::class, self::OPTION_NAME, $this);
+        return true;
     }
 
     /**
@@ -112,7 +127,9 @@ final class HumanChallengeSettings
 
     public function saveGeneratedStandaloneDefaults(): void
     {
-        $this->save($this->generatedStandaloneDefaults());
+        if (!$this->save($this->generatedStandaloneDefaults())) {
+            throw new \RuntimeException('Human Challenge settings could not be saved.');
+        }
     }
 
     public function provider(): string
@@ -230,8 +247,8 @@ final class HumanChallengeSettings
             'login_fullscreen_enabled' => $loginFullscreenEnabled,
             'password_reset_enabled' => $passwordResetEnabled,
             'waf_enabled' => $wafEnabled,
-            'last_test_status' => self::sanitizeText((string) ($settings['last_test_status'] ?? '')),
-            'last_tested_at' => self::sanitizeText((string) ($settings['last_tested_at'] ?? '')),
+            'last_test_status' => self::sanitizeText(is_string($settings['last_test_status'] ?? null) ? $settings['last_test_status'] : ''),
+            'last_tested_at' => self::sanitizeText(is_string($settings['last_tested_at'] ?? null) ? $settings['last_tested_at'] : ''),
         ];
     }
 

@@ -41,6 +41,7 @@ use ShieldX\Storage\FileStorage;
 final class Uninstaller
 {
     public const PURGE_DATA_OPTION = 'shieldx_purge_data_on_uninstall';
+    private const NETWORK_PAGE_SIZE = 100;
 
     /** @var array<int,string> */
     private const PURGE_OPTION_NAMES = [
@@ -92,8 +93,15 @@ final class Uninstaller
         'shieldx_scheduled_scan_last_run_file',
         'shieldx_scheduled_scan_last_run_database',
         'shieldx_scheduled_scan_last_run_vulnerability',
+        'shieldx_scheduled_scan_last_run_file_reported_at',
+        'shieldx_scheduled_scan_last_run_database_reported_at',
+        'shieldx_scheduled_scan_last_run_vulnerability_reported_at',
+        ScheduledBackupSettings::LAST_RUN_OPTION . '_reported_at',
+        ScheduledRestorePointSettings::LAST_RUN_OPTION . '_reported_at',
         'shieldx_scheduled_restore_point_progress',
         'shieldx_scheduled_backup_progress',
+        'shieldx_scheduled_backup_transfers',
+        'shieldx_scheduled_restore_point_transfers',
         'shieldx_file_type_settings',
         // The core uninstall request does not load the private extensions
         // bootstrap, so keep the AI Gateway's encrypted connection metadata
@@ -115,13 +123,16 @@ final class Uninstaller
         RateLimitSettings::OPTION_NAME,
         ScheduledScanSettings::OPTION_NAME,
         ScheduledBackupSettings::OPTION_NAME,
+        ScheduledBackupSettings::LAST_RUN_OPTION,
         ScheduledRestorePointSettings::OPTION_NAME,
+        ScheduledRestorePointSettings::LAST_RUN_OPTION,
         BackupStorageSettings::OPTION_NAME,
         GoogleDriveSettings::OPTION_NAME,
         LoginSecuritySettings::OPTION_NAME,
         ComponentProvenance::OPTION_NAME,
         NotificationSettings::OPTION_NAME,
         NotificationManager::DIGEST_QUEUE_OPTION,
+        NotificationDigestQueue::RESET_PENDING,
         NotificationMail::LAST_SUCCESS,
         NotificationMail::LAST_ERROR,
         LicenseSettings::OPTION_NAME,
@@ -136,6 +147,7 @@ final class Uninstaller
         \ShieldX\Maintenance\SetupScopeRestore::CLEANUP_OPTION,
         RestorePointSettings::OPTION_NAME,
         RestorePointManager::CLEANUP_ISSUE_OPTION,
+        \ShieldX\Maintenance\ScheduledTransferQueue::DEFERRED_PARENTS,
         UserProfiler::OPTION_NAME,
         AdminChangeShadowScanner::LAST_OPTION,
         AdminChangeShadowScanner::RECENT_OPTION,
@@ -146,11 +158,18 @@ final class Uninstaller
 
     /** @var array<int,string> */
     private const PURGE_USER_META_KEYS = [
+        '_shieldx_profiler_generation',
         'shieldx_2fa_enrolment_pending',
         'shieldx_overview_disabled_cards',
         'shieldx_overview_disabled_cards_initialized',
         'shieldx_admin_review_flag',
     ];
+
+    /** @var bool Whether another site of the network keeps its SHIELD-X data. */
+    private static $networkKeepsData = false;
+
+    /** @var array<string,bool> Storage folders of the sites that keep their data. */
+    private static $keptStorage = [];
 
     public static function uninstall(): void
     {
@@ -169,7 +188,15 @@ final class Uninstaller
             throw new \RuntimeException($message);
         }
         if (self::isNetworkUninstall() && self::canIterateNetworkSites()) {
-            self::forEachNetworkSite([self::class, 'uninstallCurrentSite']);
+            self::$networkKeepsData = false;
+            self::$keptStorage = [];
+            // Storage and account data can be shared. Learn first which sites want to keep theirs.
+            self::forEachNetworkSite([self::class, 'rememberKeptData']);
+            self::forEachNetworkSite(static function (): void {
+                if (self::siteHasData()) {
+                    self::uninstallCurrentSite();
+                }
+            });
             return;
         }
 
@@ -199,8 +226,33 @@ final class Uninstaller
         }
     }
 
+    private static function rememberKeptData(): void
+    {
+        if (self::siteHasData(false) && !self::shouldPurgeData()) {
+            self::$networkKeepsData = true;
+            self::$keptStorage[FileStorage::fromWordPress()->baseDir()] = true;
+        }
+    }
+
+    /** SHIELD-X was never used on a site without any of its options. The main site is always cleaned. */
+    private static function siteHasData(bool $alwaysMain = true): bool
+    {
+        global $wpdb;
+        if (($alwaysMain && function_exists('is_main_site') && is_main_site())
+            || !is_object($wpdb) || !isset($wpdb->options) || !method_exists($wpdb, 'get_var') || !method_exists($wpdb, 'esc_like')) {
+            return true;
+        }
+        $found = $wpdb->get_var($wpdb->prepare("SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s LIMIT 1", $wpdb->esc_like('shieldx_') . '%'));
+
+        return $found !== null || (string) ($wpdb->last_error ?? '') !== '';
+    }
+
     private static function uninstallCurrentSite(): void
     {
+        if (\ShieldX\Maintenance\RestorePointManager::isolatedRestoreActive()) {
+            wp_die(esc_html__('Finish or roll back the active Recovery job before uninstalling SHIELD-X.', 'xerotact-shield-x-security'));
+            return;
+        }
         try {
             SetupModeJob::fromWordPress()->prepareDeactivation();
         } catch (\Throwable $error) {
@@ -221,8 +273,8 @@ final class Uninstaller
         wp_clear_scheduled_hook(UserProfiler::CLEANUP_CRON_HOOK);
         ReputationFeed::clearScheduled();
         ScheduledScanRunner::clearScheduled();
-        ScheduledBackupRunner::clearScheduled();
-        ScheduledRestorePointRunner::clearScheduled();
+        ScheduledBackupRunner::clearScheduled(true);
+        ScheduledRestorePointRunner::clearScheduled(true);
         if (function_exists('wp_clear_scheduled_hook')) {
             wp_clear_scheduled_hook(SetupModeJob::HOOK);
             wp_clear_scheduled_hook(\ShieldX\Maintenance\SetupScopeRestore::HOOK);
@@ -284,11 +336,15 @@ final class Uninstaller
                 'shieldx_native_package_point_',
                 'shieldx_native_core_',
             ]);
-            self::deleteKnownUserMeta();
+            if (!self::$networkKeepsData) {
+                self::deleteKnownUserMeta();
+            }
             self::resetLoginSecurityState();
             self::deleteKnownTransients();
 
-            $storage->remove();
+            if (!isset(self::$keptStorage[$storage->baseDir()])) {
+                $storage->remove();
+            }
             self::deleteKnownOptionPrefixes([FileStorage::FALLBACK_MARKER_PREFIX]);
         } finally {
             self::releaseScopedPurgeLock($scopeLock);
@@ -330,35 +386,8 @@ final class Uninstaller
 
     private static function isNetworkUninstall(): bool
     {
-        if (!function_exists('is_multisite') || !is_multisite()) {
-            return false;
-        }
-
-        return self::pluginActiveForNetwork();
-    }
-
-    private static function pluginActiveForNetwork(): bool
-    {
-        if (!function_exists('is_plugin_active_for_network') && defined('ABSPATH')) {
-            $pluginApi = rtrim((string) ABSPATH, '/\\') . '/wp-admin/includes/plugin.php';
-            if (is_readable($pluginApi)) {
-                require_once $pluginApi;
-            }
-        }
-
-        if (!function_exists('is_plugin_active_for_network')) {
-            return false;
-        }
-
-        $basename = defined('WP_UNINSTALL_PLUGIN') ? (string) constant('WP_UNINSTALL_PLUGIN') : '';
-        if ($basename === '' && defined('SHIELDX_PLUGIN_BASENAME')) {
-            $basename = (string) constant('SHIELDX_PLUGIN_BASENAME');
-        }
-        if ($basename === '') {
-            $basename = 'xerotact-shield-x-security/shield-x.php';
-        }
-
-        return is_plugin_active_for_network($basename);
+        // WordPress deletes only inactive plugins, so the earlier activation is no longer visible here.
+        return function_exists('is_multisite') && is_multisite();
     }
 
     private static function canIterateNetworkSites(): bool
@@ -373,30 +402,46 @@ final class Uninstaller
      */
     private static function forEachNetworkSite(callable $callback): void
     {
-        $siteIds = get_sites([
-            'fields' => 'ids',
-            'number' => 0,
-        ]);
-        if (!is_array($siteIds)) {
-            $callback();
-            return;
-        }
-
-        foreach ($siteIds as $siteId) {
-            $siteId = (int) $siteId;
-            if ($siteId <= 0) {
-                continue;
+        $offset = 0;
+        do {
+            $siteIds = get_sites([
+                'fields' => 'ids',
+                'number' => self::NETWORK_PAGE_SIZE,
+                'offset' => $offset,
+                'orderby' => 'id',
+                'order' => 'ASC',
+            ]);
+            if (!is_array($siteIds)) {
+                if ($offset === 0) {
+                    $callback();
+                }
+                return;
             }
 
-            switch_to_blog($siteId);
-            try {
-                RequestCache::clear();
-                $callback();
-            } finally {
-                restore_current_blog();
-                RequestCache::clear();
+            foreach ($siteIds as $siteId) {
+                $siteId = (int) $siteId;
+                if ($siteId <= 0) {
+                    continue;
+                }
+                $limit = (int) ini_get('max_execution_time');
+                if ($limit > 0 && function_exists('set_time_limit')) {
+                    // phpcs:ignore Squiz.PHP.DiscouragedFunctions.Discouraged -- A large network needs more than one request limit. Give each site its own, never a shorter one.
+                    @set_time_limit(max(60, $limit));
+                }
+
+                switch_to_blog($siteId);
+                try {
+                    RequestCache::clear();
+                    FileStorage::clearRuntimeCache();
+                    $callback();
+                } finally {
+                    restore_current_blog();
+                    RequestCache::clear();
+                    FileStorage::clearRuntimeCache();
+                }
             }
-        }
+            $offset += self::NETWORK_PAGE_SIZE;
+        } while (count($siteIds) === self::NETWORK_PAGE_SIZE);
     }
 
     private static function teardownRecoveryLayers(): void
@@ -410,12 +455,15 @@ final class Uninstaller
         }
 
         try {
-            \ShieldXRecovery\RecoveryInstaller::fromWordPress()->uninstall(true, true);
+            $result = \ShieldXRecovery\RecoveryInstaller::fromWordPress()->uninstall(true, true);
         } catch (\Throwable $error) {
             unset($error);
             // The lifecycle path has already been attempted; continue core
             // uninstall cleanup rather than turning one Recovery filesystem
             // failure into an incomplete WordPress uninstall.
+        }
+        if (!empty($result['busy']) || \ShieldX\Maintenance\RestorePointManager::isolatedRestoreActive()) {
+            wp_die(esc_html__('Restore storage is in use. Finish or roll back the active Recovery job before retrying uninstall.', 'xerotact-shield-x-security'));
         }
     }
 
@@ -460,6 +508,7 @@ final class Uninstaller
         delete_option('shieldx_ai_settings');
         if (function_exists('delete_transient')) {
             delete_transient('shieldx_ai_openrouter_models');
+            delete_transient('shieldx_ai_openrouter_pending_snapshot');
             delete_transient('shieldx_ai_openrouter_usage');
         }
 
@@ -468,7 +517,7 @@ final class Uninstaller
 
     private static function shouldPurgeData(): bool
     {
-        $purge = defined('SHIELDX_PURGE_ON_UNINSTALL') && (bool) constant('SHIELDX_PURGE_ON_UNINSTALL');
+        $purge = defined('SHIELDX_PURGE_ON_UNINSTALL') && in_array(constant('SHIELDX_PURGE_ON_UNINSTALL'), [true, 1, '1', 'true'], true);
 
         if (!$purge) {
             $purge = self::purgeDataOnUninstall();
@@ -487,7 +536,8 @@ final class Uninstaller
         // removal cannot strand administrators behind old 2FA/recovery state.
         delete_option(LoginSecuritySettings::OPTION_NAME);
 
-        foreach (LoginSecurity::userMetaKeys() as $metaKey) {
+        // Accounts are shared by the network. A site that keeps its data still needs their 2FA setup.
+        foreach (self::$networkKeepsData ? [] : LoginSecurity::userMetaKeys() as $metaKey) {
             delete_metadata('user', 0, $metaKey, '', true);
         }
 

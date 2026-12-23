@@ -34,6 +34,16 @@ final class DatabaseBackupManager
      */
     private const LEGACY_INLINE_PART_COUNT = 32;
     private const LEGACY_INLINE_BYTES = 16777216;
+    private const TABLE_COPY_ATTEMPTS = 4;
+    private const UNIQUE_CHECK_ROWS = 200000;
+    private const UNIQUE_CHECK_PAGES = 20;
+    private const UNSTABLE_TABLE = 1248;
+
+    private const RESTORE_TABLE_REFUSED = 4702;
+
+    private const LATE_COPY_SECONDS = 60;
+
+    private const RESTORE_UPLOAD_SECONDS = 8;
 
     /** @var object|null */
     private $wpdb;
@@ -52,6 +62,15 @@ final class DatabaseBackupManager
 
     /** @var array<string,string> */
     private $numericPrimaryKeyColumns = [];
+
+    /** @var array<string,array<string,string>> */
+    private $keysetColumns = [];
+
+    /** @var array<string,array<int,array<int,array<string,mixed>>>> */
+    private $uniqueIndexes = [];
+
+    /** @var array<int,string> Tables that failed the last locked comparison. */
+    private $changedRestoreTables = [];
 
     public function __construct($wpdb, FileStorage $storage, ?DurableJobStore $durableJobs = null, ?ResumableJobStore $resumableJobs = null)
     {
@@ -104,12 +123,20 @@ final class DatabaseBackupManager
         $this->storage->ensure();
         $this->ensureDirectory($this->backupDirectory());
 
-        $available = $this->discoverTables();
+        $unsupported = false;
+        $available = $this->discoverTables($unsupported);
+        if ($tables === [] && $unsupported) {
+            return [
+                'ok' => false,
+                'status' => 'failed',
+                'message' => __('The full backup cannot include a table with an unsupported name. Review the database table names before retrying.', 'xerotact-shield-x-security'),
+            ];
+        }
         $selected = $this->selectedTables($tables, $available);
         if (empty($selected)) {
             return [
                 'ok' => false,
-                'message' => 'No matching WordPress tables were selected.',
+                'message' => 'The complete selection of WordPress tables is unavailable. No backup was started.',
                 'available_tables' => $available,
             ];
         }
@@ -159,9 +186,14 @@ final class DatabaseBackupManager
             ];
         }
 
+        if (!$this->captureConsistent($path, $backupId, $selected)) {
+            $this->removeTemporaryFile($path);
+            return ['ok' => false, 'message' => 'Could not verify related backup rows. Retry capture when the site is quiet and check temporary table permissions.'];
+        }
+
         $result = [
             'ok' => true,
-            'message' => 'Database backup created.',
+            'message' => trim('Database backup created. ' . ($tables === [] ? $this->scopeNotice() : '')),
             'backup_id' => $backupId,
             'path' => $path,
             'created_at' => $createdAt,
@@ -208,7 +240,15 @@ final class DatabaseBackupManager
         $this->ensureDirectory($this->backupDirectory());
         $this->ensureDirectory($this->backupJobDirectory());
 
-        $available = $this->discoverTables();
+        $unsupported = false;
+        $available = $this->discoverTables($unsupported);
+        if ($tables === [] && $unsupported) {
+            return [
+                'ok' => false,
+                'status' => 'failed',
+                'message' => __('The full backup cannot include a table with an unsupported name. Review the database table names before retrying.', 'xerotact-shield-x-security'),
+            ];
+        }
         $setupEventCount = null;
         if ($setupRestoreId !== '') {
             try {
@@ -234,7 +274,7 @@ final class DatabaseBackupManager
             return [
                 'ok' => false,
                 'status' => 'failed',
-                'message' => 'No matching WordPress tables were selected.',
+                'message' => 'The complete selection of WordPress tables is unavailable. No backup was started.',
                 'available_tables' => $available,
             ];
         }
@@ -288,7 +328,9 @@ final class DatabaseBackupManager
             'max_rows_per_table' => $maxRows,
             'complete_table_export' => $completeTableExport,
             'sync_remote' => $syncRemote,
+            'drive_destination' => $syncRemote ? ScheduledTransferQueue::captureDestination() : '',
             'setup_event_count' => $setupEventCount,
+            'scope_notice' => $tables === [] ? $this->scopeNotice() : '',
             'payload' => [
                 'backup_id' => $backupId,
                 'created_at' => gmdate('c'),
@@ -554,47 +596,149 @@ final class DatabaseBackupManager
     /**
      * @return array<string,mixed>
      */
-    public function runProgressiveBackupBatch(string $backupId, int $rowBatch = 500, int $maxSeconds = 8): array
+    public function runProgressiveBackupBatch(string $backupId, int $rowBatch = 500, int $maxSeconds = 8, bool $scheduled = false): array
     {
         $maintenanceLock = CleanupVault::reserve($this->storage);
         if (!$maintenanceLock) {
-            return ['ok' => false, 'status' => 'failed', 'message' => 'Database maintenance is busy. Retry after the current operation.'];
+            return ['ok' => false, 'status' => 'failed', 'busy' => true, 'backup_id' => $backupId,
+                'message' => 'Database maintenance is busy. Retry after the current operation.'];
         }
         try { ExperimentalBackupCatalog::requireRegistered($this->storage, 'database', $backupId); }
         catch (\Throwable $error) { return ['ok' => false, 'status' => 'failed', 'backup_id' => $backupId, 'message' => 'The database backup job is not registered in the v3 catalog.']; }
-        $job = $this->readBackupJob($backupId);
-        if (!$job) {
-            return [
-                'ok' => false,
-                'status' => 'failed',
-                'backup_id' => $backupId,
-                'message' => 'Database backup job was not found.',
-            ];
-        }
-        if (empty($job['payload']['restore_intent'])) {
-            return $this->runProgressiveBackupBatchFromState($backupId, $job, $rowBatch, $maxSeconds);
-        }
-        $path = $this->backupJobDirectory() . '/' . $backupId . '.capture.lock';
-        $lock = is_link($path) ? false : @fopen($path, 'c+b');
-        if (!is_resource($lock)) {
+        $lock = $this->openCaptureLock($backupId);
+        if ($lock === false) {
             return ['ok' => false, 'status' => 'failed', 'backup_id' => $backupId, 'message' => 'Could not lock the required database backup.'];
         }
+        if ($lock === null) {
+            // Another request is still working on this backup. Report it, never run the same step twice.
+            $job = $this->readBackupJob($backupId);
+            $state = $this->publicProgressiveBackupState($job + ['backup_id' => $backupId]);
+            return $job === [] ? ['percent' => 99] + $state : $state;
+        }
+        $finished = false;
         try {
-            if (!flock($lock, LOCK_EX | LOCK_NB)) {
-                return $this->publicProgressiveBackupState($job);
-            }
             $job = $this->readBackupJob($backupId);
             if ($job === []) {
-                if ($this->existingBackupPath($backupId) !== '') {
-                    // A sibling request completed the archive before this lock.
-                    return ['ok' => true, 'status' => 'completed', 'backup_id' => $backupId, 'prepare_restore_apply' => true];
-                }
-                return ['ok' => false, 'status' => 'failed', 'backup_id' => $backupId, 'message' => 'The required database backup job is unavailable.'];
+                $finished = true;
+                return $this->recoverFinishedBackup($backupId, $scheduled) ?? [
+                    'ok' => false,
+                    'status' => 'failed',
+                    'backup_id' => $backupId,
+                    'message' => 'Database backup job was not found.',
+                ];
             }
-            return $this->runProgressiveBackupBatchFromState($backupId, $job, $rowBatch, $maxSeconds);
+            if ($scheduled) {
+                // Older workers embedded automatic delivery in the capture job.
+                $job['sync_remote'] = false;
+            }
+            $state = $this->runProgressiveBackupBatchFromState($backupId, $job, $rowBatch, $maxSeconds);
+            $finished = ($state['status'] ?? '') === 'completed';
+            return $state;
         } finally {
-            fclose($lock);
+            $this->closeCaptureLock($lock, $backupId, $finished);
         }
+    }
+
+    /**
+     * One worker at a time may advance a backup or restore point. The system releases the lock
+     * when a worker stops, so a crash never leaves a job blocked.
+     *
+     * @return resource|false|null False when the lock is unavailable, null when another worker holds it.
+     */
+    public function openCaptureLock(string $id)
+    {
+        if (preg_match('/^(?:db|restore)-[0-9]{8}-[0-9]{6}-[a-f0-9]{32}$/D', $id) !== 1) {
+            return false;
+        }
+        $this->ensureDirectory($this->backupJobDirectory());
+        $path = $this->backupJobDirectory() . '/' . $id . '.capture.lock';
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Private advisory lock.
+        $lock = is_link($path) ? false : @fopen($path, 'c+b');
+        if (!is_resource($lock)) {
+            return false;
+        }
+        if (!flock($lock, LOCK_EX | LOCK_NB)) {
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Private advisory lock.
+            fclose($lock);
+            return null;
+        }
+        return $lock;
+    }
+
+    /** @param resource $lock */
+    public function closeCaptureLock($lock, string $id, bool $finished): void
+    {
+        if ($finished) {
+            // The job is gone, so a request that still waits on this file can only read the finished result.
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- Removes one empty private lock file.
+            @unlink($this->backupJobDirectory() . '/' . $id . '.capture.lock');
+        }
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Private advisory lock.
+        fclose($lock);
+    }
+
+    /**
+     * The last answer can be lost after the archive is complete and the job is removed.
+     * Report completion only for an archive that passes the full signature and row check.
+     *
+     * @return array<string,mixed>|null
+     */
+    private function recoverFinishedBackup(string $id, bool $scheduled): ?array
+    {
+        if ($scheduled) {
+            return $this->recoverScheduledArchive($id);
+        }
+        $job = $this->backupJobPath($id);
+        if ($job === '' || is_file($job)) {
+            // An unreadable job is not a finished one.
+            return null;
+        }
+        $path = $this->existingBackupPath($id);
+        if ($path === '') {
+            return $this->recoverDeliveredBackup($id);
+        }
+        $metadata = $this->readBackupMetadata($path) ?? [];
+        if (!empty($metadata['pre_change_restore'])) {
+            $archive = $this->readVerifiedLocalBackup($path, $id);
+            $intent = (array) ($archive['restore_intent'] ?? []);
+            return $intent === [] ? null : [
+                'ok' => true, 'status' => 'completed', 'backup_id' => $id, 'path' => $path,
+                'pre_change_restore' => true,
+                'prepare_restore_apply' => (int) ($intent['authorized_user'] ?? 0) > 0,
+                'drive_backup_required' => !empty($intent['drive_required']),
+            ];
+        }
+        $verified = $this->verifiedSiteArchive($path, ['ok' => true, 'backup_id' => $id]);
+        $state = $verified !== null ? $this->recoverScheduledArchive($id) : null;
+        if ($state === null) {
+            return null;
+        }
+        $state['table_count'] = (int) $verified['table_count'];
+        $state['integrity_checked'] = true;
+        $state['percent'] = 100;
+        $data = $this->progressiveBackupDataDirectory($id);
+        if ($data !== '' && is_dir($data)) {
+            $this->removeDirectory($data);
+        }
+        $destination = (string) ($metadata['manual_destination'] ?? '');
+        if ($destination === '') {
+            return $state;
+        }
+        // Finish the upload that belongs to this backup. An upload that already succeeded is only verified.
+        $state['archive_sha256'] = (string) $verified['archive_sha256'];
+        return self::finishManualDelivery(BackupStorageManager::fromWordPress()->deliverScheduled($id, $state, $destination));
+    }
+
+    /** With Drive-only storage the local archive is removed after its upload, so the verified Drive copy is the result. */
+    private function recoverDeliveredBackup(string $id): ?array
+    {
+        $destination = ScheduledTransferQueue::captureDestination();
+        if ($destination === '') {
+            return null;
+        }
+        $result = BackupStorageManager::fromWordPress()->deliverScheduled($id, ['ok' => false, 'status' => 'failed'], $destination);
+        return !empty($result['ok']) && ($result['status'] ?? '') === 'completed' && ($result['remote_status'] ?? '') === 'uploaded'
+            ? self::finishManualDelivery($result) : null;
     }
 
     private function runProgressiveBackupBatchFromState(string $backupId, array $job, int $rowBatch, int $maxSeconds): array
@@ -624,12 +768,17 @@ final class DatabaseBackupManager
             : max(1, (int) ($job['max_rows_per_table'] ?? 0));
         $completeTableExport = $completeTableExport || $maxRowsPerTable === 0;
         $payload = isset($job['payload']) && is_array($job['payload']) ? $job['payload'] : [];
+        // How the current table is kept consistent when it needs more than one page.
+        $copy = isset($job['table_copy']) && is_array($job['table_copy']) ? $job['table_copy'] : [];
+        $snapshot = '';
+        $keysChecked = false;
 
         try {
             $this->migrateProgressivePayloadRows($backupId, $payload);
             $queriesProcessed = 0;
             while ($tableIndex < count($tables)) {
-                if ((microtime(true) - $started) >= ($maxSeconds - self::PROGRESSIVE_WORK_RESERVE_SECONDS)) {
+                $unbounded = $snapshot !== '' && ($copy['mode'] ?? '') === 'final';
+                if (!$unbounded && (microtime(true) - $started) >= ($maxSeconds - self::PROGRESSIVE_WORK_RESERVE_SECONDS)) {
                     break;
                 }
 
@@ -638,6 +787,55 @@ final class DatabaseBackupManager
                     $tableIndex++;
                     $rowOffset = 0;
                     $rowCursor = '';
+                    $copy = [];
+                    continue;
+                }
+
+                if (isset($copy['verify']) && is_array($copy['verify'])) {
+                    $repeated = $this->pagesRepeatUniqueKey(
+                        $backupId,
+                        $tableIndex,
+                        $table,
+                        !empty($payload['restore_intent']),
+                        $copy['verify'],
+                        $started + $maxSeconds - self::PROGRESSIVE_WORK_RESERVE_SECONDS
+                    );
+                    $files = (int) ceil($copy['verify']['page'] / self::UNIQUE_CHECK_PAGES);
+                    if ($repeated === false && $copy['verify']['rows'] !== $rowOffset) {
+                        throw new \RuntimeException('The unique keys of a database backup could not be verified.');
+                    }
+                    if ($repeated === true) {
+                        $copy = ['attempt' => (int) $copy['attempt'] + 1];
+                        $this->restartTableExport($job, $payload, $tableIndex, $rowOffset, $rowCursor, $copy);
+                    } elseif ($repeated === false) {
+                        $copy = [];
+                        $payload['tables'][$tableIndex]['truncated'] = false;
+                    }
+                    $verifiedTable = $tableIndex;
+                    $keysChecked = true;
+                    if ($repeated === false) {
+                        $tableIndex++;
+                        $rowOffset = 0;
+                        $rowCursor = '';
+                    }
+                    $job['payload'] = $payload;
+                    $job['table_index'] = $tableIndex;
+                    $job['row_offset'] = $rowOffset;
+                    $job['row_cursor'] = $rowCursor;
+                    $job['table_copy'] = $copy;
+                    $job['updated_at'] = gmdate('c');
+                    if (!$this->writeBackupJob((string) ($job['backup_id'] ?? $backupId), $job)) {
+                        throw new \RuntimeException('Could not persist database backup progress.');
+                    }
+                    $this->checkpointResumableBackup($job);
+                    if ($repeated === null) {
+                        break;
+                    }
+                    // The saved job no longer needs these files.
+                    for ($file = 0; $file < $files; $file++) {
+                        $this->removeTemporaryFile($this->uniqueKeyPath($backupId, $verifiedTable, $file));
+                    }
+                    $queriesProcessed++;
                     continue;
                 }
 
@@ -653,15 +851,72 @@ final class DatabaseBackupManager
                 $pageSize = $this->progressivePageSize($job, $rowBatch);
                 $remainingForTable = $completeTableExport ? $pageSize : max(0, $maxRowsPerTable - $rowOffset);
                 $limit = min($pageSize, $remainingForTable);
-                $pageOffset = $rowOffset;
                 $cursorColumn = $this->tableNumericPrimaryKeyColumn($table);
+                $keyColumns = $cursorColumn === '' ? $this->tableKeysetColumns($table) : [];
+                $keyed = $cursorColumn !== '' || $keyColumns !== [];
+
+                if ($rowOffset > 0 && $completeTableExport) {
+                    if (!$keyed && $copy === [] || $keyColumns !== [] && $rowCursor === ''
+                        || !$keyed && ($copy['mode'] ?? '') === 'snapshot' && $snapshot === '') {
+                        // Pages already read by offset, or a snapshot that ended with its request, cannot be continued.
+                        $copy = ['attempt' => 1];
+                        $this->restartTableExport($job, $payload, $tableIndex, $rowOffset, $rowCursor, $copy);
+                    } elseif (($copy['mode'] ?? '') === 'final' && $snapshot === '') {
+                        throw $this->unstableTable($table);
+                    } elseif ($copy === [] && $this->tableUniqueIndexes($table) !== []
+                        || ($copy['mode'] ?? '') === 'snapshot' && $snapshot === '') {
+                        $copy = ['attempt' => max(1, (int) ($copy['attempt'] ?? 1)), 'mode' => 'split'];
+                    }
+                }
+                if ($rowOffset === 0 && $copy !== []) {
+                    $mode = $this->tableCopyMode($table, (int) $copy['attempt'], $keyed);
+                    if (in_array($mode, ['snapshot', 'final'], true) && $queriesProcessed > 0 && (microtime(true) - $started) > $maxSeconds / 4) {
+                        // Give one consistent read the time of a whole request.
+                        break;
+                    }
+                    foreach ($this->progressiveBackupPagePaths($backupId, $tableIndex) as $stale) {
+                        $this->removeTemporaryFile($stale);
+                    }
+                    $copy['mode'] = $mode;
+                    if ($mode === 'snapshot' || $mode === 'final') {
+                        // Record the next attempt first. A request that is stopped inside a snapshot must not repeat it forever.
+                        $job['table_copy'] = ['attempt' => (int) $copy['attempt'] + 1];
+                        $job['payload'] = $payload;
+                        $job['table_index'] = $tableIndex;
+                        $job['row_offset'] = 0;
+                        $job['row_cursor'] = '';
+                        if (!$this->writeBackupJob((string) ($job['backup_id'] ?? $backupId), $job)) {
+                            throw new \RuntimeException('Could not persist database backup progress.');
+                        }
+                    }
+                    if ($mode === 'final' && function_exists('set_time_limit')) {
+                        // phpcs:ignore Squiz.PHP.DiscouragedFunctions.Discouraged -- One table has to be read in one database snapshot.
+                        @set_time_limit(300);
+                    }
+                    if ($mode === 'checksum') {
+                        $copy['checksum'] = $this->tableChecksum($table);
+                    } elseif ($mode !== 'split') {
+                        $snapshot = $this->beginSnapshot();
+                        if ($snapshot === '') {
+                            throw new \RuntimeException('The database could not start a consistent read.');
+                        }
+                    }
+                }
+
+                $pageOffset = $rowOffset;
                 $pageStarted = microtime(true);
                 $rows = $limit > 0
-                    ? $this->tableRowsPage($table, $limit, $rowOffset, $cursorColumn, $rowCursor)
+                    ? $this->tableRowsPage($table, $limit, $rowOffset, $cursorColumn, $rowCursor, $keyColumns)
                     : [];
                 $pageElapsed = max(0.0, microtime(true) - $pageStarted);
                 $count = count($rows);
                 $queriesProcessed++;
+                if ($rowOffset === 0 && $copy === [] && $completeTableExport && $count === $limit
+                    && (!$keyed || $this->tableUniqueIndexes($table) !== [])) {
+                    // One full page cannot show a consistent table without a key order. Read it again as a guarded copy.
+                    $copy = ['attempt' => 0];
+                    continue;
+                }
                 $pageBytes = $this->progressiveRowsJsonBytes($rows);
 
                 if ($count > 0) {
@@ -677,20 +932,42 @@ final class DatabaseBackupManager
                             throw new \RuntimeException('A numeric primary-key cursor could not be checkpointed.');
                         }
                         $rowCursor = $cursor;
+                    } elseif ($keyColumns !== []) {
+                        $rowCursor = $this->keysetCursor($rows, $keyColumns);
                     }
                 }
 
                 if ($count < $limit || (!$completeTableExport && $rowOffset >= $maxRowsPerTable) || $limit === 0) {
-                    $payload['tables'][$tableIndex]['truncated'] = !$completeTableExport && $rowOffset >= $maxRowsPerTable;
-                    $tableIndex++;
-                    $rowOffset = 0;
-                    $rowCursor = '';
+                    if ($copy !== [] && !$this->tableCopyConsistent($table, $copy, $snapshot)) {
+                        $this->endSnapshot($snapshot);
+                        $snapshot = '';
+                        $copy = ['attempt' => (int) $copy['attempt'] + 1];
+                        $this->restartTableExport($job, $payload, $tableIndex, $rowOffset, $rowCursor, $copy);
+                        if (!$this->writeBackupJob((string) ($job['backup_id'] ?? $backupId), $job)) {
+                            throw new \RuntimeException('Could not persist database backup progress.');
+                        }
+                        $this->checkpointResumableBackup($job);
+                        continue;
+                    }
+                    $this->endSnapshot($snapshot);
+                    $snapshot = '';
+                    if (($copy['mode'] ?? '') === 'split' && $this->tableUniqueIndexes($table) !== []) {
+                        // Save the complete copy first. The key check then continues over as many requests as it needs.
+                        $copy['verify'] = [];
+                    } else {
+                        $copy = [];
+                        $payload['tables'][$tableIndex]['truncated'] = !$completeTableExport && $rowOffset >= $maxRowsPerTable;
+                        $tableIndex++;
+                        $rowOffset = 0;
+                        $rowCursor = '';
+                    }
                 }
 
                 $job['payload'] = $payload;
                 $job['table_index'] = $tableIndex;
                 $job['row_offset'] = $rowOffset;
                 $job['row_cursor'] = $rowCursor;
+                $job['table_copy'] = $copy;
                 $job['pages_processed'] = (int) ($job['pages_processed'] ?? 0) + 1;
                 $job['last_page_rows'] = $count;
                 $job['last_page_bytes'] = $pageBytes;
@@ -710,29 +987,41 @@ final class DatabaseBackupManager
                 // Persist every completed page and its cursor before doing more
                 // work. If the request is interrupted, the next request resumes
                 // from this page boundary without duplicate or skipped rows.
-                if (!$this->writeBackupJob((string) ($job['backup_id'] ?? $backupId), $job)) {
+                // Pages of an open snapshot cannot be resumed, and its transaction must not hold locks on job options.
+                if ($snapshot === '' && !$this->writeBackupJob((string) ($job['backup_id'] ?? $backupId), $job)) {
                     throw new \RuntimeException('Could not persist database backup progress.');
                 }
-                $this->checkpointResumableBackup($job);
+                if ($snapshot === '') {
+                    $this->checkpointResumableBackup($job);
+                }
 
-                if ($tableIndex >= count($tables)
-                    || $queriesProcessed >= 100
+                if ($tableIndex >= count($tables)) {
+                    break;
+                }
+                if (($copy['mode'] ?? '') === 'final' && $snapshot !== '') {
+                    continue;
+                }
+                if ($queriesProcessed >= 100
                     || (microtime(true) - $started) >= ($maxSeconds - self::PROGRESSIVE_WORK_RESERVE_SECONDS)) {
                     break;
                 }
             }
+            $this->endSnapshot($snapshot);
+            $snapshot = '';
 
             $job['payload'] = $payload;
             $job['table_index'] = $tableIndex;
             $job['row_offset'] = $rowOffset;
             $job['row_cursor'] = $rowCursor;
+            $job['table_copy'] = $copy;
             $job['batches'] = (int) ($job['batches'] ?? 0) + 1;
             $job['elapsed_ms'] = $this->progressiveElapsedMilliseconds($job);
             $job['rows_per_second'] = $this->progressiveRowsPerSecond($job);
             $job['estimated_remaining_seconds'] = $this->progressiveEstimatedRemainingSeconds($job, count($tables), $tableIndex);
             $job['updated_at'] = gmdate('c');
 
-            if ($tableIndex >= count($tables)) {
+            // Writing the archive of a large table is one step. Give it a whole request after a long key check.
+            if ($tableIndex >= count($tables) && (!$keysChecked || (microtime(true) - $started) <= $maxSeconds / 4)) {
                 return $this->completeProgressiveBackup($job);
             }
 
@@ -746,12 +1035,14 @@ final class DatabaseBackupManager
 
             return $this->publicProgressiveBackupState($job);
         } catch (\Throwable $error) {
-            $pause = $this->isResumableStorageError($error);
+            $this->endSnapshot($snapshot);
+            $unstable = $error->getCode() === self::UNSTABLE_TABLE;
+            $pause = !$unstable && $this->isResumableStorageError($error);
             $job['status'] = $pause ? 'paused' : 'failed';
             $job['paused_reason'] = $pause ? $this->safeProgressMessage($error->getMessage()) : '';
             $job['message'] = $pause
                 ? 'Database backup paused and can resume after storage becomes available.'
-                : 'Database backup failed during batch processing.';
+                : ($unstable ? $this->safeProgressMessage($error->getMessage()) : 'Database backup failed during batch processing.');
             $job['updated_at'] = gmdate('c');
             if (!$this->writeBackupJob((string) ($job['backup_id'] ?? $backupId), $job)) {
                 $job['message'] = $pause
@@ -769,12 +1060,424 @@ final class DatabaseBackupManager
     }
 
     /**
+     * Forget the pages of one table so it can be copied again from its first row.
+     *
+     * @param array<string,mixed> $job
+     * @param array<string,mixed> $payload
+     * @param array<string,mixed> $copy
+     */
+    private function restartTableExport(array &$job, array &$payload, int $tableIndex, int &$rowOffset, string &$rowCursor, array $copy): void
+    {
+        $job['rows_exported'] = max(0, (int) ($job['rows_exported'] ?? 0) - (int) $payload['tables'][$tableIndex]['rows_exported']);
+        $payload['tables'][$tableIndex]['rows_exported'] = 0;
+        // The definition may have changed together with the rows.
+        $payload['tables'][$tableIndex]['create_sql'] = $this->createSql((string) $payload['tables'][$tableIndex]['name']);
+        $rowOffset = 0;
+        $rowCursor = '';
+        $job['payload'] = $payload;
+        $job['row_offset'] = 0;
+        $job['row_cursor'] = '';
+        $job['table_copy'] = $copy;
+    }
+
+    /** Stable keys allow a copy over several requests. Every other table needs one snapshot or proof that it did not change. */
+    private function tableCopyMode(string $table, int $attempt, bool $keyed): string
+    {
+        $transactional = $this->tableIsTransactional($table);
+        if ($attempt > self::TABLE_COPY_ATTEMPTS || ($attempt === self::TABLE_COPY_ATTEMPTS && !$transactional)) {
+            // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The caller escapes messages when displaying them.
+            throw $this->unstableTable($table);
+        }
+        if ($attempt === self::TABLE_COPY_ATTEMPTS) {
+            return 'final';
+        }
+        if ($attempt === 0 && $transactional) {
+            return 'snapshot';
+        }
+
+        return $keyed ? 'split' : 'checksum';
+    }
+
+    /** @param array<string,mixed> $copy */
+    private function tableCopyConsistent(string $table, array $copy, string $snapshot): bool
+    {
+        switch ((string) ($copy['mode'] ?? '')) {
+            case 'snapshot':
+            case 'final':
+                return $snapshot !== '' && $snapshot === (string) $this->wpdb->get_var('SELECT CONNECTION_ID()');
+            case 'checksum':
+                return (string) ($copy['checksum'] ?? '') === $this->tableChecksum($table);
+            default:
+                // Repeated unique keys are looked for in a separate step.
+                return true;
+        }
+    }
+
+    private function unstableTable(string $table): \RuntimeException
+    {
+        return new \RuntimeException(sprintf(
+            /* translators: %s: database table name. */
+            __('The database backup stopped because table %s kept changing while it was being copied. Try again when the site is quieter.', 'xerotact-shield-x-security'),
+            $table
+        ), self::UNSTABLE_TABLE);
+    }
+
+    private function tableIsTransactional(string $table): bool
+    {
+        $row = $this->wpdb->get_row($this->wpdb->prepare('SHOW TABLE STATUS WHERE Name = %s', $table), defined('ARRAY_A') ? ARRAY_A : 'ARRAY_A');
+
+        return is_array($row) && strcasecmp((string) ($row['Engine'] ?? $row['engine'] ?? ''), 'InnoDB') === 0;
+    }
+
+    /** @return string The connection that owns the snapshot, or an empty string. */
+    private function beginSnapshot(): string
+    {
+        $connection = (string) $this->wpdb->get_var('SELECT CONNECTION_ID()');
+        if (!ctype_digit($connection)
+            || $this->wpdb->query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ') === false
+            || $this->wpdb->query('START TRANSACTION WITH CONSISTENT SNAPSHOT') === false) {
+            return '';
+        }
+
+        return $connection;
+    }
+
+    private function endSnapshot(string $snapshot): void
+    {
+        if ($snapshot === '') {
+            return;
+        }
+        try {
+            $this->wpdb->query('COMMIT');
+        } catch (\Throwable $error) {
+            \ShieldX\Support\ErrorLog::write('The database did not acknowledge the end of a backup read.');
+        }
+    }
+
+    private function tableChecksum(string $table): string
+    {
+        $format = defined('ARRAY_A') ? ARRAY_A : 'ARRAY_A';
+        $row = $this->wpdb->get_row('CHECKSUM TABLE ' . $this->quoteIdentifier($table), $format);
+        $checksum = is_array($row) ? ($row['Checksum'] ?? $row['checksum'] ?? null) : null;
+        if ($checksum === null || !empty($this->wpdb->last_error)) {
+            throw new \RuntimeException('Could not verify a database table without a usable primary key.');
+        }
+
+        return (string) $checksum;
+    }
+
+    /**
+     * A row that moved between two requests can be captured twice. Such an archive could never be restored.
+     * Every page is read once. Its key digests go to small files, and one share of all digests is compared at a time.
+     *
+     * @param array<string,mixed> $state Saved with the job, so a later request continues after the last finished step.
+     * @return bool|null Null when the time is over and more work remains.
+     */
+    private function pagesRepeatUniqueKey(string $backupId, int $tableIndex, string $table, bool $protected, array &$state = [], ?float $until = null): ?bool
+    {
+        $indexes = $this->tableUniqueIndexes($table);
+        $signature = hash('sha256', (string) wp_json_encode($indexes));
+        if ($state === []) {
+            if ($indexes === []) {
+                return false;
+            }
+            $state = ['indexes' => $signature, 'page' => 0, 'rows' => 0, 'keys' => 0, 'share' => 0, 'checked' => 0];
+        } elseif (($state['indexes'] ?? '') !== $signature) {
+            // The definition changed after the copy, so the table has to be copied again.
+            return true;
+        }
+        $paths = $this->progressiveBackupPagePaths($backupId, $tableIndex);
+        while ($state['page'] < count($paths)) {
+            $batch = array_slice($paths, $state['page'], self::UNIQUE_CHECK_PAGES);
+            $this->writeUniqueKeyFile($backupId, $tableIndex, $batch, $indexes, $protected, $state);
+            if ($until !== null && microtime(true) >= $until) {
+                return null;
+            }
+        }
+        $files = (int) ceil(count($paths) / self::UNIQUE_CHECK_PAGES);
+        $shares = min(256, max(1, (int) ceil($state['keys'] / self::UNIQUE_CHECK_ROWS)));
+        while ($state['share'] < $shares) {
+            $first = intdiv($state['share'] * 256, $shares);
+            $last = intdiv(($state['share'] + 1) * 256, $shares);
+            $keys = '';
+            for ($file = 0; $file < $files; $file++) {
+                $keys .= $this->readUniqueKeyShare($this->uniqueKeyPath($backupId, $tableIndex, $file), $first, $last);
+            }
+            $count = intdiv(strlen($keys), 16);
+            if ($count > 0 && count(array_flip(str_split($keys, 16))) !== $count) {
+                return true;
+            }
+            $state['checked'] += $count;
+            $state['share']++;
+            if ($state['share'] < $shares && $until !== null && microtime(true) >= $until) {
+                return null;
+            }
+        }
+        if ($state['checked'] !== $state['keys']) {
+            throw new \RuntimeException('The unique keys of a database backup could not be verified.');
+        }
+
+        return false;
+    }
+
+    /**
+     * Store the key digests of some pages, grouped by their first byte after a table of 256 group sizes.
+     *
+     * @param array<int,string> $paths
+     * @param array<int,array<int,array<string,mixed>>> $indexes
+     * @param array<string,mixed> $state
+     */
+    private function writeUniqueKeyFile(string $backupId, int $tableIndex, array $paths, array $indexes, bool $protected, array &$state): void
+    {
+        $groups = array_fill(0, 256, '');
+        $rowCount = 0;
+        $secret = $this->jobSigningKey();
+        foreach ($paths as $path) {
+            $raw = (string) file_get_contents($path);
+            if ($protected) {
+                $raw = $this->revealRestoreArchivePart(rtrim($raw, "\n"), $backupId, FileStorage::logicalFilename($path));
+            }
+            $rows = \ShieldX\Support\Json::decodeArrayRaw($raw, 0);
+            if (!is_array($rows)) {
+                throw new \RuntimeException('A database backup page could not be verified.');
+            }
+            foreach ($rows as $row) {
+                $row = $this->decodeDatabaseRow($row);
+                foreach ($indexes as $index => $columns) {
+                    $key = $this->uniqueKeyDigest($row, $columns);
+                    if ($key !== '') {
+                        $key = hash_hmac('md5', $index . '|' . $key, $secret, true);
+                        $groups[ord($key[0])] .= $key;
+                    }
+                }
+            }
+            $rowCount += count($rows);
+        }
+        $bytes = pack('N*', ...array_map('strlen', $groups)) . implode('', $groups);
+        $path = $this->uniqueKeyPath($backupId, $tableIndex, intdiv($state['page'], self::UNIQUE_CHECK_PAGES), true);
+        if ($path === '' || @file_put_contents($path, $bytes, LOCK_EX) !== strlen($bytes)) {
+            throw new \RuntimeException('Could not persist the unique key check of a database backup.');
+        }
+        $state['page'] += count($paths);
+        $state['rows'] += $rowCount;
+        $state['keys'] += intdiv(strlen($bytes) - 1024, 16);
+    }
+
+    private function readUniqueKeyShare(string $path, int $first, int $last): string
+    {
+        $handle = $path !== '' && is_file($path) ? fopen($path, 'rb') : false;
+        if (is_resource($handle)) {
+            try {
+                $sizes = array_values((array) unpack('N*', (string) stream_get_contents($handle, 1024)));
+                if (count($sizes) === 256 && (int) (fstat($handle)['size'] ?? 0) === 1024 + array_sum($sizes)) {
+                    $length = (int) array_sum(array_slice($sizes, $first, $last - $first));
+                    $keys = $length > 0 ? stream_get_contents($handle, $length, 1024 + (int) array_sum(array_slice($sizes, 0, $first))) : '';
+                    if (is_string($keys) && strlen($keys) === $length) {
+                        return $keys;
+                    }
+                }
+            } finally {
+                fclose($handle);
+            }
+        }
+
+        throw new \RuntimeException('The unique keys of a database backup could not be verified.');
+    }
+
+    private function uniqueKeyPath(string $backupId, int $tableIndex, int $file, bool $forWrite = false): string
+    {
+        $directory = $this->progressiveBackupDataDirectory($backupId);
+
+        return $directory === '' ? '' : $this->storage->sensitiveFile($directory . '/table-' . sprintf('%06d', $tableIndex) . '-keys-' . sprintf('%06d', $file) . '.bin', $forWrite);
+    }
+
+    /** @param array<int,array<string,mixed>> $columns @return string Empty when a NULL value exempts the row. */
+    private function uniqueKeyDigest(array $row, array $columns): string
+    {
+        $values = [];
+        foreach ($columns as $column) {
+            $value = $row[$column['name']] ?? null;
+            if ($value === null) {
+                return '';
+            }
+            $value = (string) $value;
+            if ($column['length'] > 0) {
+                // Prefix lengths count characters for text columns and bytes for binary columns.
+                $value = $column['text'] && preg_match('/^.{0,' . min(65535, $column['length']) . '}/us', $value, $match) === 1
+                    ? $match[0]
+                    : substr($value, 0, $column['length']);
+            }
+            // Only plain letters are folded. A missed exotic match is safer than rejecting a valid backup.
+            $value = $column['fold'] ? strtr($value, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') : $value;
+            $values[] = strlen($value) . ':' . $value;
+        }
+
+        return md5(implode('|', $values), true);
+    }
+
+    /** @return array<int,array<int,array<string,mixed>>> Unique indexes besides the primary key. */
+    private function tableUniqueIndexes(string $table): array
+    {
+        if (isset($this->uniqueIndexes[$table])) {
+            return $this->uniqueIndexes[$table];
+        }
+        $rows = $this->wpdb->get_results(
+            'SHOW KEYS FROM ' . $this->quoteIdentifier($table) . " WHERE Non_unique = 0 AND Key_name <> 'PRIMARY'",
+            defined('ARRAY_A') ? ARRAY_A : 'ARRAY_A'
+        );
+        if (!is_array($rows) || !empty($this->wpdb->last_error)) {
+            throw new \RuntimeException('Could not read the unique keys of a database table.');
+        }
+        $collations = [];
+        foreach ($rows ? $this->columnMetadata($table) : [] as $column) {
+            $collations[(string) $column['Field']] = (string) ($column['Collation'] ?? '');
+        }
+        $indexes = [];
+        $skip = [];
+        foreach ($rows as $row) {
+            $index = (string) ($row['Key_name'] ?? '');
+            $name = (string) ($row['Column_name'] ?? '');
+            if ($index === '' || $index === 'PRIMARY' || !isset($collations[$name])) {
+                $skip[$index] = true;
+                continue;
+            }
+            $indexes[$index][(int) ($row['Seq_in_index'] ?? 0)] = [
+                'name' => $name,
+                'length' => (int) ($row['Sub_part'] ?? 0),
+                'text' => $collations[$name] !== '',
+                'fold' => substr($collations[$name], -3) === '_ci',
+            ];
+        }
+
+        return $this->uniqueIndexes[$table] = array_values(array_diff_key($indexes, $skip));
+    }
+
+    /**
+     * Primary key columns whose exported value can be used to continue after the last row.
+     *
+     * @return array<string,string> Column name => number, text, binary or date. Empty when any part is unsuitable.
+     */
+    private function tableKeysetColumns(string $table): array
+    {
+        if (isset($this->keysetColumns[$table])) {
+            return $this->keysetColumns[$table];
+        }
+        $primary = $this->tablePrimaryKeyColumns($table);
+        $types = [];
+        foreach ($primary ? $this->columnMetadata($table) : [] as $column) {
+            $types[(string) ($column['Field'] ?? '')] = strtolower((string) ($column['Type'] ?? ''));
+        }
+        $keys = [];
+        foreach ($primary as $name) {
+            $type = $types[$name] ?? '';
+            if (preg_match('/^(?:tinyint|smallint|mediumint|int|bigint|decimal|year)\b/', $type) === 1) {
+                $keys[$name] = 'number';
+            } elseif (preg_match('/^(?:date|datetime|time)\b/', $type) === 1) {
+                $keys[$name] = 'date';
+            } elseif (preg_match('/^(?:var)?binary\b|^(?:tiny|medium|long)?blob\b/', $type) === 1) {
+                $keys[$name] = 'binary';
+            } elseif (preg_match('/^(?:var)?char\b|^(?:tiny|medium|long)?text\b/', $type) === 1 && $this->connectionCharset() !== '') {
+                $keys[$name] = 'text';
+            } else {
+                // ENUM, SET, FLOAT, BIT and TIMESTAMP do not compare the way they are exported.
+                $keys = [];
+                break;
+            }
+        }
+
+        return $this->keysetColumns[$table] = $keys;
+    }
+
+    private function connectionCharset(): string
+    {
+        $charset = (string) ($this->wpdb->charset ?? '');
+
+        return preg_match('/^[A-Za-z0-9_]+$/D', $charset) === 1 ? $charset : '';
+    }
+
+    /** @param array<string,string> $keyColumns */
+    private function keysetCursor(array $rows, array $keyColumns): string
+    {
+        $last = $this->decodeDatabaseRow((array) end($rows));
+        $values = [];
+        foreach ($keyColumns as $name => $kind) {
+            if (!isset($last[$name]) || !is_scalar($last[$name])
+                || ($kind === 'number' && preg_match('/^-?[0-9]+(?:\.[0-9]+)?$/D', (string) $last[$name]) !== 1)) {
+                throw new \RuntimeException('A primary-key cursor could not be checkpointed.');
+            }
+            $values[] = bin2hex((string) $last[$name]);
+        }
+
+        return (string) wp_json_encode($values);
+    }
+
+    /**
+     * Continue after a complete key tuple. Text literals stay hexadecimal, so the column's own collation decides the order.
+     *
+     * @param array<string,string> $keyColumns
+     */
+    private function prepareTableRowsTupleQuery(string $table, array $keyColumns, string $cursor, int $limit): string
+    {
+        $values = \ShieldX\Support\Json::decodeArrayRaw($cursor, 0);
+        $select = $this->exportSelect($table);
+        if ($select === '' || !is_array($values) || count($values) !== count($keyColumns)) {
+            return '';
+        }
+        $equal = [];
+        $after = [];
+        $order = [];
+        foreach (array_keys($keyColumns) as $position => $name) {
+            $hex = $values[$position] ?? null;
+            if (!is_string($hex) || preg_match('/^(?:[0-9a-f]{2})*$/D', $hex) !== 1) {
+                return '';
+            }
+            $kind = $keyColumns[$name];
+            $value = (string) hex2bin($hex);
+            if ($kind === 'number') {
+                if (preg_match('/^-?[0-9]+(?:\.[0-9]+)?$/D', $value) !== 1) {
+                    return '';
+                }
+                $literal = $value;
+            } elseif ($kind === 'date') {
+                if (preg_match('/^[0-9 :.\-]+$/D', $value) !== 1) {
+                    return '';
+                }
+                $literal = "'" . $value . "'";
+            } else {
+                $literal = ($kind === 'text' ? '_' . $this->connectionCharset() . ' ' : '') . "X'" . $hex . "'";
+            }
+            $column = $this->quoteIdentifier($name);
+            $order[] = $column;
+            $after[] = '(' . implode(' AND ', array_merge($equal, [$column . ' > ' . $literal])) . ')';
+            $equal[] = $column . ' = ' . $literal;
+        }
+
+        return $select . ' WHERE ' . implode(' OR ', $after) . ' ORDER BY ' . implode(', ', $order) . ' LIMIT ' . max(1, $limit);
+    }
+
+    /**
      * Resume a database worker paused by storage pressure or an unavailable
      * archive provider. Completed page checkpoints remain immutable.
      *
      * @return array<string,mixed>
      */
     public function resumeProgressiveBackup(string $backupId): array
+    {
+        $lock = $this->openCaptureLock($backupId);
+        if ($lock === null) {
+            // The worker that holds the job already continues it.
+            return $this->publicProgressiveBackupState($this->readBackupJob($backupId) + ['backup_id' => $backupId]);
+        }
+        try {
+            return $this->resumeProgressiveBackupLocked($backupId);
+        } finally {
+            if (is_resource($lock)) {
+                $this->closeCaptureLock($lock, $backupId, false);
+            }
+        }
+    }
+
+    private function resumeProgressiveBackupLocked(string $backupId): array
     {
         $job = $this->readBackupJob($backupId);
         if (!$job) {
@@ -925,7 +1628,7 @@ final class DatabaseBackupManager
         if (defined('SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS') && SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS === true) {
             return $this->deleteBeforeDate($beforeDate, '', []);
         }
-        $cutoff = $this->backupCleanupCutoff($beforeDate);
+        $cutoff = self::backupCleanupCutoff($beforeDate);
         if ($cutoff === null) {
             return ['ok' => false, 'message' => __('Choose a valid before date.', 'xerotact-shield-x-security')];
         }
@@ -942,25 +1645,22 @@ final class DatabaseBackupManager
             return $this->deleteBeforeDate($beforeDate, '', []);
         }
 
+        $points = new RestorePointManager($this->storage, $this);
+        return $points->withRecoveryIdle(function () use ($points, $beforeDate, $cutoff, $files): array {
+            return $this->deleteConfirmedUnderInventoryLock($points, $beforeDate, $cutoff, $files);
+        });
+    }
+
+    private function deleteConfirmedUnderInventoryLock(RestorePointManager $points, string $beforeDate, int $cutoff, array $files): array
+    {
         $archiveLock = $this->openCleanupLock(LOCK_EX);
         if (!is_resource($archiveLock)) {
             return ['ok' => false, 'message' => __('Database backup storage is busy or read-only. Try cleanup again when restores have finished.', 'xerotact-shield-x-security')];
         }
         try {
             $pins = new ArchivePinRegistry($this->storage, (string) wp_salt('auth'));
-            return $pins->withExclusiveLock(function (ArchivePinRegistry $registry) use ($beforeDate, $cutoff, $files): array {
-                $protected = array_fill_keys($registry->pinnedArchiveIds(), true);
-                $restorePoints = new RestorePointManager($this->storage, $this);
-                $manifests = FileStorage::restoreManifests($this->storage->baseDir() . '/restore-points');
-                if ($manifests === false) {
-                    throw new \RuntimeException('Restore point manifests could not be listed.');
-                }
-                foreach ($manifests as $path) {
-                    $reference = $restorePoints->databaseArchiveReferenceForInventory(basename(dirname($path)));
-                    if ($reference !== '') {
-                        $protected[$reference] = true;
-                    }
-                }
+            return $pins->withExclusiveLock(function (ArchivePinRegistry $registry) use ($points, $beforeDate, $cutoff, $files): array {
+                $protected = $this->restorePointReferences($points) + array_fill_keys($registry->pinnedArchiveIds(), true);
 
                 $survivor = '';
                 $eligible = [];
@@ -997,6 +1697,74 @@ final class DatabaseBackupManager
             return ['ok' => false, 'message' => __('SHIELD-X could not finish database backup cleanup safely. Review the remaining backups before retrying.', 'xerotact-shield-x-security')];
         } finally {
             fclose($archiveLock);
+        }
+    }
+
+    /** Caller holds the restore inventory lock. A manifest glob could omit inaccessible directories. */
+    private function restorePointReferences(RestorePointManager $points): array
+    {
+        $entries = @scandir($points->restoreDirectory());
+        if ($entries === false) {
+            throw new \RuntimeException('Restore points could not be listed.');
+        }
+        $references = [];
+        foreach ($entries as $id) {
+            if (strpos($id, 'restore-') !== 0) {
+                continue;
+            }
+            $reference = $points->databaseArchiveReferenceForInventory($id);
+            if ($reference !== '') {
+                $references[$reference] = true;
+            }
+        }
+        return $references;
+    }
+
+    /** A standalone upload has no restore-chain inventory of its own. */
+    public function retireUploadedArchive(string $path, string $sha256 = '', string $md5 = ''): bool
+    {
+        $points = new RestorePointManager($this->storage, $this);
+        try {
+            $result = $points->withRecoveryIdle(function () use ($points, $path, $sha256, $md5): array {
+                $id = pathinfo(FileStorage::logicalFilename($path), PATHINFO_FILENAME);
+                if (isset($this->restorePointReferences($points)[$id])) {
+                    return ['ok' => false];
+                }
+                return ['ok' => $this->retireUnreferencedArchiveUnderInventoryLock($path, $sha256, $md5)];
+            });
+            return !empty($result['ok']);
+        } catch (\Throwable $error) {
+            return false;
+        }
+    }
+
+    /** Caller has verified all local references under the exclusive restore inventory lock. */
+    public function retireUnreferencedArchiveUnderInventoryLock(string $path, string $sha256, string $md5): bool
+    {
+        if (!preg_match('/^(db-[0-9]{8}-[0-9]{6}-[a-f0-9]{32})\.(zip|json)$/D', FileStorage::logicalFilename($path), $match)) {
+            return false;
+        }
+        $lock = $this->openCleanupLock(LOCK_EX);
+        if (!is_resource($lock)) {
+            return false;
+        }
+        try {
+            $pins = new ArchivePinRegistry($this->storage, (string) wp_salt('auth'));
+            return $pins->withExclusiveLock(function (ArchivePinRegistry $registry) use ($match, $path, $sha256, $md5): bool {
+                $root = realpath($this->backupDirectory());
+                if (!$root || is_link($path) || realpath(dirname($path)) !== $root || !is_file($path)
+                    || in_array($match[1], $registry->pinnedArchiveIds(), true)
+                    || TargetedFileRetention::overlapsProtectedStorage($this->storage, $path)
+                    || ($sha256 !== '' && !hash_equals($sha256, (string) hash_file('sha256', $path)))
+                    || ($md5 !== '' && !hash_equals($md5, (string) md5_file($path)))) {
+                    return false;
+                }
+                return $this->deleteFileInsideRoot($path, $root);
+            });
+        } catch (\Throwable $error) {
+            return false;
+        } finally {
+            fclose($lock);
         }
     }
 
@@ -1050,34 +1818,11 @@ final class DatabaseBackupManager
                         $manifest['retention_candidate'] = false;
                         break;
                     }
-                    if ($format === 'shieldx-db-json-v1') {
-                        if (!is_array($table['rows'] ?? null) || count($table['rows']) !== (int) $table['rows_exported']) {
-                            $manifest['retention_candidate'] = false;
-                            break;
-                        }
-                        continue;
-                    }
-                    if (!is_array($table['pages'] ?? null)) {
-                        $manifest['retention_candidate'] = false;
-                        break;
-                    }
-                    $rows = 0;
-                    foreach ($table['pages'] as $page) {
-                        if (!is_string($page['path'] ?? null) || !is_int($page['rows'] ?? null) || $page['rows'] < 0) {
-                            $manifest['retention_candidate'] = false;
-                            break 2;
-                        }
-                        $part = $zip->statName((string) ($page['path'] ?? ''));
-                        if (!is_array($part) || (int) ($part['size'] ?? -1) !== (int) ($page['bytes'] ?? -2)) {
-                            $manifest['retention_candidate'] = false;
-                            break 2;
-                        }
-                        $rows += $page['rows'];
-                    }
-                    if ($rows !== (int) $table['rows_exported']) {
-                        $manifest['retention_candidate'] = false;
-                        break;
-                    }
+                }
+                if ($manifest['retention_candidate']) {
+                    $manifest['retention_candidate'] = $this->archiveRowsValid(
+                        $manifest, $manifest['tables'], $format === 'shieldx-db-json-v2' ? $zip : null
+                    );
                 }
             }
 
@@ -1097,7 +1842,7 @@ final class DatabaseBackupManager
             return ['ok' => false, 'message' => 'Database backup cleanup is unavailable until backup references and active operations can be protected.',
                 'deleted_backups' => 0, 'deleted_files' => 0, 'deleted_bytes' => 0, 'failed_files' => 0];
         }
-        $cutoff = $this->backupCleanupCutoff($beforeDate);
+        $cutoff = self::backupCleanupCutoff($beforeDate);
         if ($cutoff === null) {
             return [
                 'ok' => false,
@@ -1146,6 +1891,20 @@ final class DatabaseBackupManager
         $failedFiles = 0;
         $processedMetadata = [];
 
+        $checkpoint = $this->scheduledCheckpoint();
+        if ($checkpoint === null) {
+            return ['ok' => false, 'message' => __('Scheduled database backup progress could not be verified.', 'xerotact-shield-x-security')];
+        }
+        if (ScheduledTransferQueue::unreadable(ScheduledBackupRunner::HOOK) || ScheduledTransferQueue::unreadable(ScheduledRestorePointRunner::HOOK)) {
+            return ['ok' => false, 'message' => __('Cleanup paused because the upload queue needs repair.', 'xerotact-shield-x-security')];
+        }
+        $pending = ScheduledTransferQueue::pending(ScheduledBackupRunner::HOOK);
+        foreach (ScheduledTransferQueue::pending(ScheduledRestorePointRunner::HOOK) as $item) {
+            $pending[$item['database_backup_id'] ?? ''] = true;
+        }
+        $active = $checkpoint ?: get_option(ScheduledBackupRunner::PROGRESS_OPTION, []);
+        $pending[$active['backup_id'] ?? ''] = true;
+
         $processedBackups = [];
         foreach ($files as $file) {
             $backup = $this->backupInfoFromFilename($file);
@@ -1154,7 +1913,7 @@ final class DatabaseBackupManager
             }
 
             $backupId = (string) ($backup['backup_id'] ?? '');
-            if (isset($processedBackups[$backupId])) {
+            if (isset($processedBackups[$backupId]) || isset($pending[$backupId])) {
                 continue;
             }
             if ($backupId === $excludeBackupId || ($eligibleArchives !== null && !isset($eligibleArchives[$backupId]))) {
@@ -1210,11 +1969,16 @@ final class DatabaseBackupManager
                 continue;
             }
             $backupExists = $backupPath !== '' && is_file($backupPath);
-            if ($backupExists) {
+            if ($backupExists || $backupId === '' || isset($pending[$backupId])
+                || strtotime((string) $backup['created_at']) >= $cutoff) {
                 // Only orphan metadata can be removed in this pass.
                 continue;
             }
 
+            $remoteIds = $remoteIds ?? (new BackupStorageManager($this->storage))->catalogDatabaseReferences();
+            if (isset($remoteIds[$backupId]) || isset($remoteIds['*'])) {
+                continue;
+            }
             $metadataStat = $this->backupFileStat($metadataPath);
             if (!is_array($metadataStat)) {
                 continue;
@@ -1239,9 +2003,6 @@ final class DatabaseBackupManager
         ];
     }
 
-    /**
-     * @return array<string,mixed>|null
-     */
     private function archiveReadProtected(string $backupId, string $archivePinOwner): bool
     {
         if (!defined('SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS') || SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS !== true) { return true; }
@@ -1279,17 +2040,16 @@ final class DatabaseBackupManager
     {
         if (!$this->archiveReadProtected($backupId, $archivePinOwner)) { return null; }
         $path = $this->existingBackupPath($backupId);
-        if ($path === '') {
-            if (!$allowRemoteDownload || !BackupStorageManager::fromWordPress()->ensureDatabaseBackupLocal($backupId)) {
-                return null;
-            }
-            $path = $this->existingBackupPath($backupId);
-            if ($path === '') {
-                return null;
-            }
+        $local = $path !== '' ? $this->readVerifiedLocalBackup($path, $backupId) : null;
+        if (!$allowRemoteDownload || ($local && $this->archivePagesIntact($path, $local))) {
+            return $local;
         }
-
-        return $this->readVerifiedLocalBackup($path, $backupId);
+        unset($local);
+        if (!BackupStorageManager::fromWordPress()->ensureDatabaseBackupLocal($backupId)) {
+            return null;
+        }
+        $path = $this->existingBackupPath($backupId);
+        return $path === '' ? null : $this->readVerifiedLocalBackup($path, $backupId);
     }
 
     /** Consume the result before releasing the provided same-storage registry lock. */
@@ -1313,7 +2073,8 @@ final class DatabaseBackupManager
             return null;
         }
 
-        if (!$this->verifyPayloadSignature($decoded, $contents) || !$this->archiveTablesAllowed($decoded)) {
+        if (($decoded['backup_id'] ?? '') !== $backupId
+            || !$this->verifyPayloadSignature($decoded, $contents) || !$this->archiveTablesAllowed($decoded)) {
             return null;
         }
 
@@ -1322,17 +2083,108 @@ final class DatabaseBackupManager
         return $decoded;
     }
 
+    /** Bind the ZIP and its signed manifest. A parts download can rebuild the ZIP
+     * with different compression or timestamps while preserving every entry. */
+    public function siteArchiveIdentity(string $path, string $id): array
+    {
+        if (is_link($path) || !is_file($path) || !is_readable($path) || !class_exists('ZipArchive')) {
+            return [];
+        }
+        $zip = new \ZipArchive();
+        if ($zip->open($path, \ZipArchive::CHECKCONS) !== true) {
+            return [];
+        }
+        try {
+            $stream = $zip->getStream($id . '.json');
+            if (!$stream) {
+                return [];
+            }
+            try {
+                $context = hash_init('sha256');
+                $bytes = hash_update_stream($context, $stream, BackupZip::MAX_DATABASE_PAYLOAD_BYTES + 1);
+                if ($bytes < 1 || $bytes > BackupZip::MAX_DATABASE_PAYLOAD_BYTES || !feof($stream)) {
+                    return [];
+                }
+                $digest = hash_file('sha256', $path);
+                return $digest ? ['archive_sha256' => $digest, 'manifest_sha256' => hash_final($context)] : [];
+            } finally {
+                fclose($stream);
+            }
+        } finally {
+            $zip->close();
+        }
+    }
+
+    /** Called only with a database reference from an authenticated site manifest. */
+    public function verifiedSiteArchive(string $path, array $reference, bool $forRestore = false): ?array
+    {
+        $id = (string) ($reference['backup_id'] ?? '');
+        if (empty($reference['ok']) || !preg_match('/^db-[0-9]{8}-[0-9]{6}-[a-f0-9]{32}$/D', $id)) {
+            return null;
+        }
+        $identity = $this->siteArchiveIdentity($path, $id);
+        if (!$identity || (isset($reference['manifest_sha256'])
+            && !hash_equals((string) $reference['manifest_sha256'], $identity['manifest_sha256']))) {
+            return null;
+        }
+        $exact = hash_equals((string) ($reference['archive_sha256'] ?? ''), $identity['archive_sha256']);
+        if ($exact && (!$forRestore || !empty($reference['integrity_checked'])) && !BackupScope::multisite()
+            && !empty($reference['table_count']) && isset($reference['rows_exported'])) {
+            return $identity + $reference;
+        }
+
+        // Legacy and repacked archives need the signed payload. Verify one
+        // page at a time instead of assembling an entire multipart database.
+        $payload = $this->readVerifiedLocalBackup($path, $id);
+        if (!$payload || ($payload['backup_id'] ?? '') !== $id || !empty($payload['setup_restore_id'])
+            || !empty($payload['restore_intent']) || empty($payload['tables'])
+            || ($payload['row_export_mode'] ?? 'complete') !== 'complete') {
+            return null;
+        }
+        if (($payload['format'] ?? '') === 'shieldx-db-json-v2') {
+            $zip = new \ZipArchive();
+            if ($zip->open($path, \ZipArchive::CHECKCONS) !== true) {
+                return null;
+            }
+            try {
+                if (!$this->archiveRowsValid($payload, $payload['tables'], $zip)) {
+                    return null;
+                }
+            } finally {
+                $zip->close();
+            }
+        } elseif (($payload['format'] ?? '') !== 'shieldx-db-json-v1' || (!$exact && isset($reference['archive_sha256']))
+            || !$this->archiveRowsValid($payload, $payload['tables'], null)) {
+            return null;
+        }
+        if ($forRestore) {
+            try {
+                $keys = $this->foreignKeys(array_column($payload['tables'], 'name'), false);
+                if ($keys) {
+                    $this->verifyCapturedKeys($payload, $keys);
+                }
+            } catch (\Throwable $error) {
+                return null;
+            }
+        }
+        return $identity + [
+            'backup_id' => $id, 'table_count' => count($payload['tables']),
+            'rows_exported' => (int) ($payload['rows_exported'] ?? 0),
+            'row_export_mode' => 'complete', 'created_at' => (string) ($payload['created_at'] ?? ''),
+            'warning_count' => (int) ($payload['warning_count'] ?? 0),
+            'warning_details' => (array) ($payload['warning_details'] ?? []),
+        ];
+    }
+
     /**
      * Return the bounded sidecar metadata needed to start an isolated restore.
      *
-     * This deliberately does not decompress or decode the database archive.
-     * Large complete backups can approach the configured archive ceiling and
-     * loading them during a normal WordPress admin request can exhaust memory
-     * before the standalone Recovery controller is created.
+     * Signed references from checked captures use a streaming hash. Older or
+     * repacked archives require row verification before they can be offered.
      *
      * @return array<string,mixed>|null
      */
-    public function restorePackageMetadata(string $backupId, bool $allowRemoteDownload = true, bool $allowLegacyCompleteSidecar = false, string $archivePinOwner = ''): ?array
+    public function restorePackageMetadata(string $backupId, bool $allowRemoteDownload = true, bool $allowLegacyCompleteSidecar = false, string $archivePinOwner = '', array $reference = []): ?array
     {
         if (!$this->archiveReadProtected($backupId, $archivePinOwner)) { return null; }
         $path = $this->existingBackupPath($backupId);
@@ -1346,10 +2198,20 @@ final class DatabaseBackupManager
             }
         }
 
-        if (BackupScope::multisite() && $this->readVerifiedLocalBackup($path, $backupId) === null) {
-            return null;
+        if ($reference !== []) {
+            if (($reference['backup_id'] ?? '') !== $backupId) {
+                return null;
+            }
+            $metadata = $this->verifiedSiteArchive($path, $reference, true);
+            if ($metadata && !$this->readBackupMetadata($path)) {
+                $this->writeBackupMetadata($path, $metadata);
+            }
+        } else {
+            if (BackupScope::multisite() && $this->readVerifiedLocalBackup($path, $backupId) === null) {
+                return null;
+            }
+            $metadata = $this->readBackupMetadata($path);
         }
-        $metadata = $this->readBackupMetadata($path);
         if (!is_array($metadata) || !empty($metadata['pre_change_restore']) || !$this->backupMetadataIsComplete($metadata, strtolower($backupId))) {
             return null;
         }
@@ -1366,7 +2228,7 @@ final class DatabaseBackupManager
             return null;
         }
 
-        $hash = hash_file('sha256', $path);
+        $hash = $reference !== [] ? $metadata['archive_sha256'] : hash_file('sha256', $path);
         if (!is_string($hash) || preg_match('/^[a-f0-9]{64}$/', strtolower($hash)) !== 1) {
             return null;
         }
@@ -1384,7 +2246,6 @@ final class DatabaseBackupManager
     }
 
     /**
-     * @param array<int,string>|null $selectedTables Null restores every table in the backup.
      * @return array<string,mixed>
      */
     public function startRestoreFromBackupPage(string $backupId, int $userId): array
@@ -1392,6 +2253,7 @@ final class DatabaseBackupManager
         if (!RestorePointSettings::fromWordPress()->enabled()) {
             return $this->restore($backupId) + ['automatic_backup_disabled' => true];
         }
+        $download = '';
         try {
             $wasLocal = $this->existingBackupPath($backupId) !== '';
             $backup = $this->backupById($backupId);
@@ -1399,13 +2261,19 @@ final class DatabaseBackupManager
                 throw new \RuntimeException('The database backup was not found or cannot be restored from Backup.');
             }
             if (!empty($backup['restore_intent'])) {
+                $undo = [];
                 try {
-                    return $this->restore($backupId);
+                    $undo = $this->restore($backupId);
                 } finally {
-                    if (!$wasLocal && !empty($backup['restore_intent']['drive_required'])) {
+                    if (!$wasLocal && !empty($backup['restore_intent']['drive_required']) && empty($undo['changed_tables'])) {
                         BackupStorageManager::fromWordPress()->retirePreparedDatabaseRestoreBackup($backup['_path']);
                     }
                 }
+                if (empty($undo['changed_tables'])) {
+                    return $undo;
+                }
+                // The site was used after the restore. Save its current tables first, as for any other restore.
+                $download = !$wasLocal && !empty($backup['restore_intent']['drive_required']) ? $backup['_path'] : '';
             }
             $tables = $this->tablesForRestore((array) ($backup['tables'] ?? []), null);
             if ($tables === [] || $this->truncatedTableNames($tables) !== []) {
@@ -1415,8 +2283,11 @@ final class DatabaseBackupManager
                 throw new \RuntimeException('The database restore preparation has no authorized administrator.');
             }
             $driveRequired = BackupStorageManager::requiredNativeUpdateStorage() !== null;
-            return $this->startRestoreTableBackup($backup, $tables, $userId, $driveRequired);
+            return $this->startRestoreTableBackup($backup, $tables, $userId, $driveRequired, $download !== '');
         } catch (\Throwable $error) {
+            if ($download !== '') {
+                BackupStorageManager::fromWordPress()->retirePreparedDatabaseRestoreBackup($download);
+            }
             return ['ok' => false, 'backup_id' => $backupId, 'message' => $error->getMessage()];
         }
     }
@@ -1427,7 +2298,8 @@ final class DatabaseBackupManager
         $jobType = 'database_restore_apply';
         $recorded = $this->resumableJobs->read($jobType, $backupId);
         if (($recorded['status'] ?? '') === 'completed' && ($recorded['user_id'] ?? null) === $userId) {
-            return ['ok' => true, 'pre_change_backup_id' => $backupId, 'backup_id' => $recorded['source_backup']];
+            return ['ok' => true, 'pre_change_backup_id' => $backupId, 'backup_id' => $recorded['source_backup'],
+                'late_backup' => !empty($recorded['late_backup'])];
         }
         $path = $this->existingBackupPath($backupId);
         if ($path === '' || empty($this->readBackupMetadata($path)['prepare_restore_apply'])) {
@@ -1442,6 +2314,7 @@ final class DatabaseBackupManager
             return $failure;
         }
         $lock = null;
+        $download = '';
         try {
             $saved = $this->backupById($backupId, false);
             $intent = $saved['restore_intent'] ?? [];
@@ -1451,13 +2324,14 @@ final class DatabaseBackupManager
             $lockPath = $this->backupJobDirectory() . '/' . $backupId . '.apply.lock';
             $lock = is_link($lockPath) ? null : @fopen($lockPath, 'c+b');
             if (!is_resource($lock) || !flock($lock, LOCK_EX | LOCK_NB)) {
-                return ['ok' => false, 'status' => 'running', 'backup_id' => $backupId,
+                return ['ok' => false, 'status' => 'running', 'backup_id' => $backupId, 'restore_busy' => true,
                     'message' => 'The prepared database restore is running in another request.'];
             }
             $state = $this->resumableJobs->read($jobType, $backupId);
             $sourceId = (string) ($intent['source'] ?? '');
             if (($state['status'] ?? '') === 'completed') {
-                return ['ok' => true, 'pre_change_backup_id' => $backupId, 'backup_id' => $sourceId];
+                return ['ok' => true, 'pre_change_backup_id' => $backupId, 'backup_id' => $sourceId,
+                    'late_backup' => !empty($state['late_backup'])];
             }
             if (($state['status'] ?? '') === 'failed') {
                 $failure['message'] = (string) ($state['last_error'] ?? $failure['message']);
@@ -1467,6 +2341,8 @@ final class DatabaseBackupManager
             if ($source === null) {
                 return $failure;
             }
+            // Remove only a copy that this undo downloaded. A copy that was already here may be the last one.
+            $download = !empty($intent['source_downloaded']) ? $source['_path'] : '';
             $tables = $this->tablesForRestore((array) ($source['tables'] ?? []), null);
             $saved = $this->verifiedPreChangeDatabaseArchive($backupId, $source, $tables);
             $retry = ($state['phase'] ?? '') === 'applying';
@@ -1489,14 +2365,20 @@ final class DatabaseBackupManager
                         return $failure;
                     }
                     if ($state['phase'] !== 'apply_ready') {
-                        if ($state['phase'] === 'upload' && !$this->resumableJobs->checkpoint($jobType, $backupId, ['phase' => 'probe'])) {
-                            return $failure;
-                        }
-                        $next = $remote->advancePreparedDatabaseRestoreUpload($saved, $state);
-                        if (!$this->resumableJobs->checkpoint($jobType, $backupId, $next)) {
-                            return $failure;
-                        }
-                        $state = array_replace($state, $next);
+                        // The site is closed meanwhile, so take several short steps in each request.
+                        $until = microtime(true) + self::RESTORE_UPLOAD_SECONDS;
+                        do {
+                            if ($state['phase'] === 'upload' && !$this->resumableJobs->checkpoint($jobType, $backupId, ['phase' => 'probe'])) {
+                                return $failure;
+                            }
+                            $retries = (int) ($state['retry_count'] ?? 0);
+                            $next = $remote->advancePreparedDatabaseRestoreUpload($saved, $state);
+                            if (!$this->resumableJobs->checkpoint($jobType, $backupId, $next)) {
+                                return $failure;
+                            }
+                            $state = array_replace($state, $next);
+                            // Leave a pause before Google Drive is asked again after an error.
+                        } while ($state['phase'] !== 'apply_ready' && (int) ($state['retry_count'] ?? 0) <= $retries && microtime(true) < $until);
                         $messages = [
                             'digest' => __('Checking the local database backup before uploading.', 'xerotact-shield-x-security'),
                             'verify_remote' => __('Verifying the uploaded Google Drive database backup.', 'xerotact-shield-x-security'),
@@ -1516,8 +2398,34 @@ final class DatabaseBackupManager
                 }
             }
             $result = $this->restoreWithTableGuard($source, $tables, $saved, $retry);
+            // Edits made while the site was open are never replaced. A repeated step may belong to an old, already applied restore.
+            $closed = !$retry && DatabaseRestoreMaintenance::active($backupId);
+            for ($attempt = 0; $closed && $attempt < 2 && !empty($result['changed_tables']); $attempt++) {
+                // The site was closed, so only plugins loaded by the restore steps wrote here. Save those tables again first.
+                try {
+                    $saved['locked_scope'] = array_replace(
+                        $saved['locked_scope'] ?? $this->archiveRestoreScope($saved, $tables),
+                        $this->captureLateRestoreTables($source, $tables, (array) $result['changed_tables'])
+                    );
+                    if (!DatabaseRestoreMaintenance::active($backupId)) {
+                        // This copy may already contain a visitor's edit. Refuse, and keep that edit live.
+                        break;
+                    }
+                } catch (\Throwable $error) {
+                    break;
+                }
+                // Record it first: a lost response must not lose this notice.
+                $this->resumableJobs->checkpoint($jobType, $backupId, ['late_backup' => true]);
+                $result = $this->restoreWithTableGuard($source, $tables, $saved, false);
+                $result['late_backup'] = true;
+            }
+            if (!empty($state['late_backup'])) {
+                $result['late_backup'] = true;
+            }
             if (!empty($result['ok'])) {
                 if ($this->resumableJobs->complete($jobType, $backupId) && $driveRequired) {
+                    // Release our reader before requesting exclusive retirement. Keep the apply lock.
+                    fclose($archiveLock);
                     BackupStorageManager::fromWordPress()->retirePreparedDatabaseRestoreBackup($path);
                 }
             } else {
@@ -1526,6 +2434,12 @@ final class DatabaseBackupManager
                     $this->resumableJobs->fail($jobType, $backupId, (string) ($result['message'] ?? $failure['message']));
                 }
             }
+            if ($download !== '' && empty($result['commit_uncertain'])) {
+                if (is_resource($archiveLock)) {
+                    fclose($archiveLock);
+                }
+                BackupStorageManager::fromWordPress()->retirePreparedDatabaseRestoreBackup($download);
+            }
             $result['pre_change_backup_id'] = $backupId;
             return $result;
         } catch (\Throwable $error) {
@@ -1533,13 +2447,21 @@ final class DatabaseBackupManager
             if ($state !== null && ($state['phase'] ?? '') !== 'applying' && ($state['user_id'] ?? null) === $userId) {
                 $this->resumableJobs->fail($jobType, $backupId, 'The required database backup could not be uploaded or verified. The restore did not start.');
                 $failure['message'] = 'The required database backup could not be uploaded or verified. The restore did not start.';
+                if ($download !== '') {
+                    if (is_resource($archiveLock)) {
+                        fclose($archiveLock);
+                    }
+                    BackupStorageManager::fromWordPress()->retirePreparedDatabaseRestoreBackup($download);
+                }
             }
             return $failure;
         } finally {
             if (is_resource($lock)) {
                 fclose($lock);
             }
-            fclose($archiveLock);
+            if (is_resource($archiveLock)) {
+                fclose($archiveLock);
+            }
         }
     }
 
@@ -1648,6 +2570,12 @@ final class DatabaseBackupManager
         }
 
         $tables = $this->tablesForRestore((array) ($backup['tables'] ?? []), $selectedTables);
+        if ($selectedTables !== null && $tables === []) {
+            return [
+                'ok' => false, 'backup_id' => $backupId, 'skipped' => true,
+                'message' => 'Select one or more tables available in this backup. No tables were changed.',
+            ];
+        }
         $expected = null;
         try {
             if (!empty($backup['restore_intent'])) {
@@ -1666,7 +2594,7 @@ final class DatabaseBackupManager
     }
 
     /** Capture exactly the existing base tables that a verified restore would replace. */
-    private function startRestoreTableBackup(array $backup, array $tables, int $userId, bool $driveRequired): array
+    private function startRestoreTableBackup(array $backup, array $tables, int $userId, bool $driveRequired, bool $sourceDownloaded = false): array
     {
         $names = array_column($tables, 'name');
         if (count($names) !== count(array_unique($names)) || $names !== $this->selectedTables($names, $this->discoverTables())) {
@@ -1679,12 +2607,49 @@ final class DatabaseBackupManager
             'source_signature' => (string) ($backup['signature']['value'] ?? ''),
             'authorized_user' => $userId,
             'drive_required' => $driveRequired,
+            'source_downloaded' => $sourceDownloaded,
             'tables' => $this->archiveRestoreScope($backup, $tables),
         ];
         if ($intent['source'] === '' || $intent['source_signature'] === '') {
             throw new \RuntimeException('The intended database restore archive could not be verified.');
         }
-        return $this->startProgressiveBackup($names, 0, false, true, '', $intent);
+        $started = $this->startProgressiveBackup($names, 0, false, true, '', $intent);
+        if (($started['status'] ?? '') === 'running') {
+            // Without the marker, the exact table check before the restore still refuses any change.
+            DatabaseRestoreMaintenance::begin((string) $started['backup_id']);
+        }
+        return $started;
+    }
+
+    /**
+     * Keep the late rows in their own local safety copy. The next locked check proves that this copy is exact.
+     *
+     * @param array<int,string> $changed
+     * @return array<string,array<string,mixed>>
+     */
+    private function captureLateRestoreTables(array $source, array $tables, array $changed): array
+    {
+        $tables = array_values(array_filter($tables, static function (array $table) use ($changed): bool {
+            return in_array($table['name'], $changed, true);
+        }));
+        $state = $this->startProgressiveBackup(array_column($tables, 'name'), 0, false, true, '', [
+            'version' => 1,
+            'source' => (string) $source['backup_id'],
+            'source_signature' => (string) ($source['signature']['value'] ?? ''),
+            'authorized_user' => 0,
+            'drive_required' => false,
+            'tables' => $this->archiveRestoreScope($source, $tables),
+        ]);
+        $id = (string) ($state['backup_id'] ?? '');
+        $until = microtime(true) + self::LATE_COPY_SECONDS;
+        while (($state['status'] ?? '') === 'running' && microtime(true) < $until) {
+            $state = $this->runProgressiveBackupBatch($id);
+        }
+        if (($state['status'] ?? '') !== 'completed') {
+            throw new \RuntimeException('The changed database tables could not be saved.');
+        }
+
+        return $this->archiveRestoreScope($this->verifiedPreChangeDatabaseArchive($id, $source, $tables), $tables);
     }
 
     private function verifiedPreChangeDatabaseArchive(string $id, array $source, array $tables): array
@@ -1724,25 +2689,49 @@ final class DatabaseBackupManager
         foreach ($tables as $table) {
             $name = (string) $table['name'];
             $row = $this->wpdb->get_row($this->wpdb->prepare('SHOW TABLE STATUS WHERE Name = %s', $name), ARRAY_A);
-            if (!is_array($row) || strcasecmp((string) ($row['Engine'] ?? ''), 'InnoDB') !== 0
-                || $this->tablePrimaryKeyColumns($name) === []) {
-                throw new \RuntimeException('A protected restore requires existing InnoDB tables with primary keys.');
+            if (!is_array($row) || strcasecmp((string) ($row['Engine'] ?? ''), 'InnoDB') !== 0) {
+                /* translators: %s: database table name. */
+                $error = $this->restoreTableError(__('Table %s is missing or does not use InnoDB, so a failed restore could not be undone. No tables were changed.', 'xerotact-shield-x-security'), $name);
+                throw $error;
             }
             $triggers = $this->wpdb->get_var($this->wpdb->prepare(
                 'SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = %s',
                 $name
             ));
             if ((string) $triggers !== '0') {
-                throw new \RuntimeException('A selected restore table can trigger changes outside the database backup scope.');
+                /* translators: %s: database table name. */
+                $error = $this->restoreTableError(__('Table %s has a database trigger that can change other tables. No tables were changed.', 'xerotact-shield-x-security'), $name);
+                throw $error;
             }
             $schema = static function (string $sql): string {
                 return (string) preg_replace('/\sAUTO_INCREMENT=\d+\b/i', '', $sql);
             };
             $current = $this->createSql($name);
             if ($current === '' || $schema($current) !== $schema((string) ($table['create_sql'] ?? ''))) {
-                throw new \RuntimeException('A database table schema differs from the restore archive.');
+                /* translators: %s: database table name. */
+                $error = $this->restoreTableError(__('The structure of table %s is different from the backup. No tables were changed.', 'xerotact-shield-x-security'), $name);
+                throw $error;
             }
         }
+    }
+
+    private function restoreTableError(string $message, string $table): \RuntimeException
+    {
+        return new \RuntimeException(sprintf($message, $table), self::RESTORE_TABLE_REFUSED);
+    }
+
+    /** @return array<string,mixed> Rows without a primary key have no fixed order, so their digest must not depend on it. */
+    private static function startRestoreDigest(string $createSql): array
+    {
+        return preg_match('/^\s*PRIMARY KEY\b/mi', $createSql) === 1
+            ? ['hash' => hash_init('sha256')]
+            : ['sums' => array_fill(0, 16, 0)];
+    }
+
+    /** @param array<string,mixed> $digest */
+    private static function finishRestoreDigest(array $digest): string
+    {
+        return isset($digest['hash']) ? hash_final($digest['hash']) : hash('sha256', implode(':', $digest['sums']));
     }
 
     private function restoreWithTableGuard(array $backup, array $tables, array $expected, bool $retry = false): array
@@ -1776,6 +2765,7 @@ final class DatabaseBackupManager
                 return $failure;
             }
             $connection->prefix = $this->wpdb->prefix;
+            $connection->base_prefix = $this->wpdb->base_prefix;
             $connection->options = $this->wpdb->options;
             $worker = clone $this;
             $worker->wpdb = $connection;
@@ -1807,7 +2797,7 @@ final class DatabaseBackupManager
         try {
             $scope = [];
             foreach ($tables as $table) {
-                $digest = hash_init('sha256');
+                $digest = self::startRestoreDigest((string) ($table['create_sql'] ?? ''));
                 $total = 0;
                 $pages = (array) ($table['pages'] ?? []);
                 if ($pages !== [] && $zip !== null) {
@@ -1822,7 +2812,7 @@ final class DatabaseBackupManager
                 if ($total !== (int) ($table['rows_exported'] ?? -1)) {
                     throw new \RuntimeException('An intended database restore table has an invalid row count.');
                 }
-                $scope[$table['name']] = ['rows' => $total, 'sha256' => hash_final($digest), 'create_sql' => (string) ($table['create_sql'] ?? '')];
+                $scope[$table['name']] = ['rows' => $total, 'sha256' => self::finishRestoreDigest($digest), 'create_sql' => (string) ($table['create_sql'] ?? '')];
             }
             return $scope;
         } finally {
@@ -1839,14 +2829,16 @@ final class DatabaseBackupManager
             throw new \RuntimeException('The database restore table scope changed.');
         }
         $schemas = [];
+        $this->changedRestoreTables = [];
         foreach ($scope as $name => $table) {
-            $digest = hash_init('sha256');
+            $digest = self::startRestoreDigest((string) $table['create_sql']);
             $expectedCount = (int) $table['rows'];
             $cursorColumn = $this->tableNumericPrimaryKeyColumn($name);
             $cursor = '';
             $offset = 0;
+            $pageSize = self::PROGRESSIVE_PAGE_MIN_ROWS;
             do {
-                $limit = min(self::PROGRESSIVE_PAGE_MIN_ROWS, $expectedCount - $offset + 1);
+                $limit = min($pageSize, $expectedCount - $offset + 1);
                 $query = $cursorColumn !== '' && $cursor !== ''
                     ? $this->prepareTableRowsKeysetQuery($name, $cursorColumn, $cursor, $limit)
                     : $this->prepareTableRowsQuery($name, $limit, $offset);
@@ -1858,12 +2850,21 @@ final class DatabaseBackupManager
                 $offset += $count;
                 if ($count > 0 && $cursorColumn !== '') {
                     $cursor = (string) ($rows[$count - 1][$cursorColumn] ?? '');
+                } elseif ($cursorColumn === '') {
+                    // Every page skips all earlier rows again, so read small rows in few pages.
+                    $bytes = $this->progressiveRowsJsonBytes($rows);
+                    $pageSize = $bytes > 0 && $bytes < 1048576 ? self::PROGRESSIVE_PAGE_MAX_ROWS : self::PROGRESSIVE_PAGE_MIN_ROWS;
                 }
             } while ($count === $limit && $offset <= $expectedCount);
-            if ($offset !== $expectedCount || !hash_equals((string) $table['sha256'], hash_final($digest))) {
-                throw new \RuntimeException('A database restore table changed after its backup.');
+            if ($offset !== $expectedCount || !hash_equals((string) $table['sha256'], self::finishRestoreDigest($digest))) {
+                $this->changedRestoreTables[] = (string) $name;
             }
             $schemas[] = ['name' => $name, 'create_sql' => $table['create_sql']];
+        }
+        if ($this->changedRestoreTables !== []) {
+            /* translators: %s: database table names. */
+            $error = $this->restoreTableError(__('These tables changed after the safety copy was made: %s. No restore was applied. Try again when the site is quieter.', 'xerotact-shield-x-security'), implode(', ', array_slice($this->changedRestoreTables, 0, 5)));
+            throw $error;
         }
         $this->assertScopedRestoreTables($schemas);
     }
@@ -1884,8 +2885,8 @@ final class DatabaseBackupManager
         return true;
     }
 
-    /** @param resource|\HashContext $digest */
-    private function updateRestoreRowDigest($digest, array $rows): int
+    /** @param array<string,mixed> $digest */
+    private function updateRestoreRowDigest(array &$digest, array $rows): int
     {
         foreach ($rows as $row) {
             if (!is_array($row)) {
@@ -1894,7 +2895,14 @@ final class DatabaseBackupManager
             $row = $this->decodeDatabaseRow($row);
             ksort($row, SORT_STRING);
             $bytes = serialize($row);
-            hash_update($digest, strlen($bytes) . ':' . $bytes);
+            if (isset($digest['hash'])) {
+                hash_update($digest['hash'], strlen($bytes) . ':' . $bytes);
+                continue;
+            }
+            // Adding the row hashes counts repeated rows and gives the same total in every order.
+            foreach (array_values((array) unpack('n16', hash('sha256', $bytes, true))) as $index => $part) {
+                $digest['sums'][$index] = ($digest['sums'][$index] + $part) % 65536;
+            }
         }
         return count($rows);
     }
@@ -1921,8 +2929,335 @@ final class DatabaseBackupManager
             }
 
             $tablesToRestore[] = $table;
+            unset($selectedMap[$name]);
         }
-        return $tablesToRestore;
+        // A stale selection must never become a smaller destructive restore.
+        return empty($selectedMap) ? $tablesToRestore : [];
+    }
+
+    /** Verify page bytes and row totals before any DDL or table clear, one page at a time. */
+    private function archiveRowsValid(array $backup, array $tables, ?\ZipArchive $zip): bool
+    {
+        try {
+            foreach ($tables as $table) {
+                $rows = 0;
+                $required = $this->invisibleArchiveFields((string) ($table['create_sql'] ?? ''));
+                if ($zip !== null && !empty($table['pages'])) {
+                    foreach ($table['pages'] as $page) {
+                        $batch = $this->readRestorePage($backup, $zip, $page);
+                        $this->requireInvisibleFields($batch, $required);
+                        $rows += count($batch);
+                        unset($batch);
+                    }
+                } elseif (isset($table['rows']) && is_array($table['rows'])) {
+                    $this->requireInvisibleFields($table['rows'], $required);
+                    $rows = count($table['rows']);
+                } elseif ($zip === null || ($table['pages'] ?? null) !== []) {
+                    return false;
+                }
+                if ($rows !== (int) ($table['rows_exported'] ?? -1)) {
+                    return false;
+                }
+            }
+        } catch (\Throwable $error) {
+            return false;
+        }
+        return true;
+    }
+
+    /** @return array<int,array<string,mixed>> Every foreign key column that touches this database. */
+    private function relationshipRows(): array
+    {
+        $sql = 'SELECT TABLE_SCHEMA = DATABASE() AS child_local, TABLE_NAME AS child_name,'
+            . ' REFERENCED_TABLE_SCHEMA = DATABASE() AS parent_local, REFERENCED_TABLE_NAME AS parent_name,'
+            . ' CONSTRAINT_NAME AS fk_name, COLUMN_NAME AS child_column, REFERENCED_COLUMN_NAME AS parent_column'
+            . ' FROM information_schema.KEY_COLUMN_USAGE WHERE REFERENCED_TABLE_NAME IS NOT NULL'
+            . ' AND (TABLE_SCHEMA = DATABASE() OR REFERENCED_TABLE_SCHEMA = DATABASE())'
+            . ' ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION';
+        $rows = $this->wpdb->get_results($sql, ARRAY_A);
+        if (!is_array($rows) || !empty($this->wpdb->last_error)) {
+            throw new \RuntimeException('Could not verify table relationships.');
+        }
+        if (BackupScope::multisite()) {
+            foreach (['child', 'parent'] as $side) {
+                $names = BackupScope::configuredNames($this->wpdb, array_map('strval', array_column($rows, $side . '_name')));
+                foreach ($names as $index => $name) {
+                    $rows[$index][$side . '_name'] = $name;
+                }
+            }
+        }
+
+        return $rows;
+    }
+
+    /** @param array<string,mixed> $row @param array<string,bool> $scope @return string inside, live, crossing or outside. */
+    private function relationshipKind(array $row, array $scope): string
+    {
+        $insideChild = !empty($row['child_local']) && isset($scope[(string) ($row['child_name'] ?? '')]);
+        $insideParent = !empty($row['parent_local']) && isset($scope[(string) ($row['parent_name'] ?? '')]);
+        if ($insideChild && $insideParent) {
+            return 'inside';
+        }
+        // A site backup never contains tables of the network or of another site. Check such rows against the live parent.
+        // A leftover recovery copy is no such table.
+        if ($insideChild && !empty($row['parent_local']) && BackupScope::multisite()
+            && preg_match('/_sxr[psolf]_[a-f0-9]{10}$/D', (string) ($row['parent_name'] ?? '')) !== 1
+            && !BackupScope::allowsTables($this->wpdb, [(string) ($row['parent_name'] ?? '')])) {
+            return 'live';
+        }
+
+        return $insideChild || $insideParent ? 'crossing' : 'outside';
+    }
+
+    /** Group all columns of each composite constraint in their server-defined order. */
+    private function foreignKeys(array $names, bool $strict = true): array
+    {
+        $scope = array_fill_keys($names, true);
+        $rows = $this->relationshipRows();
+        $keys = [];
+        foreach ($rows as $row) {
+            $child = (string) ($row['child_name'] ?? '');
+            $parent = (string) ($row['parent_name'] ?? '');
+            $key = $child . ':' . (string) ($row['fk_name'] ?? '');
+            $kind = $this->relationshipKind($row, $scope);
+            if ($kind === 'live' && $strict) {
+                $keys[$key]['live_parent'] = true;
+            } elseif ($kind !== 'inside') {
+                if ($strict && $kind === 'crossing') {
+                    $selected = !empty($row['child_local']) && isset($scope[$child]) ? $child : $parent;
+                    // phpcs:disable WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The caller escapes messages when displaying them.
+                    throw new \RuntimeException(sprintf(
+                        /* translators: 1: selected database table, 2: database table outside the selection. */
+                        __('Table %1$s is linked to table %2$s by a foreign key, but %2$s is not selected. Select both tables, or leave %1$s out and restore the other tables.', 'xerotact-shield-x-security'),
+                        $selected,
+                        $selected === $child ? $parent : $child
+                    ));
+                    // phpcs:enable WordPress.Security.EscapeOutput.ExceptionNotEscaped
+                }
+                continue;
+            }
+            $keys[$key]['child'] = $child;
+            $keys[$key]['parent'] = $parent;
+            $keys[$key]['columns'][$row['child_column']] = $row['parent_column'];
+        }
+        return $keys;
+    }
+
+    /** MySQL does not revisit rows inserted with FOREIGN_KEY_CHECKS disabled. */
+    private function verifyRelationships(array $keys): void
+    {
+        foreach ($keys as $key) {
+            $join = [];
+            $required = [];
+            foreach ($key['columns'] as $column => $reference) {
+                $field = 'c.' . $this->quoteIdentifier((string) $column);
+                $join[] = $field . ' = p.' . $this->quoteIdentifier($reference);
+                $required[] = $field . ' IS NOT NULL';
+            }
+            $sql = 'SELECT 1 FROM ' . $this->quoteIdentifier($key['child']) . ' c WHERE '
+                . implode(' AND ', $required) . ' AND NOT EXISTS (SELECT 1 FROM '
+                . $this->quoteIdentifier($key['parent']) . ' p WHERE ' . implode(' AND ', $join) . ') LIMIT 1';
+            $rows = $this->wpdb->get_results($sql, ARRAY_A);
+            if ($rows !== [] || !empty($this->wpdb->last_error)) {
+                throw new \RuntimeException('The backup has missing or unverifiable related rows. Create a new consistent backup.');
+            }
+        }
+    }
+
+    /**
+     * Validate the captured values, never a fresh read of the source rows.
+     * Only FK columns are copied. Separate session-local tables also support
+     * self-references, composite keys and the original MySQL collations.
+     */
+    private function verifyCapturedKeys(array $backup, array $keys): void
+    {
+        $tables = array_column($backup['tables'], null, 'name');
+        $zip = null;
+        if (($backup['format'] ?? '') === 'shieldx-db-json-v2') {
+            $zip = new \ZipArchive();
+            if ($zip->open($backup['_path'], \ZipArchive::CHECKCONS) !== true) {
+                throw new \RuntimeException('Could not open the completed database backup.');
+            }
+        }
+        try {
+            foreach ($keys as $key) {
+                $temporary = [];
+                try {
+                    foreach (empty($key['live_parent']) ? ['parent', 'child'] : ['child'] as $side) {
+                        $name = $key[$side];
+                        $table = $tables[$name];
+                        $columns = $side === 'child' ? array_keys($key['columns']) : array_values($key['columns']);
+                        $projection = implode(', ', array_map([$this, 'quoteIdentifier'], $columns));
+                        $scratch = 'sx_check_' . bin2hex(random_bytes(12));
+                        $sql = 'CREATE TEMPORARY TABLE ' . $this->quoteIdentifier($scratch)
+                            . ($side === 'parent' ? ' (INDEX (' . $projection . '))' : '')
+                            . ' ENGINE=InnoDB AS SELECT ' . $projection . ' FROM ' . $this->quoteIdentifier($name) . ' WHERE 0';
+                        if ($this->wpdb->query($sql) === false) {
+                            throw new \RuntimeException('Could not create a temporary table to verify related backup rows.');
+                        }
+                        $temporary[] = $scratch;
+                        $key[$side] = $scratch;
+                        $count = 0;
+                        $mask = array_fill_keys($columns, true);
+                        $bits = [];
+                        foreach ($this->columnMetadata($name) as $column) {
+                            if (self::isBitColumn($column)) {
+                                $bits[(string) $column['Field']] = true;
+                            }
+                        }
+                        foreach ($this->archiveBatches($backup, $table, $zip) as $batch) {
+                            $values = [];
+                            foreach ($batch as $row) {
+                                $tuple = array_intersect_key($this->decodeDatabaseRow($row), $mask);
+                                if (count($tuple) !== count($columns)) {
+                                    throw new \RuntimeException('A required key column is missing.');
+                                }
+                                $values[] = $tuple;
+                            }
+                            $count += $this->insertRestoreRows($scratch, $columns, $values, $bits);
+                        }
+                        if ($count !== (int) ($table['rows_exported'] ?? -1)) {
+                            throw new \RuntimeException('Backup key verification was incomplete.');
+                        }
+                    }
+                    $this->verifyRelationships([$key]);
+                } finally {
+                    foreach ($temporary as $scratch) {
+                        $this->wpdb->query('DROP TEMPORARY TABLE IF EXISTS ' . $this->quoteIdentifier($scratch));
+                    }
+                }
+            }
+        } finally {
+            if ($zip !== null) {
+                $zip->close();
+            }
+        }
+    }
+
+    private function archiveBatches(array $backup, array $table, ?\ZipArchive $zip): \Generator
+    {
+        if ($zip !== null && !empty($table['pages'])) {
+            foreach ($table['pages'] as $page) {
+                yield $this->readRestorePage($backup, $zip, $page);
+            }
+            return;
+        }
+        $rows = $table['rows'] ?? [];
+        for ($offset = 0; $offset < count($rows); $offset += 500) {
+            yield array_slice($rows, $offset, 500);
+        }
+    }
+
+    /** A resumed job may contain pages written by an older exporter. */
+    private function checkInvisiblePages(array $payload): void
+    {
+        foreach ($payload['tables'] as $index => $table) {
+            $required = $this->invisibleArchiveFields((string) ($table['create_sql'] ?? ''));
+            if (!$required) {
+                continue;
+            }
+            $id = (string) $payload['backup_id'];
+            foreach ($this->progressiveBackupPagePaths($id, (int) $index) as $path) {
+                $raw = file_get_contents($path);
+                if (!empty($payload['restore_intent'])) {
+                    $raw = $this->revealRestoreArchivePart((string) $raw, $id, FileStorage::logicalFilename($path));
+                }
+                $rows = \ShieldX\Support\Json::decodeArrayRaw($raw, 0);
+                $this->requireInvisibleFields($rows, $required);
+            }
+        }
+    }
+
+    private function captureConsistent(string $path, string $id, array $names): bool
+    {
+        try {
+            $keys = $this->foreignKeys($names, false);
+            if ($keys) {
+                $backup = $this->readVerifiedLocalBackup($path, $id);
+                if (!$backup) {
+                    return false;
+                }
+                $this->verifyCapturedKeys($backup, $keys);
+            }
+            return true;
+        } catch (\Throwable $error) {
+            return false;
+        }
+    }
+
+    private function lockRestoreDependencies(array $tables): array
+    {
+        // Acquire transaction-scoped metadata locks before the final dependency
+        // check so ALTER TABLE or CREATE TRIGGER cannot race the first DELETE.
+        foreach ($tables as $table) {
+            $sql = $this->prepareIdentifierSql('SELECT 1 FROM %i LIMIT 0', (string) $table['name']);
+            if ($sql === '' || !is_array($this->wpdb->get_results($sql, ARRAY_A)) || !empty($this->wpdb->last_error)) {
+                throw new \RuntimeException('Could not lock the selected table definitions.');
+            }
+        }
+        return $this->restoreDependencies($tables);
+    }
+
+    private function restoreDependencies(array $tables): array
+    {
+        $names = array_column($tables, 'name');
+        $rows = $this->wpdb->get_results(
+            'SELECT EVENT_OBJECT_TABLE AS trigger_table FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()',
+            ARRAY_A
+        );
+        if (!is_array($rows) || !empty($this->wpdb->last_error)) {
+            throw new \RuntimeException('Could not verify table triggers.');
+        }
+        if (array_intersect($names, array_column($rows, 'trigger_table'))) {
+            throw new \RuntimeException('The selection includes a table with triggers. Use a restore method that preserves trigger behavior.');
+        }
+        return $this->foreignKeys($names);
+    }
+
+    /** A failed transaction must be able to undo every table clear. */
+    private function restoreTablesTransactional(array $tables, bool $allowMissing): bool
+    {
+        foreach ($tables as $table) {
+            $name = (string) ($table['name'] ?? '');
+            $row = $this->wpdb->get_row($this->wpdb->prepare('SHOW TABLE STATUS WHERE Name = %s', $name), ARRAY_A);
+            if ($allowMissing && !$row && empty($this->wpdb->last_error)
+                && preg_match('/\bENGINE\s*=\s*InnoDB\b/i', (string) ($table['create_sql'] ?? ''))) {
+                continue;
+            }
+            if (strcasecmp((string) ($row['Engine'] ?? ''), 'InnoDB') !== 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Used by the manual restore preflight while the archive is pinned. */
+    public function manualRestoreDatabaseReady(array $backup): bool
+    {
+        $tables = (array) ($backup['tables'] ?? []);
+        if (!$tables || !$this->restoreTablesTransactional($tables, true)) {
+            return false;
+        }
+        try {
+            $keys = $this->restoreDependencies($tables);
+            if ($keys) {
+                $this->verifyCapturedKeys($backup, $keys);
+            }
+        } catch (\Throwable $error) {
+            return false;
+        }
+        if (($backup['format'] ?? '') !== 'shieldx-db-json-v2') {
+            return $this->archiveRowsValid($backup, $tables, null);
+        }
+        $zip = new \ZipArchive();
+        if ($zip->open((string) ($backup['_path'] ?? ''), \ZipArchive::CHECKCONS) !== true) {
+            return false;
+        }
+        try {
+            return $this->archiveRowsValid($backup, $tables, $zip);
+        } finally {
+            $zip->close();
+        }
     }
 
     /** @param array<string,mixed> $backup @param array<int,array<string,mixed>> $tablesToRestore @return array<string,mixed> */
@@ -1948,8 +3283,20 @@ final class DatabaseBackupManager
                 'truncated_tables' => $truncatedTables,
             ];
         }
+        try {
+            $this->restoreDependencies($tablesToRestore);
+        } catch (\RuntimeException $error) {
+            return ['ok' => false, 'backup_id' => $backupId, 'message' => $error->getMessage()];
+        }
+        if (!$this->restoreTablesTransactional($tablesToRestore, true)) {
+            return ['ok' => false, 'backup_id' => $backupId,
+                'message' => __('Restore requires InnoDB tables so a failed operation can be rolled back. No data was changed.', 'xerotact-shield-x-security')];
+        }
         if ((string) ($backup['format'] ?? '') === 'shieldx-db-json-v2') {
             return $this->restorePartBasedBackup($backup, $tablesToRestore, $expected);
+        }
+        if (!$this->archiveRowsValid($backup, $tablesToRestore, null)) {
+            return ['ok' => false, 'backup_id' => $backupId, 'message' => 'Database backup row verification failed before restore.'];
         }
 
         if (defined('SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS') && SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS === true) {
@@ -1993,16 +3340,19 @@ final class DatabaseBackupManager
         $committing = false;
 
         try {
+            $this->allowZeroIds();
             if ($expected !== null) {
                 if (!$this->needsGuardedRestore($expected, $tablesToRestore)) {
                     $committing = true;
                     $this->commitTransaction($sessionId);
+                    $this->flushObjectCache();
                     return ['ok' => true, 'message' => 'The prepared database restore is already applied.', 'backup_id' => $backupId];
                 }
                 $verifiedBefore = true;
             }
+            $keys = $this->lockRestoreDependencies($tablesToRestore);
             $foreignKeyChecksDisabled = $this->setForeignKeyChecks(false);
-            if ($expected !== null && !$foreignKeyChecksDisabled) {
+            if (!$foreignKeyChecksDisabled) {
                 throw new \RuntimeException('The restore session could not disable foreign-key cascades.');
             }
             foreach ($tablesToRestore as $table) {
@@ -2019,11 +3369,14 @@ final class DatabaseBackupManager
                 $restored++;
             }
 
+            $this->verifyRelationships($keys);
             if ($expected !== null) {
                 $this->verifyLockedRestoreTables($expected['after'], $tablesToRestore);
             }
             if ($foreignKeyChecksDisabled) {
-                $this->setForeignKeyChecks(true);
+                if (!$this->setForeignKeyChecks(true)) {
+                    throw new \RuntimeException('Could not restore foreign-key checks.');
+                }
                 $foreignKeyChecksDisabled = false;
             }
 
@@ -2035,8 +3388,11 @@ final class DatabaseBackupManager
             }
             $this->rollbackTransaction($transactionStarted);
 
-            return $this->restoreTransactionFailure($backupId, $verifiedBefore, $committing);
+            return $this->restoreTransactionFailure($backupId, $verifiedBefore, $committing, $error);
+        } finally {
+            $this->restoreSqlMode();
         }
+        $this->flushObjectCache();
 
         return [
             'ok' => true,
@@ -2054,7 +3410,8 @@ final class DatabaseBackupManager
      * the export worker and released before the next page is read.
      *
      * @param array<string,mixed> $backup
-     * @param array<int,string>|null $selectedTables
+     * @param array<int,array<string,mixed>> $tablesToRestore
+     * @param array<string,mixed>|null $expected
      * @return array<string,mixed>
      */
     private function restorePartBasedBackup(array $backup, array $tablesToRestore, ?array $expected = null): array
@@ -2097,6 +3454,11 @@ final class DatabaseBackupManager
                 ];
             }
         }
+        if (!$this->archiveRowsValid($backup, $tablesToRestore, $zip)) {
+            $zip->close();
+            return ['ok' => false, 'backup_id' => $backupId,
+                'message' => __('Database backup page verification failed. No tables were changed.', 'xerotact-shield-x-security')];
+        }
         try {
             if ($expected === null) {
                 $this->createMissingRestoreTables($tablesToRestore);
@@ -2126,17 +3488,20 @@ final class DatabaseBackupManager
         $verifiedBefore = $expected === null;
         $committing = false;
         try {
+            $this->allowZeroIds();
             if ($expected !== null) {
                 if (!$this->needsGuardedRestore($expected, $tablesToRestore)) {
                     $committing = true;
                     $this->commitTransaction($sessionId);
+                    $this->flushObjectCache();
                     $zip->close();
                     return ['ok' => true, 'message' => 'The prepared database restore is already applied.', 'backup_id' => $backupId];
                 }
                 $verifiedBefore = true;
             }
+            $keys = $this->lockRestoreDependencies($tablesToRestore);
             $foreignKeyChecksDisabled = $this->setForeignKeyChecks(false);
-            if ($expected !== null && !$foreignKeyChecksDisabled) {
+            if (!$foreignKeyChecksDisabled) {
                 throw new \RuntimeException('The restore session could not disable foreign-key cascades.');
             }
             foreach ($tablesToRestore as $table) {
@@ -2168,11 +3533,14 @@ final class DatabaseBackupManager
                 $restored++;
             }
 
+            $this->verifyRelationships($keys);
             if ($expected !== null) {
                 $this->verifyLockedRestoreTables($expected['after'], $tablesToRestore);
             }
             if ($foreignKeyChecksDisabled) {
-                $this->setForeignKeyChecks(true);
+                if (!$this->setForeignKeyChecks(true)) {
+                    throw new \RuntimeException('Could not restore foreign-key checks.');
+                }
                 $foreignKeyChecksDisabled = false;
             }
             $committing = true;
@@ -2185,8 +3553,11 @@ final class DatabaseBackupManager
             $this->rollbackTransaction($transactionStarted);
             $zip->close();
 
-            return $this->restoreTransactionFailure($backupId, $verifiedBefore, $committing);
+            return $this->restoreTransactionFailure($backupId, $verifiedBefore, $committing, $error);
+        } finally {
+            $this->restoreSqlMode();
         }
+        $this->flushObjectCache();
 
         return [
             'ok' => true,
@@ -2198,15 +3569,55 @@ final class DatabaseBackupManager
         ];
     }
 
-    private function restoreTransactionFailure(string $backupId, bool $verifiedBefore, bool $committing): array
+    private function restoreTransactionFailure(string $backupId, bool $verifiedBefore, bool $committing, \Throwable $error): array
     {
         $message = 'Database backup restore failed. Data changes were rolled back when supported; storage engines without transactional rollback may require manual review.';
         if ($committing) {
+            // The commit may have reached the database, so cached rows can no longer be trusted.
+            $this->flushObjectCache();
             $message = 'The database did not confirm the restore transaction. Check the restored tables before retrying.';
         } elseif (!$verifiedBefore) {
-            $message = 'A protected database table changed after the backup or could not be verified. No restore was applied.';
+            $message = $error->getCode() === self::RESTORE_TABLE_REFUSED ? $error->getMessage()
+                : 'A protected database table changed after the backup or could not be verified. No restore was applied.';
         }
-        return ['ok' => false, 'commit_uncertain' => $committing, 'message' => $message, 'backup_id' => $backupId];
+        $changed = !$committing && !$verifiedBefore ? $this->changedRestoreTables : [];
+        return ['ok' => false, 'changed_tables' => $changed, 'commit_uncertain' => $committing, 'message' => $message, 'backup_id' => $backupId];
+    }
+
+    /** Keep a stored ID of 0. Without this mode MySQL replaces it with the next automatic number. */
+    private function allowZeroIds(): void
+    {
+        if ($this->wpdb->query("SET @shieldx_sql_mode = @@SESSION.sql_mode, SESSION sql_mode = CONCAT_WS(',', NULLIF(@@SESSION.sql_mode, ''), 'NO_AUTO_VALUE_ON_ZERO')") === false) {
+            throw new \RuntimeException('The restore session could not preserve stored ID values.');
+        }
+    }
+
+    private function restoreSqlMode(): void
+    {
+        try {
+            $restored = $this->wpdb->query('SET SESSION sql_mode = COALESCE(@shieldx_sql_mode, @@SESSION.sql_mode)') !== false;
+        } catch (\Throwable $error) {
+            $restored = false;
+        }
+        if (!$restored) {
+            \ShieldX\Support\ErrorLog::write('The database session kept its restore mode. It ends with this request.');
+        }
+    }
+
+    /** Restored rows bypass the WordPress cache API. A cache failure must not undo a committed restore. */
+    private function flushObjectCache(): void
+    {
+        if (!function_exists('wp_cache_flush')) {
+            return;
+        }
+        try {
+            $flushed = wp_cache_flush() !== false;
+        } catch (\Throwable $error) {
+            $flushed = false;
+        }
+        if (!$flushed) {
+            \ShieldX\Support\ErrorLog::write('The object cache could not be cleared after a database restore. Clear it manually.');
+        }
     }
 
     private function beginTransaction(?string &$sessionId): bool
@@ -2271,6 +3682,9 @@ final class DatabaseBackupManager
             if ($this->wpdb->query($this->createTableIfMissingStatement($createSql)) === false) {
                 throw new \RuntimeException('Could not prepare table schema before restore.');
             }
+        }
+        if (!$this->restoreTablesTransactional($tables, false)) {
+            throw new \RuntimeException('Restore tables must support transactional rollback.');
         }
     }
 
@@ -2359,6 +3773,88 @@ final class DatabaseBackupManager
         return $this->storage->baseDir() . '/db-backups';
     }
 
+    /** The local cursor lets the scheduler recover a job after a rejected option write. */
+    public function saveScheduledCheckpoint(array $state): bool
+    {
+        $state['kind'] = 'scheduled_database';
+        $state['job_checksum'] = $this->jobChecksum($state);
+        $json = wp_json_encode($state, JSON_UNESCAPED_SLASHES);
+        $path = $this->storage->sensitiveFile($this->backupJobDirectory() . '/scheduled-progress.json', true);
+        return $path !== '' && $state['job_checksum'] !== '' && is_string($json) && $this->writeBackupJson($path, $json);
+    }
+
+    public function scheduledCheckpoint(): ?array
+    {
+        clearstatcache();
+        $path = $this->storage->sensitiveFile($this->backupJobDirectory() . '/scheduled-progress.json');
+        if ($path === '' || is_link($path)) {
+            return null;
+        }
+        if (!file_exists($path)) {
+            return [];
+        }
+        if (!is_file($path) || !is_readable($path) || filesize($path) > 4096) {
+            return null;
+        }
+        $state = \ShieldX\Support\Json::decodeArray((string) file_get_contents($path), 4096);
+        if (($state['kind'] ?? '') !== 'scheduled_database' || !$this->jobChecksumValid($state)
+            || !is_string($state['backup_id'] ?? null) || $this->backupPath($state['backup_id']) === '') {
+            return null;
+        }
+        unset($state['kind'], $state['job_checksum']);
+        return $state;
+    }
+
+    public function clearScheduledCheckpoint(): bool
+    {
+        $path = $this->storage->sensitiveFile($this->backupJobDirectory() . '/scheduled-progress.json');
+        return $path !== '' && !is_link($path) && (!file_exists($path) || (is_file($path) && $this->deleteFileInsideRoot($path, $this->backupJobDirectory())));
+    }
+
+    private function recoverScheduledArchive(string $id): ?array
+    {
+        $path = $this->existingBackupPath($id);
+        $archive = $path !== '' ? $this->readVerifiedLocalBackup($path, $id) : null;
+        if (!$archive || ($archive['backup_id'] ?? '') !== $id || !empty($archive['setup_restore_id'])
+            || !empty($archive['restore_intent']) || !empty($archive['pre_change_restore'])) {
+            return null;
+        }
+        $state = [
+            'ok' => true, 'status' => 'completed', 'backup_id' => $id, 'path' => $path,
+            'size' => (int) filesize($path), 'tables' => count((array) ($archive['tables'] ?? [])),
+            'rows_exported' => (int) ($archive['rows_exported'] ?? 0),
+            'created_at' => (string) ($archive['created_at'] ?? ''),
+            'row_export_mode' => (string) ($archive['row_export_mode'] ?? ''),
+            'warning_count' => (int) ($archive['warning_count'] ?? 0),
+            'warning_details' => $this->sanitizeWarningDetails((array) ($archive['warning_details'] ?? [])),
+        ];
+        if (!$this->readBackupMetadata($path)) {
+            $this->writeBackupMetadata($path, $state);
+        }
+        return $state;
+    }
+
+    /** Only reuse a completed local archive, never a new dump of the current database. */
+    public function retryScheduledUpload(string $id, string $destination, string $digest = ''): array
+    {
+        $path = $this->existingBackupPath($id);
+        $metadata = $path !== '' ? $this->readBackupMetadata($path) : null;
+        // A pre-upgrade cursor has no capture digest. Authenticate the archive,
+        // even when a complete sidecar survived the interruption.
+        if ($digest === '' || !$metadata) {
+            $local = $this->recoverScheduledArchive($id);
+        } elseif (($metadata['backup_id'] ?? '') === $id && empty($metadata['setup_restore_id'])
+            && empty($metadata['pre_change_restore']) && !empty($metadata['metadata_complete'])) {
+            $local = ['ok' => true, 'path' => $path, 'backup_id' => $id, 'status' => 'completed'] + $metadata;
+        }
+        $local = $local ?? ['status' => 'failed', 'backup_id' => $id,
+            'message' => __('The scheduled database archive is unavailable or failed verification.', 'xerotact-shield-x-security')];
+        if ($digest !== '') {
+            $local['archive_sha256'] = $digest;
+        }
+        return BackupStorageManager::fromWordPress()->deliverScheduled($id, $local, $destination);
+    }
+
     public function backupJobDirectory(): string
     {
         return $this->backupDirectory() . '/jobs';
@@ -2391,6 +3887,7 @@ final class DatabaseBackupManager
 
         $this->ensureDirectory($temporaryDirectory);
         $jsonPath = $this->storage->newSensitiveFile($temporaryDirectory . '/' . $backupId . '.json');
+        $this->checkInvisiblePages($payload);
         $usePartArchive = !empty($payload['restore_intent']) || $this->progressiveBackupNeedsPartArchive($backupId, $job);
         $streamed = $usePartArchive
             ? $this->writeProgressiveBackupPartArchive($jsonPath, $backupId, $job, $path)
@@ -2417,21 +3914,52 @@ final class DatabaseBackupManager
             return $this->publicProgressiveBackupState($job);
         }
 
+        if (!$this->captureConsistent($path, $backupId, array_column($payload['tables'], 'name'))) {
+            $this->removeTemporaryFile($path);
+            $job['status'] = 'failed';
+            $job['message'] = 'Could not verify related backup rows. Retry capture when the site is quiet and check temporary table permissions.';
+            $this->writeBackupJob($backupId, $job);
+            return $this->publicProgressiveBackupState($job);
+        }
+
         $job['status'] = 'completed';
-        $job['message'] = 'Database backup created.';
+        $job['message'] = trim('Database backup created. ' . (string) ($job['scope_notice'] ?? ''));
         $job['path'] = $path;
         $job['size'] = is_file($path) ? (int) filesize($path) : 0;
         $job['warning_count'] = (int) ($streamed['warning_count'] ?? 0);
         $job['warning_details'] = $this->sanitizeWarningDetails((array) ($streamed['warning_details'] ?? []));
         $job['updated_at'] = gmdate('c');
+        $state = $this->publicProgressiveBackupState($job);
+        $state['integrity_checked'] = true;
+        $destination = empty($job['sync_remote']) ? '' : (string) ($job['drive_destination'] ?? ScheduledTransferQueue::UNBOUND);
+        $this->writeBackupMetadata($path, $state + ['manual_destination' => $destination]);
         $this->removeBackupJob($backupId);
-
         $this->resumableJobs->complete('database_backup', $backupId);
 
-        $state = $this->publicProgressiveBackupState($job);
-        $this->writeBackupMetadata($path, $state);
+        if ($destination === '') {
+            return $state;
+        }
+        $state['archive_sha256'] = (string) hash_file('sha256', $path);
+        return self::finishManualDelivery(BackupStorageManager::fromWordPress()->deliverScheduled($backupId, $state, $destination));
+    }
 
-        return !empty($job['sync_remote']) ? BackupStorageManager::fromWordPress()->handleDatabaseBackupCreated($state) : $state;
+    public function retryManualUpload(string $id, string $destination, string $digest): array
+    {
+        return self::finishManualDelivery($this->retryScheduledUpload($id, $destination, $digest));
+    }
+
+    private static function finishManualDelivery(array $result): array
+    {
+        if (($result['remote_status'] ?? '') === 'uploaded') {
+            $result['percent'] = 100;
+            $result['scope_label'] = __('Database backup uploaded to Google Drive.', 'xerotact-shield-x-security');
+        }
+        if (($result['retire_local'] ?? null) instanceof \Closure) {
+            $result['retire_local']();
+            unset($result['retire_local']);
+            $result['local_exists'] = is_file((string) ($result['path'] ?? ''));
+        }
+        return $result;
     }
 
     /**
@@ -2537,6 +4065,7 @@ final class DatabaseBackupManager
                 'pages' => [],
             ];
             $inlineRows = [];
+            $pageOffset = 0;
             foreach ($this->progressiveBackupPagePaths($backupId, (int) $tableIndex) as $pagePath) {
                 $basename = FileStorage::logicalFilename($pagePath);
                 if (preg_match('/^table-[0-9]{6}-page-[0-9]{12}\.json$/', $basename) !== 1 || !is_readable($pagePath)) {
@@ -2556,6 +4085,7 @@ final class DatabaseBackupManager
                 if (!is_array($pageRows)) {
                     throw new \RuntimeException('A progressive database backup page could not be decoded.');
                 }
+                $pageOffset = $this->advanceBackupPage($basename, (int) $tableIndex, $pageOffset, $pageRows);
                 $inlineBytes += $bytes;
                 if ($inlineBytes > self::LEGACY_INLINE_BYTES) {
                     $inlineAllowed = false;
@@ -2582,6 +4112,9 @@ final class DatabaseBackupManager
                         }
                     }
                 }
+            }
+            if ($pageOffset !== $table['rows_exported']) {
+                throw new \RuntimeException('Database backup page count does not match the saved export.');
             }
             if ($inlineAllowed && $inlineRows !== []) {
                 $table['rows'] = $inlineRows;
@@ -2819,16 +4352,15 @@ final class DatabaseBackupManager
                 $writePayload(',"rows":[');
 
                 $firstRow = true;
+                $pageOffset = 0;
                 foreach ($this->progressiveBackupPagePaths($backupId, (int) $tableIndex) as $pagePath) {
                     $raw = file_get_contents($pagePath);
                     $rows = is_string($raw) ? \ShieldX\Support\Json::decodeArrayRaw($raw, 0) : null;
                     if (!is_array($rows)) {
                         throw new \RuntimeException('A progressive database backup row page could not be read.');
                     }
+                    $pageOffset = $this->advanceBackupPage(FileStorage::logicalFilename($pagePath), (int) $tableIndex, $pageOffset, $rows);
                     foreach ($rows as $row) {
-                        if (!is_array($row)) {
-                            continue;
-                        }
                         if (!$firstRow) {
                             $writePayload(',');
                         }
@@ -2838,7 +4370,10 @@ final class DatabaseBackupManager
                 }
 
                 $writePayload(']');
-                $writePayload(',"rows_exported":' . max(0, (int) ($table['rows_exported'] ?? 0)));
+                if ($pageOffset !== (int) ($table['rows_exported'] ?? -1)) {
+                    throw new \RuntimeException('Database backup page count does not match the saved export.');
+                }
+                $writePayload(',"rows_exported":' . $pageOffset);
                 $writePayload(',"truncated":' . (!empty($table['truncated']) ? 'true' : 'false'));
                 $writePayload('}');
             }
@@ -2857,6 +4392,9 @@ final class DatabaseBackupManager
 
             $signature = hash_final($hash);
             $this->writeStreamChunk($handle, ',"signature":{"alg":"hmac-sha256-stream-v1","value":' . $json($signature) . '}}' . "\n");
+            if (!fflush($handle) || ftell($handle) !== (fstat($handle)['size'] ?? null)) {
+                throw new \RuntimeException('Could not verify database backup length.');
+            }
 
             // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod -- Defense-in-depth for the private database backup file.
             chmod($temporary, 0600);
@@ -2894,7 +4432,7 @@ final class DatabaseBackupManager
 
     /**
      * @param array<string,mixed> $job
-     * @return array<string,mixed>
+     * @return int
      */
     private function progressivePageSize(array $job, int $requested): int
     {
@@ -3228,6 +4766,19 @@ final class DatabaseBackupManager
         return array_values($paths);
     }
 
+    private function advanceBackupPage(string $name, int $table, int $offset, array $rows): int
+    {
+        if ($name !== sprintf('table-%06d-page-%012d.json', $table, $offset) || !$rows) {
+            throw new \RuntimeException('Database backup pages are missing or out of order.');
+        }
+        foreach ($rows as $row) {
+            if (!is_array($row)) {
+                throw new \RuntimeException('Database backup contains an invalid row.');
+            }
+        }
+        return $offset + count($rows);
+    }
+
     private function progressiveBackupPagePath(string $backupId, int $tableIndex, int $rowOffset): string
     {
         $directory = $this->progressiveBackupDataDirectory($backupId);
@@ -3253,9 +4804,6 @@ final class DatabaseBackupManager
         return $this->backupJobDirectory() . '/' . $backupId . '-data';
     }
 
-    /**
-     * @return array<string,mixed>
-     */
     public function migrateLegacyCheckpoints(): void
     {
         $directory = $this->backupJobDirectory();
@@ -3316,7 +4864,7 @@ final class DatabaseBackupManager
         }
         // Migrate each active checkpoint on first access. A worker must use only
         // the independently verified database copy when rebuilding the file.
-        if (isset($decoded) && is_array($decoded) && !array_key_exists('job_checksum', $decoded)) {
+        if (isset($original, $decoded) && is_string($original) && is_array($decoded) && !array_key_exists('job_checksum', $decoded)) {
             if (!$this->durableJobs->rebuildUnsignedFile($path, $original, function () use ($backupId, $durable): bool {
                 return $this->writeBackupJob($backupId, $durable);
             })) {
@@ -3385,15 +4933,16 @@ final class DatabaseBackupManager
 
     private function removeBackupJob(string $backupId): void
     {
+        // Remove the job before its pages. A job without pages would fail a backup that is complete.
         $this->durableJobs->delete('database_backup', $backupId);
-        $progressiveDataDirectory = $this->progressiveBackupDataDirectory($backupId);
-        if ($progressiveDataDirectory !== '') {
-            $this->removeDirectory($progressiveDataDirectory);
-        }
         $path = $this->backupJobPath($backupId);
         if ($path !== '' && is_file($path)) {
             // phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- Removes private progressive DB-backup job state after successful completion.
             unlink($path);
+        }
+        $progressiveDataDirectory = $this->progressiveBackupDataDirectory($backupId);
+        if ($progressiveDataDirectory !== '') {
+            $this->removeDirectory($progressiveDataDirectory);
         }
     }
 
@@ -3441,6 +4990,7 @@ final class DatabaseBackupManager
         $truncatedTables = 0;
         $warningDetails = [];
         $payloadBytes = 0;
+        $snapshot = '';
 
         try {
             $writePayload = function (string $chunk) use ($handle, $hash, &$payloadBytes): void {
@@ -3473,6 +5023,8 @@ final class DatabaseBackupManager
             $writePayload(',"tables":[');
 
             $firstTable = true;
+            // One snapshot covers every InnoDB table. Other engines are compared before and after the copy.
+            $snapshot = $this->beginSnapshot();
             foreach ($tables as $table) {
                 $ensureWithinTime();
                 if (!$this->validTableName($table)) {
@@ -3493,14 +5045,32 @@ final class DatabaseBackupManager
                 $firstRow = true;
                 $tableRows = 0;
                 $rowOffset = 0;
+                $rowCursor = '';
+                $checksum = null;
+                $cursorColumn = $this->tableNumericPrimaryKeyColumn($table);
+                $keyColumns = $cursorColumn === '' ? $this->tableKeysetColumns($table) : [];
                 while ($completeTableExport || $rowOffset < $maxRows) {
                     $ensureWithinTime();
                     $limit = $completeTableExport ? 1000 : min(1000, $maxRows - $rowOffset);
-                    $rows = $this->tableRowsPage($table, $limit, $rowOffset);
-                    $ensureWithinTime();
+                    $rows = $this->tableRowsPage($table, $limit, $rowOffset, $cursorColumn, $rowCursor, $keyColumns);
                     $count = count($rows);
+                    if ($rowOffset === 0 && $checksum === null && $count === $limit
+                        && (($cursorColumn === '' && $keyColumns === []) || $this->tableUniqueIndexes($table) !== [])
+                        && ($snapshot === '' || !$this->tableIsTransactional($table))) {
+                        $checksum = $this->tableChecksum($table);
+                        continue;
+                    }
+                    $ensureWithinTime();
                     if ($count === 0) {
                         break;
+                    }
+                    if ($cursorColumn !== '') {
+                        $rowCursor = $this->progressiveCursorValue($rows, $cursorColumn);
+                        if ($rowCursor === '') {
+                            throw new \RuntimeException('A numeric primary-key cursor could not be checkpointed.');
+                        }
+                    } elseif ($keyColumns !== []) {
+                        $rowCursor = $this->keysetCursor($rows, $keyColumns);
                     }
 
                     foreach ($rows as $row) {
@@ -3519,6 +5089,10 @@ final class DatabaseBackupManager
                     }
                 }
 
+                if ($checksum !== null && $checksum !== $this->tableChecksum($table)) {
+                    throw $this->unstableTable($table);
+                }
+
                 $truncated = !$completeTableExport && $tableRows >= $maxRows;
                 if ($truncated) {
                     $truncatedTables++;
@@ -3533,6 +5107,11 @@ final class DatabaseBackupManager
             }
 
             $ensureWithinTime();
+            if ($snapshot !== '' && $snapshot !== (string) $this->wpdb->get_var('SELECT CONNECTION_ID()')) {
+                throw new \RuntimeException('The database connection changed during the backup. Try again.');
+            }
+            $this->endSnapshot($snapshot);
+            $snapshot = '';
             $durationMs = (int) round((microtime(true) - $started) * 1000);
             $writePayload(']');
             $writePayload(',"table_count":' . $tableCount);
@@ -3545,10 +5124,14 @@ final class DatabaseBackupManager
 
             $signature = hash_final($hash);
             $this->writeStreamChunk($handle, ',"signature":{"alg":"hmac-sha256-stream-v1","value":' . $json($signature) . '}}' . "\n");
+            if (!fflush($handle) || ftell($handle) !== (fstat($handle)['size'] ?? null)) {
+                throw new \RuntimeException('Could not verify database backup length.');
+            }
 
             // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod -- Defense-in-depth for private backup JSON alongside deny rules.
             chmod($temporary, 0600);
         } catch (\Throwable $exception) {
+            $this->endSnapshot($snapshot);
             // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Native stream is required for chunked database backup JSON without loading all rows into memory.
             fclose($handle);
             $this->removeTemporaryFile($temporary);
@@ -3587,9 +5170,15 @@ final class DatabaseBackupManager
      */
     private function writeStreamChunk($handle, string $chunk): void
     {
-        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite -- Streaming private backup JSON avoids large memory spikes.
-        if (fwrite($handle, $chunk) === false) {
-            throw new \RuntimeException('Could not write database backup chunk.');
+        $length = strlen($chunk);
+        $offset = 0;
+        while ($offset < $length) {
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite -- Private JSON stream.
+            $written = fwrite($handle, $offset === 0 ? $chunk : substr($chunk, $offset));
+            if (!$written) {
+                throw new \RuntimeException('Could not write database backup chunk.');
+            }
+            $offset += $written;
         }
     }
 
@@ -3604,7 +5193,7 @@ final class DatabaseBackupManager
         }
 
         // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- This writes a private backup file under SHIELD-X managed storage, not a host-managed WordPress file.
-        if (file_put_contents($temporary, $json, LOCK_EX) === false) {
+        if (file_put_contents($temporary, $json, LOCK_EX) !== strlen($json)) {
             $this->removeTemporaryFile($temporary);
             return false;
         }
@@ -3651,6 +5240,9 @@ final class DatabaseBackupManager
             'archive_format' => substr($backupPath, -4) === '.zip' ? 'zip' : 'json',
             'metadata_complete' => true,
         ];
+        if (($metadata['manual_destination'] ?? '') !== '') {
+            $payload['manual_destination'] = (string) $metadata['manual_destination'];
+        }
         if (BackupScope::multisite()) {
             $payload['signature'] = $this->signPayload($payload);
         }
@@ -3721,10 +5313,11 @@ final class DatabaseBackupManager
 
     public function canDeleteBeforeDate(string $beforeDate): bool
     {
-        return $this->backupCleanupCutoff($beforeDate) !== null;
+        return self::backupCleanupCutoff($beforeDate) !== null;
     }
 
-    private function backupCleanupCutoff(string $beforeDate): ?int
+    /** Calendar dates in all backup cleanup screens use the WordPress site timezone. */
+    public static function backupCleanupCutoff(string $beforeDate): ?int
     {
         $beforeDate = trim($beforeDate);
         if (!preg_match('/^([0-9]{4})-([0-9]{2})-([0-9]{2})$/', $beforeDate, $matches)) {
@@ -3738,13 +5331,9 @@ final class DatabaseBackupManager
             return null;
         }
 
-        $cutoff = gmmktime(0, 0, 0, $month, $day, $year);
-        if ($cutoff === false) {
-            return null;
-        }
-
-        $today = gmmktime(0, 0, 0, (int) gmdate('m'), (int) gmdate('d'), (int) gmdate('Y'));
-        if ($today === false || $cutoff > $today) {
+        $zone = function_exists('wp_timezone') ? wp_timezone() : new \DateTimeZone('UTC');
+        $cutoff = (new \DateTimeImmutable($beforeDate, $zone))->getTimestamp();
+        if ($cutoff > (new \DateTimeImmutable('today', $zone))->getTimestamp()) {
             return null;
         }
 
@@ -3852,17 +5441,108 @@ final class DatabaseBackupManager
         }
     }
 
+    /** @return list<string> Tables outside this site that its tables may reference but a site restore never replaces. */
+    public function sharedNetworkTables(): array
+    {
+        if (!BackupScope::multisite() || !is_object($this->wpdb) || !method_exists($this->wpdb, 'tables')) {
+            return [];
+        }
+
+        $tables = BackupScope::globalTables($this->wpdb);
+        foreach ($this->otherSiteLinks() as [$kind, , $other]) {
+            if ($kind === 'live') {
+                $tables[] = $other;
+            }
+        }
+
+        return array_values(array_unique($tables));
+    }
+
+    /** @return list<array{0:string,1:string,2:string}> Kind of link, table of this site, linked table outside this site. */
+    private function otherSiteLinks(): array
+    {
+        $links = [];
+        try {
+            $scope = array_fill_keys(BackupScope::siteTables($this->wpdb), true);
+            foreach ($this->relationshipRows() as $row) {
+                $kind = $this->relationshipKind($row, $scope);
+                if ($kind === 'live' || $kind === 'crossing') {
+                    $child = (string) $row['child_name'];
+                    $parent = (string) $row['parent_name'];
+                    $link = !empty($row['child_local']) && isset($scope[$child]) ? [$kind, $child, $parent] : [$kind, $parent, $child];
+                    $links[implode('|', $link)] = $link;
+                }
+            }
+        } catch (\Throwable $error) {
+            // The restore repeats this check and refuses what it cannot verify.
+            return array_values($links);
+        }
+
+        return array_values($links);
+    }
+
+    /** Linked tables of another site are reported with the backup, not first when it has to be restored. */
+    private function linkNotice(): string
+    {
+        if (!BackupScope::multisite() || !is_callable([$this->wpdb, 'get_results'])) {
+            return '';
+        }
+        $names = ['crossing' => [], 'live' => []];
+        foreach ($this->otherSiteLinks() as [$kind, $table, $other]) {
+            if ($kind === 'crossing' || !BackupScope::isGlobalTable($this->wpdb, $other)) {
+                $names[$kind][] = $table . ' (' . $other . ')';
+            }
+        }
+        $notice = [];
+        foreach (array_filter($names) as $kind => $links) {
+            $notice[] = sprintf(
+                $kind === 'crossing'
+                    /* translators: %s: database tables, each followed by the linked table in parentheses. */
+                    ? __('Linked by a foreign key from outside this site, so leave these tables out when you restore this backup: %s.', 'xerotact-shield-x-security')
+                    /* translators: %s: database tables, each followed by the linked table in parentheses. */
+                    : __('Linked by a foreign key to a table of another site, which must still hold the related rows when you restore this backup: %s.', 'xerotact-shield-x-security'),
+                implode(', ', array_slice($links, 0, 20)) . (count($links) > 20 ? ', …' : '')
+            );
+        }
+
+        return implode(' ', $notice);
+    }
+
+    /** Name the tables a multisite backup leaves out, so shared data is not assumed to be saved. */
+    private function scopeNotice(): string
+    {
+        $links = $this->linkNotice();
+        $excluded = BackupScope::excludedTables($this->wpdb);
+        if ($excluded === []) {
+            return $links;
+        }
+
+        return trim(sprintf(
+            /* translators: %s: comma-separated database table names. */
+            __('Not included, because they are shared by the network or belong to another site: %s.', 'xerotact-shield-x-security'),
+            implode(', ', array_slice($excluded, 0, 40)) . (count($excluded) > 40 ? ', …' : '')
+        ) . ' ' . $links);
+    }
+
     /**
      * @return array<int,string>
      */
-    private function discoverTables(): array
+    private function discoverTables(?bool &$unsupported = null): array
     {
+        $checkSelection = $unsupported !== null;
+        $unsupported = false;
         if (!$this->hasDatabase() || !method_exists($this->wpdb, 'get_results') || !method_exists($this->wpdb, 'prepare') || !method_exists($this->wpdb, 'esc_like')) {
             return [];
         }
 
         if (BackupScope::multisite()) {
-            return BackupScope::siteTables($this->wpdb);
+            $names = array_filter(BackupScope::siteTables($this->wpdb), static function (string $name): bool {
+                return preg_match('/_sxr[psolf]_[a-f0-9]{10}$/D', $name) !== 1;
+            });
+            $valid = array_filter($names, [$this, 'validTableName']);
+            $unsupported = count($valid) !== count($names);
+
+            return $unsupported && !$checkSelection ? [] : array_values($valid);
         }
         $prefix = (string) $this->wpdb->prefix;
         $like = $this->wpdb->esc_like($prefix) . '%';
@@ -3882,14 +5562,23 @@ final class DatabaseBackupManager
             $tableType = 'BASE TABLE';
             foreach ($row as $key => $value) {
                 $key = (string) $key;
-                if (stripos($key, 'table_type') !== false) {
+                if (strcasecmp($key, 'table_type') === 0) {
                     $tableType = strtoupper((string) $value);
                 } elseif ($tableName === '') {
                     $tableName = (string) $value;
                 }
             }
 
-            if ($tableType === 'BASE TABLE' && $this->validTableName($tableName)
+            if ($tableType === 'BASE TABLE' && !$this->validTableName($tableName)) {
+                $unsupported = true;
+                if (!$checkSelection) {
+                    return [];
+                }
+                continue;
+            }
+
+            if ($tableType === 'BASE TABLE'
+                && preg_match('/_sxr[psolf]_[a-f0-9]{10}$/D', $tableName) !== 1
                 && preg_match('/^sxsetup_[emrp]_[a-f0-9]{32}$/', $tableName) !== 1) {
                 $tables[] = $tableName;
             }
@@ -3912,10 +5601,11 @@ final class DatabaseBackupManager
 
         $selected = [];
         foreach ($requested as $table) {
-            $table = trim((string) $table);
-            if (isset($availableMap[$table])) {
-                $selected[] = $table;
+            $table = is_string($table) ? trim($table) : '';
+            if ($table === '' || !isset($availableMap[$table])) {
+                return [];
             }
+            $selected[] = $table;
         }
 
         return array_values(array_unique($selected));
@@ -3944,7 +5634,7 @@ final class DatabaseBackupManager
     /**
      * @return array<int,array<string,mixed>>
      */
-    private function tableRowsPage(string $table, int $limit, int $offset, string $cursorColumn = '', string $cursorValue = ''): array
+    private function tableRowsPage(string $table, int $limit, int $offset, string $cursorColumn = '', string $cursorValue = '', array $keyColumns = []): array
     {
         if (!$this->validTableName($table)) {
             throw new \RuntimeException('Invalid database backup table.');
@@ -3952,9 +5642,13 @@ final class DatabaseBackupManager
 
         $limit = max(1, min(1000, $limit));
         $offset = max(0, $offset);
-        $query = $cursorColumn !== '' && $cursorValue !== ''
-            ? $this->prepareTableRowsKeysetQuery($table, $cursorColumn, $cursorValue, $limit)
-            : $this->prepareTableRowsQuery($table, $limit, $offset);
+        if ($cursorValue !== '' && $keyColumns !== []) {
+            $query = $this->prepareTableRowsTupleQuery($table, $keyColumns, $cursorValue, $limit);
+        } else {
+            $query = $cursorColumn !== '' && $cursorValue !== ''
+                ? $this->prepareTableRowsKeysetQuery($table, $cursorColumn, $cursorValue, $limit)
+                : $this->prepareTableRowsQuery($table, $limit, $offset);
+        }
         if ($query === '') {
             throw new \RuntimeException('Could not prepare a database backup page query.');
         }
@@ -3991,15 +5685,73 @@ final class DatabaseBackupManager
         return $row;
     }
 
+    /** SHOW CREATE keeps the original column definitions even for a missing live table. */
+    private function invisibleArchiveFields(string $sql): array
+    {
+        $fields = [];
+        foreach (explode("\n", $sql) as $definition) {
+            if (preg_match('/^\s*`((?:``|[^`])+)`\s+.*\bINVISIBLE\b/i', $definition, $match)
+                && !preg_match('/\bGENERATED\s+ALWAYS\b/i', $definition)) {
+                $fields[str_replace('``', '`', $match[1])] = true;
+            }
+        }
+        return $fields;
+    }
+
+    private function requireInvisibleFields(array $rows, array $required): void
+    {
+        if (!$required) {
+            return;
+        }
+        foreach ($rows as $row) {
+            if (!is_array($row) || array_diff_key($required, $row)) {
+                throw new \RuntimeException('The archive lacks values for invisible columns. Create a new backup.');
+            }
+        }
+    }
+
+    private function columnMetadata(string $table): array
+    {
+        $sql = $this->prepareIdentifierSql('SHOW FULL COLUMNS FROM %i', $table);
+        $metadata = $sql !== '' ? $this->wpdb->get_results($sql, defined('ARRAY_A') ? ARRAY_A : 'ARRAY_A') : null;
+        if (!is_array($metadata) || !empty($this->wpdb->last_error)) {
+            throw new \RuntimeException('Could not verify column metadata.');
+        }
+        return $metadata;
+    }
+
+    private static function isBitColumn(array $column): bool
+    {
+        return preg_match('/^bit\b/i', (string) ($column['Type'] ?? $column['type'] ?? '')) === 1;
+    }
+
+    private function exportSelect(string $table): string
+    {
+        $columns = [];
+        $explicit = false;
+        foreach ($this->columnMetadata($table) as $column) {
+            if (!empty($column['Field'])) {
+                $field = $this->quoteIdentifier((string) $column['Field']);
+                $bit = self::isBitColumn($column);
+                // Database drivers return BIT either as bytes or as a number. Always export the number.
+                $columns[] = $bit ? 'CAST(' . $field . ' AS UNSIGNED) AS ' . $field : $field;
+                $explicit = $explicit || $bit || stripos((string) ($column['Extra'] ?? ''), 'INVISIBLE') !== false;
+            }
+        }
+        // A wildcard omits invisible fields. Use the server's full ordered list in that case.
+        $from = $this->prepareIdentifierSql('FROM %i', $table);
+        return $from === '' ? '' : 'SELECT ' . ($explicit ? implode(', ', $columns) : '*') . ' ' . $from;
+    }
+
     private function prepareTableRowsKeysetQuery(string $table, string $column, string $cursor, int $limit): string
     {
-        if (!$this->validTableName($table) || !$this->validTableName($column)
+        if (!$this->validTableName($table) || !$this->validColumnName($column)
             || preg_match('/^-?\d+$/', $cursor) !== 1
             || !method_exists($this->wpdb, 'prepare')) {
             return '';
         }
 
-        $identifierSql = $this->prepareIdentifierSql('SELECT * FROM %i', $table);
+        $identifierSql = $this->exportSelect($table);
         if ($identifierSql === '') {
             return '';
         }
@@ -4015,7 +5767,7 @@ final class DatabaseBackupManager
 
     private function prepareTableRowsQuery(string $table, int $limit, ?int $offset = null): string
     {
-        $identifierSql = $this->prepareIdentifierSql('SELECT * FROM %i', $table);
+        $identifierSql = $this->exportSelect($table);
         if ($identifierSql === '' || !method_exists($this->wpdb, 'prepare')) {
             return '';
         }
@@ -4039,7 +5791,7 @@ final class DatabaseBackupManager
 
         $quoted = [];
         foreach ($columns as $column) {
-            if (!$this->validTableName($column)) {
+            if (!$this->validColumnName($column)) {
                 return '';
             }
             $quoted[] = $this->quoteIdentifier($column);
@@ -4082,14 +5834,11 @@ final class DatabaseBackupManager
 
         $columns = [];
         foreach ($rows as $row) {
-            if (!is_array($row)) {
-                continue;
-            }
-
             $column = (string) ($row['Column_name'] ?? $row['column_name'] ?? '');
-            if ($this->validTableName($column)) {
-                $columns[] = $column;
+            if (!$this->validColumnName($column)) {
+                throw new \RuntimeException('Cannot export an incomplete primary key.');
             }
+            $columns[] = $column;
         }
 
         $this->primaryKeyColumns[$table] = array_values(array_unique($columns));
@@ -4135,6 +5884,11 @@ final class DatabaseBackupManager
             : '';
 
         return $this->numericPrimaryKeyColumns[$table];
+    }
+
+    private function validColumnName(string $column): bool
+    {
+        return preg_match('/^[A-Za-z0-9_-]+$/D', $column) === 1;
     }
 
     private function validTableName(string $table): bool
@@ -4285,7 +6039,7 @@ final class DatabaseBackupManager
     }
 
     /**
-     * @param array<int,mixed> $rows
+     * @param array<int,array<string,mixed>> $tables
      */
     private function assertTransactionalOptionsRestore(array $tables): void
     {
@@ -4417,6 +6171,22 @@ final class DatabaseBackupManager
     /** @param array<int,mixed> $rows */
     private function restoreRows(string $table, array $rows): int
     {
+        $generated = [];
+        $required = [];
+        $bits = [];
+        foreach ($this->columnMetadata($table) as $column) {
+            $extra = (string) ($column['Extra'] ?? '');
+            if (self::isBitColumn($column)) {
+                $bits[(string) $column['Field']] = true;
+            }
+            if (preg_match('/\b(?:VIRTUAL|STORED|PERSISTENT)\s+GENERATED\b/i', $extra)) {
+                $generated[$column['Field']] = true;
+            } elseif (stripos($extra, 'INVISIBLE') !== false) {
+                $required[$column['Field']] = true;
+            }
+        }
+        $this->requireInvisibleFields($rows, $required);
+
         $restored = 0;
         $batch = [];
         $batchColumns = [];
@@ -4442,9 +6212,13 @@ final class DatabaseBackupManager
                 }
             }
 
+            $insert = array_diff_key($insert, $generated);
+            if (!$insert) {
+                throw new \RuntimeException('The backup row contains no writable values.');
+            }
             $columns = array_keys($insert);
             if (!empty($batch) && $columns !== $batchColumns) {
-                $restored += $this->insertRestoreRows($table, $batchColumns, $batch);
+                $restored += $this->insertRestoreRows($table, $batchColumns, $batch, $bits);
                 $batch = [];
                 $batchColumns = [];
                 $batchBytes = 0;
@@ -4456,7 +6230,7 @@ final class DatabaseBackupManager
 
             $rowBytes = $this->estimatedRestoreRowSqlBytes($insert);
             if (!empty($batch) && ($batchBytes + $rowBytes) > self::RESTORE_INSERT_BATCH_BYTES) {
-                $restored += $this->insertRestoreRows($table, $batchColumns, $batch);
+                $restored += $this->insertRestoreRows($table, $batchColumns, $batch, $bits);
                 $batch = [];
                 $batchColumns = $columns;
                 $batchBytes = 0;
@@ -4465,7 +6239,7 @@ final class DatabaseBackupManager
             $batch[] = $insert;
             $batchBytes += $rowBytes;
             if (count($batch) >= self::RESTORE_INSERT_BATCH_ROWS) {
-                $restored += $this->insertRestoreRows($table, $batchColumns, $batch);
+                $restored += $this->insertRestoreRows($table, $batchColumns, $batch, $bits);
                 $batch = [];
                 $batchColumns = [];
                 $batchBytes = 0;
@@ -4473,7 +6247,7 @@ final class DatabaseBackupManager
         }
 
         if (!empty($batch)) {
-            $restored += $this->insertRestoreRows($table, $batchColumns, $batch);
+            $restored += $this->insertRestoreRows($table, $batchColumns, $batch, $bits);
         }
 
         return $restored;
@@ -4507,7 +6281,7 @@ final class DatabaseBackupManager
         $insert = [];
         foreach ($row as $key => $value) {
             $column = (string) $key;
-            if (!$this->validTableName($column)) {
+            if (!$this->validColumnName($column)) {
                 continue;
             }
 
@@ -4524,8 +6298,9 @@ final class DatabaseBackupManager
     /**
      * @param array<int,string>              $columns
      * @param array<int,array<string,mixed>> $rows
+     * @param array<string,bool>             $bits BIT columns, stored as a decimal number or as raw bytes.
      */
-    private function insertRestoreRows(string $table, array $columns, array $rows): int
+    private function insertRestoreRows(string $table, array $columns, array $rows, array $bits = []): int
     {
         if (empty($columns) || empty($rows) || !$this->validTableName($table) || !method_exists($this->wpdb, 'prepare')) {
             return 0;
@@ -4533,7 +6308,7 @@ final class DatabaseBackupManager
 
         $columnSql = [];
         foreach ($columns as $column) {
-            if (!$this->validTableName($column)) {
+            if (!$this->validColumnName($column)) {
                 return 0;
             }
 
@@ -4548,6 +6323,14 @@ final class DatabaseBackupManager
                 $value = $row[$column] ?? null;
                 if ($value === null) {
                     $placeholders[] = 'NULL';
+                } elseif (isset($bits[$column]) && (is_int($value) || is_string($value))) {
+                    // A quoted '1' would be stored as the byte 0x31, not as the number 1.
+                    if (preg_match('/^[0-9]{1,20}$/D', (string) $value) === 1) {
+                        $placeholders[] = (string) $value;
+                    } else {
+                        $placeholders[] = 'UNHEX(%s)';
+                        $args[] = bin2hex((string) $value);
+                    }
                 } elseif (is_int($value)) {
                     $placeholders[] = '%d';
                     $args[] = $value;
@@ -4566,7 +6349,7 @@ final class DatabaseBackupManager
         }
 
         $sql = 'INSERT INTO ' . $this->quoteIdentifier($table) . ' (' . implode(',', $columnSql) . ') VALUES ' . implode(',', $valueRows);
-        $prepared = $this->wpdb->prepare($sql, ...$args);
+        $prepared = $args === [] ? $sql : $this->wpdb->prepare($sql, ...$args);
         if (!is_string($prepared) || $prepared === '') {
             throw new \RuntimeException('Could not prepare backup rows for restore.');
         }
@@ -4775,9 +6558,10 @@ final class DatabaseBackupManager
         $this->removeTemporaryFile($temporary);
 
         $archive = new \PclZip($temporary);
-        $created = $this->storage->isExposed()
-            ? $archive->create([[PCLZIP_ATT_FILE_NAME => $jsonPath, PCLZIP_ATT_FILE_NEW_FULL_NAME => FileStorage::logicalFilename($jsonPath)]])
-            : $archive->create($jsonPath, PCLZIP_OPT_REMOVE_PATH, dirname($jsonPath));
+        $created = $archive->create([[
+            PCLZIP_ATT_FILE_NAME => $jsonPath,
+            PCLZIP_ATT_FILE_NEW_FULL_NAME => FileStorage::logicalFilename($jsonPath),
+        ]]);
         if ($created === 0 || $created === false) {
             $message = method_exists($archive, 'errorInfo') ? (string) $archive->errorInfo(true) : '';
             $this->removeTemporaryFile($temporary);
@@ -4822,7 +6606,7 @@ final class DatabaseBackupManager
             }
         }
 
-        return class_exists('\PclZip', false) && defined('PCLZIP_OPT_REMOVE_PATH');
+        return class_exists('\PclZip', false) && defined('PCLZIP_ATT_FILE_NAME') && defined('PCLZIP_ATT_FILE_NEW_FULL_NAME');
     }
 
     /**
@@ -4888,7 +6672,24 @@ final class DatabaseBackupManager
         }
         return $payload !== null && ($payload['decoded']['backup_id'] ?? '') === $backupId
             && $this->verifyPayloadSignature($payload['decoded'], $payload['raw'])
-            && $this->archiveTablesAllowed($payload['decoded']);
+            && $this->archiveTablesAllowed($payload['decoded'])
+            && $this->archivePagesIntact($path, $payload['decoded']);
+    }
+
+    private function archivePagesIntact(string $path, array $manifest): bool
+    {
+        if (($manifest['format'] ?? '') !== 'shieldx-db-json-v2') {
+            return true;
+        }
+        $zip = new \ZipArchive();
+        if ($zip->open($path, \ZipArchive::CHECKCONS) !== true) {
+            return false;
+        }
+        try {
+            return $this->archiveRowsValid($manifest, (array) ($manifest['tables'] ?? []), $zip);
+        } finally {
+            $zip->close();
+        }
     }
 
     private function removeDirectory(string $path): void

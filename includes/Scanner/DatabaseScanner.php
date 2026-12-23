@@ -6,12 +6,14 @@ namespace ShieldX\Scanner;
 
 defined('ABSPATH') || exit;
 
+use ShieldX\Support\Json;
+
 // phpcs:disable WordPress.DB.PreparedSQL.NotPrepared,PluginCheck.Security.DirectDB.UnescapedDBParameter -- Scanner reads dynamic WordPress tables through $wpdb-owned table names without accepting user SQL.
 
 final class DatabaseScanner
 {
-    public const ENGINE_VERSION = 'shieldx-db-scanner-0.2.0';
-    public const DEEP_ENGINE_VERSION = 'shieldx-db-scanner-deep-1.0.0';
+    public const ENGINE_VERSION = 'shieldx-db-scanner-0.3.0';
+    public const DEEP_ENGINE_VERSION = 'shieldx-db-scanner-deep-1.1.0';
     public const DEEP_PHASE_OPTIONS = 'options';
     public const DEEP_PHASE_POSTS = 'posts';
     public const DEEP_PHASE_POSTMETA = 'postmeta';
@@ -26,6 +28,10 @@ final class DatabaseScanner
     private const MAX_ROW_BYTES = 1048576;
     private const PHASES = [self::DEEP_PHASE_OPTIONS, self::DEEP_PHASE_POSTS, self::DEEP_PHASE_POSTMETA, self::DEEP_PHASE_COMMENTS, self::DEEP_PHASE_ADMINISTRATORS];
     private const ADMIN_BASELINE_OPTION = 'shieldx_db_admin_baseline';
+    private const BASELINE_PREFIX = 'shieldx_db_signal_';
+    private const MAX_JSON_BYTES = 1048576;
+    private const MAX_JSON_DEPTH = 128;
+    private const BASELINE_RULES = ['SX-DB-PLUGIN-001', 'SX-DB-REDIRECT-002', 'SX-DB-USER-003', 'SX-DB-BASELINE-001'];
 
     /** @var object|null */
     private $wpdb;
@@ -76,6 +82,7 @@ final class DatabaseScanner
         $inspected = [];
         $itemsScanned = 0;
         $failedPhases = [];
+        $unread = 0;
         $timeLimited = false;
         foreach (self::PHASES as $phase) {
             $cursor = $phase === self::DEEP_PHASE_OPTIONS ? '' : 0;
@@ -88,6 +95,7 @@ final class DatabaseScanner
                 }
                 $batch = $this->scanBatch($phase, $cursor, self::QUICK_PAGE_SIZE, true, $deadline);
                 $itemsScanned += $batch['items_scanned'];
+                $unread += $batch['unread_rows'];
                 array_push($issues, ...$batch['issues']);
                 array_push($inspected, ...$batch['inspected_paths']);
                 array_push($administratorIds, ...$batch['administrator_ids']);
@@ -107,7 +115,11 @@ final class DatabaseScanner
         $result = $this->scanResult($issues, $inspected, $itemsScanned);
         $result['time_limited'] = $timeLimited;
         $result['error'] = $failedPhases === [] ? '' : 'Database scan query failed for: ' . implode(', ', $failedPhases) . '.';
-        $result['status'] = $failedPhases !== [] ? 'failed' : ($timeLimited ? 'partial' : 'completed');
+        $result['unread_rows'] = $unread;
+        if ($unread && !$failedPhases) {
+            $result['error'] = 'Some database rows were unavailable or exceeded the inspection size limit.';
+        }
+        $result['status'] = $failedPhases !== [] ? 'failed' : ($timeLimited || $unread ? 'partial' : 'completed');
         return $result;
     }
 
@@ -139,8 +151,9 @@ final class DatabaseScanner
     private function scanBatch(string $phase, $cursor, int $limit, bool $quick, ?float $deadline = null): array
     {
         $rows = $this->scanRows($phase, $cursor, $limit, false, $quick);
-        $queryFailed = $this->scanQueryFailed();
-        $rowUnavailable = false;
+        $queryFailed = $this->scanQueryFailed()
+            || (in_array($phase, [self::DEEP_PHASE_POSTMETA, self::DEEP_PHASE_COMMENTS], true) && empty($this->wpdb->$phase));
+        $unread = 0;
         $issues = [];
         $inspected = [];
         $administratorIds = [];
@@ -148,7 +161,7 @@ final class DatabaseScanner
         $nextCursor = $cursor;
         $yielded = false;
         foreach ($rows as $row) {
-            if ($deadline !== null && $itemsScanned > 0 && microtime(true) >= $deadline) {
+            if ($deadline !== null && ($itemsScanned + $unread) > 0 && microtime(true) >= $deadline) {
                 $yielded = true;
                 break;
             }
@@ -160,7 +173,8 @@ final class DatabaseScanner
                 $full = $this->scanRows($phase, $nextCursor, 1, true);
                 $queryFailed = $queryFailed || $this->scanQueryFailed();
                 if ($full === []) {
-                    $rowUnavailable = true;
+                    ++$unread;
+                    --$itemsScanned;
                     continue;
                 }
                 $row = $full[0];
@@ -175,6 +189,10 @@ final class DatabaseScanner
                 continue;
             }
 
+            if ((int) ($row['scan_bytes'] ?? 0) > self::MAX_ROW_BYTES) {
+                ++$unread;
+                --$itemsScanned;
+            }
             $issues = array_merge($issues, $this->inspectDeepRow($phase, $row, $itemsScanned, $inspected));
         }
 
@@ -187,7 +205,8 @@ final class DatabaseScanner
             'cursor' => $nextCursor,
             'phase_complete' => $queryFailed || (!$yielded && (count($rows) < $limit || $nextCursor === $cursor)),
             'query_failed' => $queryFailed,
-            'phase_incomplete' => $queryFailed || $rowUnavailable || in_array('SX-DB-SIZE-001', array_column($issues, 'rule_id'), true),
+            'unread_rows' => $unread,
+            'phase_incomplete' => $queryFailed || $unread > 0,
             'administrator_ids' => $administratorIds,
         ]);
     }
@@ -390,7 +409,7 @@ final class DatabaseScanner
                 $where = "AND post_status NOT IN ('trash', 'auto-draft')";
                 break;
             case self::DEEP_PHASE_POSTMETA:
-                if (!isset($this->wpdb->postmeta)) {
+                if (empty($this->wpdb->postmeta)) {
                     return [];
                 }
                 $table = (string) $this->wpdb->postmeta;
@@ -401,7 +420,7 @@ final class DatabaseScanner
                 $where = $exact ? '' : "AND meta_value <> ''";
                 break;
             case self::DEEP_PHASE_COMMENTS:
-                if (!isset($this->wpdb->comments)) {
+                if (empty($this->wpdb->comments)) {
                     return [];
                 }
                 $table = (string) $this->wpdb->comments;
@@ -518,7 +537,7 @@ final class DatabaseScanner
         $autoload = strtolower((string) ($row['autoload'] ?? ''));
         $path = 'db:options:' . $name;
         $inspectedPaths[] = $path;
-        $surface = $value;
+        $surface = $this->contentSurface($value);
 
         if ($name === 'cron') {
             foreach ($this->scanCronOption($value, $itemsScanned, $inspectedPaths) as $issue) {
@@ -529,13 +548,13 @@ final class DatabaseScanner
             $issues[] = $this->issue('SX-DB-OPTION-001', 'database_autoload_option', 'medium', 'Large autoloaded option can hide injected payloads and slow every WordPress request.', $path, $name . ' is ' . strlen($value) . ' bytes');
         }
         if ($this->containsExecutableCode($surface)) {
-            $issues[] = $this->issue('SX-DB-CODE-001', 'database_code_injection', 'critical', 'Executable PHP or shell-style code marker was found in a database option.', $path, $this->evidence($surface));
+            $issues[] = $this->issue('SX-DB-CODE-001', 'database_code_injection', 'critical', 'Executable PHP or shell-style code marker was found in a database option.', $path, $this->evidence($value));
         }
         if ($this->containsSuspiciousScript($surface)) {
-            $issues[] = $this->issue('SX-DB-SCRIPT-001', strpos($name, 'widget_') === 0 ? 'database_widget_script' : 'database_injected_script', 'high', 'Suspicious script, iframe, event handler, or JavaScript URL was found in stored site content.', $path, $this->evidence($surface));
+            $issues[] = $this->issue('SX-DB-SCRIPT-001', strpos($name, 'widget_') === 0 ? 'database_widget_script' : 'database_injected_script', 'high', 'Suspicious script, iframe, event handler, or JavaScript URL was found in stored site content.', $path, $this->evidence($value));
         }
         if ($this->containsSuspiciousRedirect($surface)) {
-            $issues[] = $this->issue('SX-DB-REDIRECT-001', 'database_redirect', 'high', 'Suspicious redirect JavaScript or meta refresh was found in stored site content.', $path, $this->evidence($surface));
+            $issues[] = $this->issue('SX-DB-REDIRECT-001', 'database_redirect', 'high', 'Suspicious redirect JavaScript or meta refresh was found in stored site content.', $path, $this->evidence($value));
         }
         $issues = array_merge($issues, $this->optionBaselineIssues($name, $value, $path));
 
@@ -577,16 +596,17 @@ final class DatabaseScanner
         $metaKey = (string) ($row['meta_key'] ?? '');
         $path = 'db:postmeta:' . (string) ($metaId > 0 ? $metaId : $postId . ':' . $metaKey);
         $inspectedPaths[] = $path;
-        $surface = (string) ($row['meta_value'] ?? '');
+        $raw = (string) ($row['meta_value'] ?? '');
+        $surface = $this->contentSurface($raw);
 
         if ($this->containsExecutableCode($surface)) {
-            $issues[] = $this->issue('SX-DB-CODE-002', 'database_postmeta_code', 'critical', 'Executable PHP or shell-style code marker was found in post metadata.', $path, $this->postMetaEvidence($row, $surface));
+            $issues[] = $this->issue('SX-DB-CODE-002', 'database_postmeta_code', 'critical', 'Executable PHP or shell-style code marker was found in post metadata.', $path, $this->postMetaEvidence($row, $raw));
         }
         if ($this->containsSuspiciousScript($surface)) {
-            $issues[] = $this->issue('SX-DB-SCRIPT-003', 'database_postmeta_script', 'high', 'Suspicious script, iframe, event handler, or JavaScript URL was found in post metadata.', $path, $this->postMetaEvidence($row, $surface));
+            $issues[] = $this->issue('SX-DB-SCRIPT-003', 'database_postmeta_script', 'high', 'Suspicious script, iframe, event handler, or JavaScript URL was found in post metadata.', $path, $this->postMetaEvidence($row, $raw));
         }
         if ($this->containsSuspiciousRedirect($surface)) {
-            $issues[] = $this->issue('SX-DB-REDIRECT-004', 'database_postmeta_redirect', 'high', 'Suspicious redirect JavaScript or meta refresh was found in post metadata.', $path, $this->postMetaEvidence($row, $surface));
+            $issues[] = $this->issue('SX-DB-REDIRECT-004', 'database_postmeta_redirect', 'high', 'Suspicious redirect JavaScript or meta refresh was found in post metadata.', $path, $this->postMetaEvidence($row, $raw));
         }
 
         return $issues;
@@ -616,8 +636,7 @@ final class DatabaseScanner
 
     /**
      * @param array<string,mixed> $row
-     * @param array<int,string>   $inspectedPaths
-     * @return array<int,array<string,mixed>>
+     * @return bool
      */
     private function privilegedAccount(array $row): bool
     {
@@ -636,39 +655,272 @@ final class DatabaseScanner
         return (bool) array_intersect(['manage_options', 'edit_users', 'install_plugins', 'edit_plugins'], array_keys(array_filter($effective)));
     }
 
-    private function baselineValue(string $name, $value)
+    /**
+     * Compare a baselined item and keep its record current.
+     *
+     * The record holds one digest made with the WordPress auth key and one made
+     * with a salt stored beside it. The second digest still works after the
+     * security keys change, so a real change made at the same time is reported.
+     *
+     * @param array<int,string> $values
+     * @return array{status:string,unknown:array<int,string>,legacy:bool}
+     */
+    private function checkBaseline(string $name, array $values): array
     {
-        $key = 'shieldx_db_signal_' . $name;
-        $existing = get_option($key, null);
-        if ($existing === null) {
-            add_option($key, $value, '', false);
-            $existing = get_option($key, null);
+        $option = self::BASELINE_PREFIX . $name;
+        $firstKey = get_option(self::BASELINE_PREFIX . 'key_fingerprint', null);
+        if ($firstKey === null) {
+            $firstKey = self::keyFingerprint();
+            add_option(self::BASELINE_PREFIX . 'key_fingerprint', $firstKey, '', false);
         }
-        return $existing;
+        $stored = get_option($option, null);
+        if ($stored === null) {
+            add_option($option, self::baselineRecord($values), '', false);
+            return ['status' => 'match', 'unknown' => [], 'legacy' => false];
+        }
+        [$status, $record, $unknown] = self::compareBaseline($stored, $values, (string) $firstKey);
+        if ($record !== $stored) {
+            update_option($option, $record, false);
+        }
+
+        return ['status' => $status, 'unknown' => $unknown, 'legacy' => $status === 'changed' && !isset($record['alt'])];
+    }
+
+    /**
+     * @param mixed $stored
+     * @param array<int,string> $values
+     * @return array{0:string,1:mixed,2:array<int,string>}
+     */
+    private static function compareBaseline($stored, array $values, string $firstKey): array
+    {
+        $key = self::keyFingerprint();
+        if (!is_array($stored) || ($stored['v'] ?? null) !== 2) {
+            // Earlier releases stored only digests, without naming the key that made them.
+            $stored = ['v' => 2, 'key' => $firstKey, 'mac' => array_values(array_filter((array) $stored, 'is_string'))];
+            if ($firstKey !== $key) {
+                return ['review', self::baselineRecord($values, true), []];
+            }
+        }
+        $sameKey = ($stored['key'] ?? '') === $key;
+        $known = $sameKey ? ($stored['mac'] ?? []) : ($stored['alt'] ?? []);
+        $salt = $sameKey ? (string) wp_salt('auth') : (string) ($stored['salt'] ?? '');
+        $unknown = [];
+        foreach (array_combine($values, self::baselineDigests($values, $salt)) ?: [] as $value => $digest) {
+            if (!is_array($known) || !in_array($digest, $known, true)) {
+                $unknown[] = (string) $value;
+            }
+        }
+        if ($unknown !== []) {
+            return ['changed', $stored, $unknown];
+        }
+        $review = !empty($stored['review']);
+        if (!$sameKey || !isset($stored['alt'])) {
+            $record = self::baselineRecord($values, $review);
+            if ($sameKey) {
+                $record['mac'] = $stored['mac'];
+            }
+            $stored = $record;
+        }
+
+        return [$review ? 'review' : 'match', $stored, []];
+    }
+
+    /** @param array<int,string> $values @return array<string,mixed> */
+    private static function baselineRecord(array $values, bool $review = false): array
+    {
+        $salt = bin2hex(random_bytes(16));
+        $record = [
+            'v' => 2,
+            'key' => self::keyFingerprint(),
+            'mac' => self::baselineDigests($values, (string) wp_salt('auth')),
+            'salt' => $salt,
+            'alt' => self::baselineDigests($values, $salt),
+        ];
+
+        return $review ? $record + ['review' => true] : $record;
+    }
+
+    /** @param array<int,string> $values @return array<int,string> */
+    private static function baselineDigests(array $values, string $key): array
+    {
+        return array_map(static function (string $value) use ($key): string {
+            return hash_hmac('sha256', $value, $key);
+        }, array_values($values));
+    }
+
+    private static function keyFingerprint(): string
+    {
+        return substr(hash_hmac('sha256', 'shieldx-baseline-key', (string) wp_salt('auth')), 0, 32);
+    }
+
+    /** Ties an acceptance to the state that the finding described. @param array<int,string> $values */
+    private static function stateTag(array $values): string
+    {
+        sort($values);
+
+        return 'state ' . substr(hash_hmac('sha256', (string) wp_json_encode($values), (string) wp_salt('auth')), 0, 16);
+    }
+
+    private static function credentialValue(string $email, string $hash): string
+    {
+        return $email . chr(0) . $hash;
+    }
+
+    /**
+     * @param array<string,mixed> $row
+     * @return array{0:string,1:array<int,string>}|null
+     */
+    private function baselineItem(string $phase, array $row): ?array
+    {
+        if ($phase === self::DEEP_PHASE_ADMINISTRATORS) {
+            $email = (string) ($row['user_email'] ?? '');
+            $hash = (string) ($row['user_pass'] ?? '');
+
+            return $email !== '' && $hash !== '' ? ['credentials_' . (int) ($row['ID'] ?? 0), [self::credentialValue($email, $hash)]] : null;
+        }
+        $name = (string) ($row['option_name'] ?? '');
+        $value = (string) ($row['option_value'] ?? '');
+        if ($name === 'active_plugins') {
+            $plugins = $this->maybeUnserialize($value);
+
+            return is_array($plugins) && count(array_filter($plugins, 'is_string')) === count($plugins) ? [$name, array_values($plugins)] : null;
+        }
+
+        return in_array($name, ['siteurl', 'home'], true) && $value !== '' ? [$name, [$value]] : null;
+    }
+
+    /**
+     * @param array{0:string,1:array<int,string>} $item
+     * @return array<int,array<string,mixed>>
+     */
+    private function baselineIssues(array $item, string $ruleId, string $type, string $severity, string $description, string $path, string $evidence): array
+    {
+        [$name, $values] = $item;
+        $result = $this->checkBaseline($name, $values);
+        if ($result['status'] === 'match') {
+            return [];
+        }
+        if ($name === 'active_plugins' && $result['unknown'] !== []) {
+            $evidence .= ', ' . self::nameList($result['unknown'], 'new');
+        } elseif ($name === 'active_plugins') {
+            $evidence .= ', ' . self::nameList($values, 'active');
+        }
+        $evidence .= '; ' . self::stateTag($values);
+        if ($result['status'] === 'review') {
+            return [$this->issue('SX-DB-BASELINE-001', 'database_baseline_reset', 'medium',
+                'The WordPress security keys changed and this item could not be compared with its earlier baseline. SHIELD-X recorded the current state. Check that it is correct, then accept it.', $path, $evidence)];
+        }
+        if ($result['legacy']) {
+            $description .= ' If the WordPress security keys were changed, check the current value and accept it.';
+        }
+
+        return [$this->issue($ruleId, $type, $severity, $description, $path, $evidence)];
+    }
+
+    /** Accepting a finding accepts every name in it, so say how many are not printed. @param array<int,string> $names */
+    private static function nameList(array $names, string $state): string
+    {
+        $shown = [];
+        $length = 0;
+        foreach ($names as $name) {
+            $length += strlen($name) + 2;
+            if ($length > 400 || count($shown) === 5) {
+                break;
+            }
+            $shown[] = $name;
+        }
+        $hidden = count($names) - count($shown);
+
+        return count($names) . ' ' . $state . ($hidden > 0 ? ', ' . $hidden . ' not listed here (check the Plugins page)' : '')
+            . ($shown !== [] ? ': ' . implode(', ', $shown) : '');
+    }
+
+    public static function acceptsCurrentState(string $ruleId): bool
+    {
+        return in_array($ruleId, self::BASELINE_RULES, true);
+    }
+
+    /** Store the live value as the new baseline, only while it is still the state that the finding described. */
+    public function acceptCurrentState(string $path, string $reviewed): bool
+    {
+        $parts = explode(':', $path, 3);
+        $phase = ['options' => self::DEEP_PHASE_OPTIONS, 'users' => self::DEEP_PHASE_ADMINISTRATORS][$parts[1] ?? ''] ?? '';
+        if (count($parts) !== 3 || $parts[0] !== 'db' || $phase === '' || !$this->available()) {
+            return false;
+        }
+        $rows = $this->scanRows($phase, $parts[2], 1, true);
+        $item = isset($rows[0]) && !$this->scanQueryFailed() && (int) ($rows[0]['scan_bytes'] ?? 0) <= self::MAX_ROW_BYTES
+            ? $this->baselineItem($phase, $rows[0]) : null;
+        if ($item === null || strpos($reviewed, self::stateTag($item[1])) === false) {
+            return false;
+        }
+        $record = self::baselineRecord($item[1]);
+        update_option(self::BASELINE_PREFIX . $item[0], $record, false);
+
+        return get_option(self::BASELINE_PREFIX . $item[0], null) === $record;
+    }
+
+    /**
+     * WordPress replaces an old password hash when its owner signs in. Update the
+     * baseline only when the same password also matches the earlier, known hash.
+     *
+     * @param mixed $password
+     * @param mixed $userId
+     * @param mixed $oldUser
+     */
+    public static function recordPasswordRehash($password, $userId, $oldUser = null): void
+    {
+        $userId = (int) $userId;
+        $oldHash = is_object($oldUser) ? (string) ($oldUser->user_pass ?? '') : '';
+        $email = is_object($oldUser) ? (string) ($oldUser->user_email ?? '') : '';
+        if (!is_string($password) || $userId < 1 || $oldHash === '' || $email === ''
+            || !function_exists('wp_check_password') || !function_exists('get_userdata')) {
+            return;
+        }
+        $sites = [0];
+        if (function_exists('is_multisite') && is_multisite() && function_exists('get_blogs_of_user')) {
+            $sites = array_slice(array_unique(array_merge([(int) get_current_blog_id()], array_map('intval', array_keys(get_blogs_of_user($userId))))), 0, 50);
+        }
+        $samePassword = null;
+        foreach ($sites as $site) {
+            $switched = $site > 0 && $site !== (int) get_current_blog_id();
+            if ($switched) {
+                switch_to_blog($site);
+            }
+            try {
+                $option = self::BASELINE_PREFIX . 'credentials_' . $userId;
+                $stored = get_option($option, null);
+                $firstKey = (string) get_option(self::BASELINE_PREFIX . 'key_fingerprint', self::keyFingerprint());
+                if ($stored === null) {
+                    continue;
+                }
+                [$status] = self::compareBaseline($stored, [self::credentialValue($email, $oldHash)], $firstKey);
+                if ($status === 'changed' || ($status === 'review' && empty($stored['review']))) {
+                    continue;
+                }
+                $samePassword = $samePassword ?? wp_check_password($password, $oldHash);
+                $user = $samePassword ? get_userdata($userId) : null;
+                if (is_object($user) && (string) $user->user_email === $email && wp_check_password($password, (string) $user->user_pass)) {
+                    update_option($option, self::baselineRecord([self::credentialValue($email, (string) $user->user_pass)], $status === 'review'), false);
+                }
+            } finally {
+                if ($switched) {
+                    restore_current_blog();
+                }
+            }
+        }
     }
 
     private function optionBaselineIssues(string $name, string $value, string $path): array
     {
-        if ($name === 'active_plugins') {
-            $plugins = $this->maybeUnserialize($value);
-            if (!is_array($plugins) || count(array_filter($plugins, 'is_string')) !== count($plugins)) {
-                return [];
-            }
-            $digests = array_map(static function (string $plugin): string {
-                return hash_hmac('sha256', $plugin, wp_salt('auth'));
-            }, $plugins);
-            $baseline = $this->baselineValue($name, $digests);
-            if (is_array($baseline) && array_diff($digests, $baseline)) {
-                return [$this->issue('SX-DB-PLUGIN-001', 'database_active_plugins', 'high', 'A plugin has been activated since the baseline.', $path, 'active plugin set changed')];
-            }
-        } elseif (in_array($name, ['siteurl', 'home'], true) && $value !== '') {
-            $digest = hash_hmac('sha256', $value, wp_salt('auth'));
-            $baseline = $this->baselineValue($name, $digest);
-            if (is_string($baseline) && !hash_equals($baseline, $digest)) {
-                return [$this->issue('SX-DB-REDIRECT-002', 'database_site_url', 'critical', 'The WordPress URL option changed since the baseline.', $path, $name)];
-            }
+        $item = $this->baselineItem(self::DEEP_PHASE_OPTIONS, ['option_name' => $name, 'option_value' => $value]);
+        if ($item === null) {
+            return [];
         }
-        return [];
+
+        return $name === 'active_plugins'
+            ? $this->baselineIssues($item, 'SX-DB-PLUGIN-001', 'database_active_plugins', 'high', 'A plugin has been activated since the baseline.', $path, 'active plugin set changed')
+            : $this->baselineIssues($item, 'SX-DB-REDIRECT-002', 'database_site_url', 'critical', 'The WordPress URL option changed since the baseline.', $path, $name);
     }
 
     private function inspectDeepAdministrator(array $row, array &$inspectedPaths): array
@@ -681,12 +933,9 @@ final class DatabaseScanner
         $email = (string) ($row['user_email'] ?? '');
         $baseline = $this->adminBaseline();
 
-        if (isset($row['user_pass']) && $email !== '' && $row['user_pass'] !== '' && (!is_array($baseline) || in_array($id, $baseline, true))) {
-            $digest = hash_hmac('sha256', $email . chr(0) . $row['user_pass'], wp_salt('auth'));
-            $prior = $this->baselineValue('credentials_' . $id, $digest);
-            if (is_string($prior) && !hash_equals($prior, $digest)) {
-                $issues[] = $this->issue('SX-DB-USER-003', 'database_admin_credentials', 'high', 'Privileged account credentials changed since the baseline.', $path, 'credential digest changed');
-            }
+        $item = !is_array($baseline) || in_array($id, $baseline, true) ? $this->baselineItem(self::DEEP_PHASE_ADMINISTRATORS, $row) : null;
+        if ($item !== null) {
+            $issues = $this->baselineIssues($item, 'SX-DB-USER-003', 'database_admin_credentials', 'high', 'Privileged account credentials changed since the baseline.', $path, 'credential digest changed');
         }
         if (is_array($baseline) && !in_array($id, $baseline, true)) {
             $issues[] = $this->issue('SX-DB-USER-001', 'database_unknown_admin', 'high', 'Administrator account is not part of the SHIELD-X admin baseline.', $path, $this->adminEvidence($login, $email));
@@ -778,18 +1027,159 @@ final class DatabaseScanner
         return in_array($autoload, ['yes', 'on', 'auto', 'auto-on'], true) && strlen($value) >= self::LARGE_AUTOLOAD_BYTES;
     }
 
+    /** Whether stored text holds a payload that the content rules report. The code rule does not apply to posts and comments. */
+    public function containsPayload(string $value, bool $code = true): bool
+    {
+        $surface = $this->contentSurface($value);
+
+        return ($code && $this->containsExecutableCode($surface)) || $this->containsSuspiciousScript($surface) || $this->containsSuspiciousRedirect($surface);
+    }
+
+    /**
+     * Page builders store HTML inside JSON, where quotes and slashes are escaped.
+     * Read the decoded text so the content rules see what the browser receives.
+     */
+    private function contentSurface(string $value): string
+    {
+        if (strpos($value, '\\') === false || strlen($value) > self::MAX_JSON_BYTES) {
+            return $value;
+        }
+        $json = $this->jsonSurface($value);
+        if ($json !== null) {
+            return $json;
+        }
+        // Read the stored strings directly. Restoring the value would also restore references, which can loop.
+        $parts = [$value];
+        $offset = 0;
+        $budget = 4 * self::MAX_JSON_BYTES;
+        while (preg_match('~\bs:([0-9]{1,8}):"(?=\s*[\[{])~', $value, $match, PREG_OFFSET_CAPTURE, $offset) === 1) {
+            $offset = $match[0][1] + strlen($match[0][0]);
+            $size = (int) $match[1][0];
+            if (substr($value, $offset + $size, 2) !== '";') {
+                continue;
+            }
+            $budget -= $size;
+            if ($budget < 0) {
+                // Only overlapping, hostile lengths get here. Read the rest as damaged JSON.
+                $parts[] = self::unescapedJson($value);
+                break;
+            }
+            $text = $this->jsonSurface(substr($value, $offset, $size));
+            if ($text !== null) {
+                $parts[] = $text;
+                $offset += $size;
+            }
+        }
+
+        return implode("\n", $parts);
+    }
+
+    private static function unescapedJson(string $value): string
+    {
+        return str_ireplace(['\\/', '\\"', '\\u003c', '\\u003e', '\\u0022', '\\u0027'], ['/', '"', '<', '>', '"', "'"], $value);
+    }
+
+    private function jsonSurface(string $value, int $level = 0): ?string
+    {
+        $first = substr(ltrim($value), 0, 1);
+        if ($first !== '[' && $first !== '{') {
+            return null;
+        }
+        $decoded = Json::decodeArrayRaw($value, self::MAX_JSON_BYTES, self::MAX_JSON_DEPTH);
+        if (!is_array($decoded)) {
+            // Keep damaged or very deep JSON readable instead of trusting it unseen.
+            return json_last_error() === JSON_ERROR_DEPTH || strpos($value, '<') !== false || stripos($value, '\\u003c') !== false
+                ? $value . "\n" . self::unescapedJson($value)
+                : null;
+        }
+        $parts = [];
+        array_walk_recursive($decoded, function ($item) use (&$parts, $level): void {
+            if (is_string($item) && $item !== '') {
+                $nested = $level < 2 ? $this->jsonSurface($item, $level + 1) : null;
+                $parts[] = $nested ?? $item;
+            }
+        });
+        // Array names matter too, because a builder can print them.
+        $keys = [];
+        $stack = [$decoded];
+        while ($stack !== []) {
+            foreach (array_pop($stack) as $key => $item) {
+                if (is_string($key) && strpbrk($key, '<(:=') !== false) {
+                    $keys[$key] = true;
+                }
+                if (is_array($item)) {
+                    $stack[] = $item;
+                }
+            }
+        }
+
+        return implode("\n", array_merge($parts, array_map('strval', array_keys($keys))));
+    }
+
+    /**
+     * Words such as "system" and "exec" also appear in ordinary text and in
+     * JavaScript. They count only when what follows the bracket looks like code.
+     */
     private function containsExecutableCode(string $value): bool
     {
-        return (bool) preg_match('~\b(?:eval|assert|base64_decode|gzinflate|str_rot13|shell_exec|system|passthru|proc_open|popen|exec)\s*\(~i', $value);
+        if (!preg_match_all('~\b(eval|assert|base64_decode|gzinflate|str_rot13|shell_exec|system|passthru|proc_open|popen|exec)(\s*)\(~i', $value, $calls, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+            return false;
+        }
+        if (preg_match('~<\?(?!xml)~i', $value)) {
+            return true;
+        }
+        $quote = '(?:\\\\{0,3}["\'`]|&quot;|&\#0*3[49];|&\#x0*2[27];)';
+        $variable = '(?:\$|&\#0*36;)[A-Za-z_{$\x80-\xff]';
+        // One complete quoted text, also when its quotes are escaped or stored as HTML.
+        $text = '(?:"(?:[^"\\\\]++|\\\\.)*+"|\'(?:[^\'\\\\]++|\\\\.)*+\'|\\\\{1,3}"[^"]*+"|\\\\{1,3}\'[^\']*+\'|(?:&quot;|&\#0*3[49];|&\#x0*2[27];)(?:(?!&quot;|&\#0*3[49];|&\#x0*2[27];).)*+&\#?\w++;)';
+        foreach ($calls as $call) {
+            $name = strtolower($call[1][0]);
+            $spaced = $call[2][0] !== '';
+            if (!in_array($name, ['system', 'exec', 'assert'], true) && !($name === 'eval' && $spaced)) {
+                return true;
+            }
+            $argument = substr($value, $call[0][1] + strlen($call[0][0]), 2048);
+            if (preg_match('~^\s*\$\{?_(?:GET|POST|REQUEST|COOKIE|SERVER|FILES)\b~i', $argument)) {
+                return true;
+            }
+            // Casts, comments and operators before the first value do not change what is run.
+            $argument = (string) preg_replace('~^(?:\s++|[@!]|\.\.\.|\(\s*+(?:string|binary|int|float|bool|array|object)\s*+\)|/\*.*?\*/)++~is', '', $argument);
+            // JavaScript methods, such as a regular expression's exec, follow a dot or an arrow.
+            if (preg_match($name === 'system' ? '~(?:->|::)$~D' : '~(?:(?<!["\'\s])\.|->|::)$~D', substr($value, max(0, $call[0][1] - 3), min(3, $call[0][1])))) {
+                continue;
+            }
+            // Text writes "our system (x)". Code nests the call, negates it, or assigns its result.
+            $before = substr($value, max(0, $call[0][1] - 80), min(80, $call[0][1]));
+            if (preg_match('~(?:[!@]|\w\(\s*|\b(?:if|while|echo|print)\s*\(\s*|\$\w+\s*\.?=\s*)$~iD', $before)) {
+                return true;
+            }
+            $start = '~^\s*(?:@|\(|/\*|\s)*';
+            $constant = '__(?:DIR|FILE|LINE|CLASS|FUNCTION|METHOD|NAMESPACE|TRAIT)__|(?:self|static|parent)::|' . ($spaced ? '[\w\\\\]+::(?:\$|\w+\s*\()' : '[\w\\\\]+::\$?\w');
+            if (preg_match($start . '(?:' . $variable . '|<<<|' . $constant . '|[\w\\\\]+\s*\(\s*' . $variable . '|[\w\\\\]+' . ($spaced ? '' : '\s*') . '\(\s*' . $quote . ')~i', $argument)
+                || (!$spaced && preg_match($start . '(?:' . $quote . '|[\w\\\\]+\()~i', $argument))
+                || (!$spaced && preg_match('~^(?!s\))[^()<>]{0,1000}\)\s*;~', $argument))
+                || ($spaced && preg_match($start . $quote . '[^;<>]{0,2000}?' . $quote . '\s*\)?\s*\.\s*(?:' . $quote . '|' . $variable . ')~i', $argument))
+                || ($name === 'eval' && preg_match($start . $quote . '~i', $argument))
+                || ($spaced && preg_match($start . '(?:' . $quote . '|[\w\\\\]+\s*\()[^;<>]{0,2000}\)\s*(?:;|\?>|\{|&&|\|\||or\s+(?:die|exit)\b)~i', $argument))
+                // A shell command can itself contain ; < and >. Only a complete quoted argument may.
+                || ($spaced && preg_match($start . $text . '(?:\s*+[,.](?:' . $text . '|[^;<>"\'()]|\([^;<>()]{0,200}\))*+)?\s*\)\s*(?:;|\?>|\{|&&|\|\||or\s+(?:die|exit)\b)~is', $argument))) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private function containsSuspiciousScript(string $value): bool
     {
+        // Google Tag Manager's own fallback frame is hidden by design. Only its exact published form is skipped.
+        $value = (string) preg_replace('~<noscript>\s*<iframe\s+src="https://www\.googletagmanager\.com/ns\.html\?id=GTM-[A-Z0-9]{4,12}(?:&(?:amp;)?gtm_(?:auth|preview|cookies_win)=[\w.-]{1,64}){0,3}"\s+height="0"\s+width="0"\s+style="display:\s*none;\s*visibility:\s*hidden;?"\s*>\s*</iframe>\s*</noscript>~', '', $value);
+
         if (preg_match('~<script\b[^>]*>.*?(?:eval\s*\(|atob\s*\(|document\.write|fromCharCode)~is', $value)) {
             return true;
         }
 
-        if (preg_match('~<script\b[^>]*(?:eval\s*\(|atob\s*\(|document\.write|fromCharCode|src\s*=\s*["\']?https?://[^"\'>\s]+(?:\.ru|\.cn|\.top|\.xyz|\.click|/gate|/inject))~is', $value)) {
+        if (preg_match('~<script\b[^>]*(?:eval\s*\(|atob\s*\(|document\.write|fromCharCode|src\s*=\s*["\']?(?:https?:)?//[^"\'>\s]+(?:\.ru|\.cn|\.top|\.xyz|\.click|/gate|/inject))~is', $value)) {
             return true;
         }
 
@@ -801,12 +1191,13 @@ final class DatabaseScanner
             return true;
         }
 
-        return (bool) preg_match('~\bon(?:error|load)\s*=|javascript\s*:~i', $value);
+        // Skip only a complete quoted no-op href. Continue checking the rest of the row.
+        return (bool) preg_match('~\shref\s*=\s*(["\x27])javascript:void\(0\)\1(*SKIP)(*F)|\bon(?:error|load)\s*=|javascript\s*:~i', $value);
     }
 
     private function containsSuspiciousIframeSource(string $value): bool
     {
-        if (!preg_match_all('~<iframe\b[^>]*\bsrc\s*=\s*["\']?(https?://[^"\'<>\s]+)~is', $value, $matches)) {
+        if (!preg_match_all('~<iframe\b[^>]*\bsrc\s*=\s*["\']?((?:https?:)?//[^"\'<>\s]+)~is', $value, $matches)) {
             return false;
         }
 
@@ -956,8 +1347,13 @@ final class DatabaseScanner
     /**
      * @param mixed $value
      */
-    private function flattenText($value): string
+    private function flattenText($value, int $depth = 0, ?int &$budget = null): string
     {
+        // A stored value can contain itself or repeat a part without end.
+        $budget = $budget ?? 200000;
+        if (--$budget < 0 || $depth > 32) {
+            return '';
+        }
         if (is_scalar($value)) {
             return (string) $value;
         }
@@ -969,7 +1365,7 @@ final class DatabaseScanner
         $parts = [];
         foreach ($value as $key => $item) {
             $parts[] = (string) $key;
-            $parts[] = $this->flattenText($item);
+            $parts[] = $this->flattenText($item, $depth + 1, $budget);
         }
 
         return implode(' ', array_filter($parts, static function (string $part): bool {

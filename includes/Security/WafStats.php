@@ -13,7 +13,7 @@ use ShieldX\Storage\FileStorage;
 final class WafStats
 {
     private const MAX_LOG_LINE_BYTES = 65536;
-    private const STATE_VERSION = 3;
+    private const STATE_VERSION = 11;
     private const STATE_TRANSIENT_TTL = 172800;
     private const RECENT_EVENT_POOL_MIN = 50;
 
@@ -40,7 +40,7 @@ final class WafStats
         $ruleHits = isset($state['rule_hits']) && is_array($state['rule_hits']) ? $state['rule_hits'] : [];
         $events = isset($state['recent_events']) && is_array($state['recent_events']) ? $state['recent_events'] : [];
         arsort($ruleHits);
-        $recentClients = $this->recentClients($events, 10);
+        $recentClients = $this->recentClients($state['client_events'] ?? [], 10);
 
         $summary = [
             'total_hits' => (int) ($state['total_hits'] ?? 0),
@@ -83,9 +83,22 @@ final class WafStats
     private function stateMatchesFiles(array $state, array $files, int $windowSeconds, int $eventLimit): bool
     {
         if ((int) ($state['version'] ?? 0) !== self::STATE_VERSION
+            || (int) ($state['recheck_at'] ?? PHP_INT_MAX) <= time()
             || (int) ($state['window_seconds'] ?? 0) !== $windowSeconds
+            || !is_array($state['window_buckets'] ?? null)
             || (int) ($state['event_limit'] ?? 0) !== $eventLimit) {
             return false;
+        }
+
+        foreach (['recent_events', 'client_events'] as $key) {
+            if (!is_array($state[$key] ?? null)) {
+                return false;
+            }
+            foreach ($state[$key] as $event) {
+                if (!is_array($event) || !is_int($event['timestamp'] ?? null) || $event['timestamp'] > time() || !is_string($event['ip'] ?? null)) {
+                    return false;
+                }
+            }
         }
 
         $knownFiles = isset($state['files']) && is_array($state['files']) ? array_keys($state['files']) : [];
@@ -96,12 +109,38 @@ final class WafStats
         foreach ($files as $file) {
             $known = isset($state['files'][$file]) && is_array($state['files'][$file]) ? $state['files'][$file] : [];
             $offset = (int) ($known['offset'] ?? 0);
-            if (!is_file($file) || (int) filesize($file) < $offset) {
+            clearstatcache(true, $file);
+            if ($offset < 0 || !is_file($file) || (int) filesize($file) < $offset
+                || ($offset > 0 && (($known['inode'] ?? null) !== fileinode($file)
+                    || !is_string($known['tail'] ?? null) || $known['tail'] !== $this->processedTail($file, $offset)
+                    || ((int) filesize($file) === ($known['size'] ?? 0) && (int) filemtime($file) !== ($known['mtime'] ?? 0))))) {
                 return false;
             }
         }
 
         return true;
+    }
+
+    // Verify the last processed bytes before trusting a cached append offset after a rewrite.
+    private function processedTail(string $file, int $offset): ?string
+    {
+        $length = min(4096, $offset);
+        if ($length <= 0) {
+            return null;
+        }
+        $stream = fopen($file, 'rb');
+        if (!$stream) {
+            return null;
+        }
+        try {
+            if (fseek($stream, $offset - $length) !== 0) {
+                return null;
+            }
+            $bytes = stream_get_contents($stream, $length);
+            return is_string($bytes) && strlen($bytes) === $length ? hash('sha256', $bytes) : null;
+        } finally {
+            fclose($stream);
+        }
     }
 
     /**
@@ -130,6 +169,7 @@ final class WafStats
             'rule_hits' => [],
             'window_buckets' => [],
             'recent_events' => [],
+            'client_events' => [],
         ];
     }
 
@@ -145,11 +185,6 @@ final class WafStats
             $offset = max(0, (int) ($known['offset'] ?? 0));
             $size = is_file($file) ? (int) filesize($file) : 0;
             if ($size <= $offset) {
-                $state['files'][$file] = [
-                    'offset' => $size,
-                    'size' => $size,
-                    'mtime' => is_file($file) ? (int) filemtime($file) : 0,
-                ];
                 continue;
             }
 
@@ -169,7 +204,9 @@ final class WafStats
             $position = ftell($handle);
             fclose($handle);
             $state['files'][$file] = [
+                'inode' => is_file($file) ? fileinode($file) : null,
                 'offset' => is_int($position) ? $position : $size,
+                'tail' => $this->processedTail($file, is_int($position) ? $position : $size),
                 'size' => $size,
                 'mtime' => is_file($file) ? (int) filemtime($file) : 0,
             ];
@@ -199,18 +236,29 @@ final class WafStats
         }
 
         $state['total_hits'] = (int) ($state['total_hits'] ?? 0) + 1;
-        $timestamp = strtotime((string) ($record['time'] ?? '')) ?: 0;
-        if ($timestamp > 0) {
-            $bucket = (string) ((int) floor($timestamp / 60) * 60);
-            $buckets = isset($state['window_buckets']) && is_array($state['window_buckets']) ? $state['window_buckets'] : [];
-            $buckets[$bucket] = (int) ($buckets[$bucket] ?? 0) + 1;
-            $state['window_buckets'] = $buckets;
+        $time = $record['time'] ?? null;
+        $timestamp = 0;
+        if (is_string($time) && preg_match('/^\d{4}-\d\d-\d\d(?:T\d\d:\d\d:\d\d(?:Z|[+-]\d\d:\d\d)| \d\d:\d\d:\d\d)$/D', $time)) {
+            $parsed = date_parse($time);
+            if (!$parsed['warning_count'] && !$parsed['error_count']) {
+                $timestamp = (int) strtotime($time[10] === ' ' ? $time . ' UTC' : $time);
+            }
+        }
+        $future = $timestamp > time();
+        if ($future) {
+            // The cursor advances past this record. Rebuild when it becomes eligible.
+            $state['recheck_at'] = min($timestamp, $state['recheck_at'] ?? PHP_INT_MAX);
+        } elseif ($timestamp > 0 && $timestamp >= time() - $state['window_seconds']) {
+            $state['window_buckets'][$timestamp] = (int) ($state['window_buckets'][$timestamp] ?? 0) + 1;
         }
 
         $context = isset($record['context']) && is_array($record['context']) ? $record['context'] : [];
         $rules = isset($context['rules']) && is_array($context['rules']) ? $context['rules'] : [];
+        $rules = array_values(array_unique(array_filter($rules, static function ($rule): bool {
+            return is_int($rule) || (is_string($rule) && trim($rule) !== '');
+        })));
         $action = (string) ($context['action'] ?? ($eventName === 'waf.block' ? 'block' : 'log'));
-        $wouldBlock = !empty($context['would_block']);
+        $wouldBlock = filter_var($context['would_block'] ?? false, FILTER_VALIDATE_BOOLEAN);
 
         if ($action === 'block' || $eventName === 'waf.block') {
             $state['blocked_hits'] = (int) ($state['blocked_hits'] ?? 0) + 1;
@@ -228,12 +276,13 @@ final class WafStats
         $state['rule_hits'] = $ruleHits;
 
         $ip = self::contextIp($context);
-        if ($ip === '') {
+        if ($timestamp <= 0 || $future || $ip === '') {
             return;
         }
 
         $events = isset($state['recent_events']) && is_array($state['recent_events']) ? $state['recent_events'] : [];
         $events[] = [
+            'sequence' => $state['total_hits'],
             'fingerprint' => hash('sha256', trim($line)),
             'time' => $record['time'] ?? '',
             'timestamp' => $timestamp,
@@ -253,6 +302,15 @@ final class WafStats
             'expires_at' => (int) ($context['expires_at'] ?? 0),
         ];
         $state['recent_events'] = $this->trimRecentEvents($events, $eventLimit);
+        if ($ip !== 'unknown') {
+            $latest = end($events);
+            $clients = $state['client_events'] ?? [];
+            if (!isset($clients[$ip]) || $clients[$ip]['timestamp'] <= $timestamp) {
+                $clients[$ip] = $latest;
+                $ordered = $this->trimRecentEvents(array_values($clients), 10);
+                $state['client_events'] = array_column(array_slice($ordered, 0, 10), null, 'ip');
+            }
+        }
     }
 
     /**
@@ -261,17 +319,15 @@ final class WafStats
      */
     private function prunedWindowBuckets(array $buckets, int $windowStart): array
     {
-        $minimumBucket = (int) floor($windowStart / 60) * 60;
+        $maximumBucket = time();
         $pruned = [];
 
         foreach ($buckets as $bucket => $count) {
             $bucketStart = (int) $bucket;
-            if ($bucketStart >= $minimumBucket) {
+            if ($bucketStart >= $windowStart && $bucketStart <= $maximumBucket) {
                 $pruned[(string) $bucketStart] = (int) $count;
             }
         }
-
-        ksort($pruned);
 
         return $pruned;
     }
@@ -298,7 +354,8 @@ final class WafStats
         usort(
             $events,
             static function (array $a, array $b): int {
-                return ($b['timestamp'] ?? 0) <=> ($a['timestamp'] ?? 0);
+                return (($b['timestamp'] ?? 0) <=> ($a['timestamp'] ?? 0))
+                    ?: (($b['sequence'] ?? 0) <=> ($a['sequence'] ?? 0));
             }
         );
 
@@ -325,7 +382,7 @@ final class WafStats
             return false;
         }
 
-        if (strlen($line) <= self::MAX_LOG_LINE_BYTES || substr($line, -1) === "\n") {
+        if (substr($line, -1) === "\n") {
             return $line;
         }
 
@@ -359,7 +416,10 @@ final class WafStats
     {
         $ip = trim((string) ($context['ip'] ?? ''));
 
-        return $ip !== '' && $ip !== 'unknown' && filter_var($ip, FILTER_VALIDATE_IP) ? $ip : '';
+        if (!filter_var($ip, FILTER_VALIDATE_IP)) {
+            return '';
+        }
+        return strpos($ip, ':') === false ? $ip : (string) inet_ntop(inet_pton($ip));
     }
 
     /**
@@ -402,17 +462,28 @@ final class WafStats
      */
     private function logFiles(): array
     {
-        $files = glob($this->storage->logDirectory() . '/*.log') ?: [];
+        $files = array_filter(glob($this->storage->logDirectory() . '/*.log') ?: [], static function (string $file): bool {
+            return is_file($file) && preg_match('/^\d{4}-\d{2}-\d{2}\.log$/D', FileStorage::logicalFilename($file)) === 1;
+        });
         usort($files, static function (string $a, string $b): int {
             return strcmp(FileStorage::logicalFilename($b), FileStorage::logicalFilename($a));
         });
 
-        return array_slice($files, 0, 7);
+        // Read oldest first so equal timestamps follow append order across rotations.
+        $logs = [];
+        foreach (array_reverse(array_slice($files, 0, 7)) as $file) {
+            $logical = dirname($file) . '/' . FileStorage::logicalFilename($file);
+            for ($generation = AuditLogger::MAX_ROTATED_LOG_GENERATIONS; $generation > 0; $generation--) {
+                $path = $this->storage->sensitiveFile($logical . '.' . $generation);
+                if ($path !== '' && is_file($path)) {
+                    $logs[] = $path;
+                }
+            }
+            $logs[] = $file;
+        }
+        return $logs;
     }
 
-    /**
-     * @param array<int,string> $files
-     */
     private function summaryStateCacheKey(int $windowSeconds, int $eventLimit): string
     {
         $json = wp_json_encode([

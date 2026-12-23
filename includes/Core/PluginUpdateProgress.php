@@ -18,11 +18,13 @@ final class PluginUpdateProgress
         $offers = [];
         $installed = get_plugins();
         foreach ((array) ($updates->response ?? []) as $plugin => $offer) {
-            if (!empty($offer->package) && !empty($offer->new_version) && !empty($offer->slug)) {
+            if (isset($installed[$plugin]) && !empty($offer->new_version)) {
+                $slug = !empty($offer->slug) ? $offer->slug : basename($plugin, '.php');
                 $offers[$plugin] = [
-                    'slug' => $offer->slug,
-                    'name' => $installed[$plugin]['Name'] ?? $offer->slug,
-                    'skip' => wp_create_nonce('shieldx_skip_backup_' . $plugin . ':' . $offer->new_version),
+                    'slug' => $slug,
+                    'name' => $installed[$plugin]['Name'] ?? $slug,
+                    'noPackage' => empty($offer->package),
+                    'skip' => empty($offer->package) ? '' : wp_create_nonce('shieldx_skip_backup_' . $plugin . ':' . $offer->new_version),
                 ];
             }
         }
@@ -39,6 +41,11 @@ final class PluginUpdateProgress
             'title' => __('Updating plugins', 'xerotact-shield-x-security'),
             'begin' => __('Back up and update', 'xerotact-shield-x-security'),
             'batch' => __('Start selected updates', 'xerotact-shield-x-security'),
+            'next' => __('Continue to next plugin', 'xerotact-shield-x-security'),
+            'missingPackage' => __('The vendor supplied no download package. Check the plugin licence and update access.', 'xerotact-shield-x-security'),
+            'uncertain' => __('The server did not confirm the result. Check the installed version and backup status before retrying.', 'xerotact-shield-x-security'),
+            'waiting' => __('Still waiting for WordPress. Keep this tab open until the server confirms the result.', 'xerotact-shield-x-security'),
+            'dismiss' => __('Close', 'xerotact-shield-x-security'),
             'queued' => __('Waiting to start.', 'xerotact-shield-x-security'),
             'skipping' => __('Skip requested for this update.', 'xerotact-shield-x-security'),
             'done' => __('Update complete.', 'xerotact-shield-x-security'),

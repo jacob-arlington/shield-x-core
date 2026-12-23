@@ -1,12 +1,11 @@
 Cap.js widget assets
 
-SHIELD-X vendors the Cap.js widget browser asset and WASM solver so the optional
+SHIELD-X vendors the Cap.js widget browser asset so the optional
 Human Challenge feature can run without loading JavaScript from a CDN.
 
 - Project: Cap.js
 - Components:
   - `cap-widget` 0.1.56 (`cap.min.js`)
-  - `@cap.js/wasm` 0.0.7 (`cap_wasm_bg.wasm`)
 - Source: https://github.com/tiagozip/cap
 - License: Apache-2.0
 - Upstream GitHub license instruction: "This project is licensed under the
@@ -15,14 +14,13 @@ Human Challenge feature can run without loading JavaScript from a CDN.
   present tiago.
 - Upstream package metadata:
   - `cap-widget` author: Tiago; repository: git+https://github.com/tiagozip/cap.git
-  - `@cap.js/wasm` author: Tiago; repository: git+https://github.com/tiagozip/cap.git
 
 License files included with SHIELD-X:
 
 - `LICENSE-CAP-WIDGET.txt` preserves the upstream package copyright and
   Apache-2.0 notice shipped with `cap-widget` 0.1.56.
 - `LICENSE-APACHE-2.0.txt` is copied from the upstream GitHub `LICENSE` file
-  and applies to both vendored Cap components.
+  and applies to the vendored Cap widget.
 - `cap-widget-src/` contains readable upstream `cap-widget` 0.1.56 source files
   copied from the npm package for reviewer auditability.
 
@@ -34,8 +32,10 @@ WordPress.org compatibility patch:
 - Removed the upstream jsDelivr pako fallback. Browsers without
   `DecompressionStream` can still use an already-present local `window.pako`,
   but SHIELD-X will not load executable code from a CDN.
-- Removed the upstream jsDelivr WASM fallback. SHIELD-X sets
-  `CAP_CUSTOM_WASM_URL` to the bundled local `cap_wasm_bg.wasm` file.
+- Removed the upstream jsDelivr WASM fallback. The SHIELD-X package omits the
+  WASM binary. When `CAP_CUSTOM_WASM_URL` is missing or blank, the loader
+  resolves to null so the worker uses the built-in JavaScript solver without
+  fetching the current page.
 - Preserved upstream copyright, source, and Apache-2.0 attribution in this
   NOTICE, the full Apache-2.0 license file, and the bundled JavaScript header.
 

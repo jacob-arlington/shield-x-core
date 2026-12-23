@@ -18,6 +18,8 @@ final class LoginSecuritySettings
     /** @var array<string,mixed> */
     private $settings;
 
+    private $persisted = false;
+
     /**
      * @param array<string,mixed> $settings
      */
@@ -40,6 +42,7 @@ final class LoginSecuritySettings
             update_option(self::OPTION_NAME, $instance->settings, false);
         }
 
+        $instance->persisted = true;
         RequestCache::rememberOption(self::class, self::OPTION_NAME, $instance);
 
         return $instance;
@@ -156,7 +159,7 @@ final class LoginSecuritySettings
     {
         $token = TwoFactor::randomToken(32);
         $createdAt = time();
-        $this->save([
+        $saved = $this->save([
             'owner_recovery_token_hash' => self::hashOwnerRecoveryToken($token),
             'owner_recovery_token_created_at' => gmdate('c', $createdAt),
             'owner_recovery_token_expires_at' => gmdate('c', $createdAt + self::OWNER_RECOVERY_TOKEN_TTL),
@@ -164,7 +167,7 @@ final class LoginSecuritySettings
             'owner_recovery_token_ip_hash' => self::sanitizeHash($ipHash),
         ]);
 
-        return $token;
+        return $saved ? $token : '';
     }
 
     public function ensureEmergencyRecoveryToken(): string
@@ -180,9 +183,7 @@ final class LoginSecuritySettings
     public function rotateEmergencyRecoveryToken(): string
     {
         $token = TwoFactor::randomToken(32);
-        $this->save(self::emergencyRecoveryFields($token));
-
-        return $token;
+        return $this->save(self::emergencyRecoveryFields($token)) ? $token : '';
     }
 
     /** Prepare the same stored values for a backup-backed Setup change. */
@@ -227,15 +228,24 @@ final class LoginSecuritySettings
     /**
      * @param array<string,mixed> $settings
      */
-    public function save(array $settings): void
+    public function save(array $settings): bool
     {
-        $this->settings = self::normalize(array_merge($this->settings, $settings));
-
-        if (function_exists('update_option')) {
-            update_option(self::OPTION_NAME, $this->settings, false);
+        $current = $this->settings;
+        if ($this->persisted && function_exists('get_option')) {
+            $current = get_option(self::OPTION_NAME, null);
+            if (!is_array($current)) {
+                return false;
+            }
+        }
+        $next = self::normalize(array_merge($current, $settings));
+        if (!function_exists('update_option') || !RequestCache::confirmOptionWrite(self::OPTION_NAME, $next, update_option(self::OPTION_NAME, $next, false))) {
+            return false;
         }
 
+        $this->persisted = true;
+        $this->settings = $next;
         RequestCache::rememberOption(self::class, self::OPTION_NAME, $this);
+        return true;
     }
 
     public static function hashOwnerRecoveryToken(string $token): string
@@ -268,7 +278,7 @@ final class LoginSecuritySettings
     {
         $recoveryEmail = self::sanitizeEmail((string) ($settings['recovery_email'] ?? ''));
 
-        if ($recoveryEmail !== '' && $recoveryEmail === self::adminEmail()) {
+        if (self::isAdminEmail($recoveryEmail)) {
             $recoveryEmail = '';
         }
 
@@ -328,8 +338,11 @@ final class LoginSecuritySettings
 
         $clean = [];
         foreach ($roles as $role) {
-            $role = strtolower(trim((string) $role));
-            if (preg_match('/^[a-z0-9_][a-z0-9_-]{0,63}$/', $role) === 1) {
+            if (!is_string($role)) {
+                continue;
+            }
+            $role = strtolower(trim($role));
+            if (self::validRole($role)) {
                 $clean[$role] = $role;
             }
         }
@@ -338,16 +351,34 @@ final class LoginSecuritySettings
         return array_values($clean);
     }
 
+    private static function validRole(string $role): bool
+    {
+        return preg_match('/^[a-z0-9_][a-z0-9_-]{0,63}$/D', $role) === 1;
+    }
+
+    public static function validRoleList($roles): bool
+    {
+        if (!is_array($roles) || array_values($roles) !== $roles) {
+            return false;
+        }
+        foreach ($roles as $role) {
+            if (!is_string($role) || !self::validRole(strtolower(trim($role)))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
      * @param mixed $value
      */
     private static function toBool($value): bool
     {
         if (is_string($value)) {
-            return !in_array(strtolower($value), ['0', 'false', 'no', 'off'], true);
+            return in_array(strtolower(trim($value)), ['1', 'true', 'yes', 'on'], true);
         }
 
-        return (bool) $value;
+        return $value === true || $value === 1;
     }
 
     private static function sanitizeEmail(string $email): string
@@ -359,6 +390,11 @@ final class LoginSecuritySettings
         }
 
         return filter_var($email, FILTER_VALIDATE_EMAIL) ? $email : '';
+    }
+
+    public static function isAdminEmail(string $email): bool
+    {
+        return trim($email) !== '' && strcasecmp(trim($email), self::adminEmail()) === 0;
     }
 
     private static function adminEmail(): string

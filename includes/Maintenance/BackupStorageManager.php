@@ -12,6 +12,7 @@ use ShieldX\Storage\FileStorage;
 
 final class BackupStorageManager
 {
+    private const CLEANUP_OPTION = 'shieldx_drive_cleanup_pending';
     private const CATALOG_FILE = 'google-drive-catalog.json';
     private const CATALOG_INDEX_FILE = 'google-drive-catalog-index.json';
     private const CATALOG_SHARD_DIRECTORY = 'google-drive-catalog';
@@ -52,6 +53,11 @@ final class BackupStorageManager
     public static function fromWordPress(): self
     {
         return new self(FileStorage::fromWordPress());
+    }
+
+    public function driveDestination(): string
+    {
+        return ScheduledTransferQueue::destination($this->googleSettings);
     }
 
     /** @return array<string,mixed> */
@@ -144,9 +150,11 @@ final class BackupStorageManager
         $details['scope_mode'] = $manifest['setup_mode'];
         $entry = [
             'restore_id' => $id, 'created_at' => $manifest['created_at'], 'reason' => $manifest['reason'],
+            'created_us' => (string) ($manifest['created_us'] ?? ''),
             'snapshot_scope' => 'setup_changes', 'snapshot_mode' => 'targeted', 'archive_format' => 'parts-v2',
             'files_count' => count($files), 'files' => $files, 'bytes_exported' => $manifest['bytes_exported'],
             'scope_summary' => $details, 'google_folder_id' => $folder, 'uploaded_at' => self::now(),
+            'destination' => $this->driveDestination(),
         ];
         if (!$this->updateCatalogLocked(static function (array &$catalog) use ($id, $entry): bool {
             if (isset($catalog['restore_points'][$id])) {
@@ -279,7 +287,8 @@ final class BackupStorageManager
         if ($stage === 'restore') {
             $archiveId = (string) ($entry['archive_google_file_id'] ?? '');
             if ($archiveId !== '') {
-                $objects[] = ['id' => $archiveId, 'size' => (int) ($entry['archive_size'] ?? -1), 'md5Checksum' => (string) ($entry['archive_md5_checksum'] ?? '')];
+                $objects[] = ['id' => $archiveId, 'size' => (int) ($entry['archive_size'] ?? -1),
+                    'md5Checksum' => (string) ($entry['archive_md5_checksum'] ?? ''), 'sha256Checksum' => (string) ($entry['archive_sha256_checksum'] ?? '')];
                 $manifestSeen = true;
                 $stage = 'database';
             } else {
@@ -293,7 +302,8 @@ final class BackupStorageManager
                 if (!is_array($file) || empty($file['google_file_id']) || (int) ($file['size'] ?? -1) < 0) {
                     return $failure;
                 }
-                $objects[] = ['id' => (string) $file['google_file_id'], 'size' => (int) $file['size'], 'md5Checksum' => (string) ($file['md5_checksum'] ?? '')];
+                $objects[] = ['id' => (string) $file['google_file_id'], 'size' => (int) $file['size'],
+                    'md5Checksum' => (string) ($file['md5_checksum'] ?? ''), 'sha256Checksum' => (string) ($file['sha256'] ?? '')];
                 $manifestSeen = $manifestSeen || ($prefix === '' && (string) ($file['relative_path'] ?? '') === 'manifest.json');
                 $databaseSeen = $databaseSeen || $prefix !== '';
                 $position++;
@@ -325,7 +335,8 @@ final class BackupStorageManager
                     if (empty($file['google_file_id']) || (int) ($file['size'] ?? -1) < 0) {
                         return $failure;
                     }
-                    $objects[] = ['id' => (string) $file['google_file_id'], 'size' => (int) $file['size'], 'md5Checksum' => (string) ($file['md5_checksum'] ?? '')];
+                    $objects[] = ['id' => (string) $file['google_file_id'], 'size' => (int) $file['size'],
+                        'md5Checksum' => (string) ($file['md5_checksum'] ?? ''), 'sha256Checksum' => (string) ($file['sha256'] ?? '')];
                     $manifestSeen = $manifestSeen || ($prefix === '' && (string) ($file['relative_path'] ?? '') === 'manifest.json');
                     $databaseSeen = $databaseSeen || $prefix !== '';
                     $position++;
@@ -344,7 +355,8 @@ final class BackupStorageManager
             if ($databaseId === '') {
                 $stage = 'done';
             } elseif ($remoteId !== '') {
-                $objects[] = ['id' => $remoteId, 'size' => (int) ($entry['database_size'] ?? -1), 'md5Checksum' => (string) ($entry['database_md5_checksum'] ?? '')];
+                $objects[] = ['id' => $remoteId, 'size' => (int) ($entry['database_size'] ?? -1),
+                    'md5Checksum' => (string) ($entry['database_md5_checksum'] ?? ''), 'sha256Checksum' => (string) ($entry['database_sha256_checksum'] ?? '')];
                 $databaseSeen = true;
                 $stage = 'done';
             } else {
@@ -370,8 +382,7 @@ final class BackupStorageManager
     {
         $indexPath = $this->catalogIndexPath();
         if (is_file($indexPath)) {
-            $size = @filesize($indexPath);
-            $raw = is_int($size) && $size <= 8388608 && is_readable($indexPath) ? file_get_contents($indexPath) : false;
+            $raw = self::readMetadataBytes($indexPath, 8388608);
             $index = is_string($raw) ? \ShieldX\Support\Json::decodeArrayRaw($raw, 0) : null;
             if (!is_array($index) || (int) ($index['version'] ?? 0) !== 2 || empty($index['catalog_hmac']) || !hash_equals((string) $index['catalog_hmac'], $this->catalogHmac($index))) {
                 return null;
@@ -381,8 +392,7 @@ final class BackupStorageManager
                 return [];
             }
             $path = is_array($metadata) ? $this->catalogRecordPath('restore_points', $restoreId, $metadata) : '';
-            $size = is_file($path) ? @filesize($path) : false;
-            $raw = is_int($size) && $size <= 8388608 && is_readable($path) ? file_get_contents($path) : false;
+            $raw = self::readMetadataBytes($path, 8388608);
             $record = is_string($raw) ? \ShieldX\Support\Json::decodeArrayRaw($raw, 0) : null;
             if (!is_array($metadata) || !is_array($record) || strlen((string) $raw) !== (int) ($metadata['bytes'] ?? -1) || !hash_equals((string) ($metadata['sha256'] ?? ''), hash('sha256', (string) $raw)) || (string) ($record['restore_id'] ?? '') !== $restoreId) {
                 return null;
@@ -432,6 +442,7 @@ final class BackupStorageManager
         $setupEvents = (string) ($manifest['scope_events']['status'] ?? '');
         $requiresDatabaseArchive = !empty($manifest['include_database'])
             && !(($manifest['snapshot_scope'] ?? '') === 'setup_changes' && in_array($setupEvents, ['captured_empty', 'unchanged'], true));
+        $databaseFormat = '';
         if ($requiresDatabaseArchive) {
             if ($this->targetedUploadPinsEnabled()) {
                 try {
@@ -446,12 +457,14 @@ final class BackupStorageManager
             if ($path === '' || (string) ($database['id'] ?? '') === '' || (string) ($database['name'] ?? '') !== basename($path) || (int) ($database['size'] ?? -1) !== (int) filesize($path) || preg_match('/^[a-f0-9]{32}$/', strtolower((string) ($database['md5Checksum'] ?? ''))) !== 1) {
                 return $failure;
             }
+            $databaseFormat = $this->databaseBackupArchiveFormat($path);
         } elseif ($databaseId !== '' || $database !== []) {
             return $failure;
         }
         $entry = [
             'restore_id' => $restoreId,
             'created_at' => (string) ($manifest['created_at'] ?? ''),
+            'created_us' => (string) ($manifest['created_us'] ?? ''),
             'reason' => (string) ($manifest['reason'] ?? ''),
             'files_count' => $fileCount,
             'hashes_count' => (int) ($manifest['hashes_count'] ?? 0),
@@ -465,9 +478,10 @@ final class BackupStorageManager
             'database_warning_details' => $this->sanitizeWarningDetails((array) ($manifest['database_backup']['warning_details'] ?? [])),
             'database_google_file_id' => (string) ($database['id'] ?? ''),
             'database_file_name' => (string) ($database['name'] ?? ''),
-            'database_archive_format' => $databaseId !== '' ? $this->databaseBackupArchiveFormat($path) : '',
+            'database_archive_format' => $databaseFormat,
             'database_size' => (int) ($database['size'] ?? 0),
             'database_md5_checksum' => strtolower((string) ($database['md5Checksum'] ?? '')),
+            'database_sha256_checksum' => strtolower((string) ($database['sha256Checksum'] ?? '')),
             'truncated' => false,
             'google_folder_id' => $rootFolderId,
             'archive_format' => 'parts-v2',
@@ -508,7 +522,9 @@ final class BackupStorageManager
             'mode' => $this->settings->mode(),
             'uses_google' => $this->settings->usesGoogle(),
             'keeps_local' => $this->settings->keepsLocal(),
-            'google' => $this->googleSettings->summary(),
+            'google' => $this->googleSettings->summary() + [
+                'pending_cleanup' => count((array) get_option(self::CLEANUP_OPTION, [])),
+            ],
             'remote_counts' => [
                 'database_backups' => count((array) ($catalog['database_backups'] ?? [])),
                 'restore_points' => count((array) ($catalog['restore_points'] ?? [])),
@@ -521,10 +537,24 @@ final class BackupStorageManager
      */
     public function saveMode(string $mode, bool $exactName = false): array
     {
+        if (BackupStorageSettings::sanitizeMode($mode) !== strtolower(trim($mode))) {
+            return [
+                'ok' => false,
+                'mode' => $this->settings->mode(),
+                'message' => __('Select a valid backup destination.', 'xerotact-shield-x-security'),
+            ];
+        }
         $mode = BackupStorageSettings::sanitizeMode($mode);
-        if (in_array($mode, [BackupStorageSettings::MODE_GOOGLE, BackupStorageSettings::MODE_BOTH], true) && !$this->googleReady()) {
-            $this->settings->save(['mode' => BackupStorageSettings::MODE_LOCAL], $exactName);
+        $unavailable = in_array($mode, [BackupStorageSettings::MODE_GOOGLE, BackupStorageSettings::MODE_BOTH], true) && !$this->googleReady();
+        if (!$this->settings->save(['mode' => $unavailable ? BackupStorageSettings::MODE_LOCAL : $mode], $exactName)) {
+            return [
+                'ok' => false,
+                'mode' => $this->settings->mode(),
+                'message' => __('Could not save the backup destination. Check the current setting and retry.', 'xerotact-shield-x-security'),
+            ];
+        }
 
+        if ($unavailable) {
             return [
                 'ok' => false,
                 'mode' => BackupStorageSettings::MODE_LOCAL,
@@ -532,8 +562,9 @@ final class BackupStorageManager
             ];
         }
 
-        $this->settings->save(['mode' => $mode], $exactName);
-
+        if ($mode !== BackupStorageSettings::MODE_LOCAL) {
+            $this->resumeMatchingTransfers();
+        }
         return [
             'ok' => true,
             'mode' => $mode,
@@ -563,7 +594,9 @@ final class BackupStorageManager
             return $result;
         }
 
-        $this->googleSettings->saveDeviceAuthorization($result);
+        if (!$this->googleSettings->saveDeviceAuthorization($result)) {
+            return ['ok' => false, 'message' => __('Could not save the Google Drive sign-in request. Reload and start sign-in again.', 'xerotact-shield-x-security')];
+        }
 
         return $result;
     }
@@ -581,10 +614,41 @@ final class BackupStorageManager
             ];
         }
 
+        $settings = $this->googleSettings->all();
+        $now = time();
+        if (strtotime($settings['device_expires_at']) <= $now) {
+            $this->googleSettings->save([
+                'status' => GoogleDriveSettings::STATUS_DISCONNECTED,
+                'device_code' => '', 'device_user_code' => '', 'device_verification_url' => '',
+                'device_expires_at' => '', 'device_poll_after' => 0, 'last_status' => 'expired_token',
+            ]);
+            return ['ok' => false, 'status' => 'expired_token', 'message' => __('Google authorization expired. Start sign-in again.', 'xerotact-shield-x-security')];
+        }
+        $interval = (int) $settings['device_interval'];
+        if ($settings['device_poll_after'] > $now || !$this->googleSettings->save(['device_poll_after' => $now + $interval])) {
+            return ['ok' => false, 'status' => 'authorization_pending', 'message' => __('Please wait before checking Google authorization again.', 'xerotact-shield-x-security')];
+        }
         $result = $this->google->completeDeviceAuthorization($deviceCode);
         if (empty($result['ok'])) {
-            $this->googleSettings->recordStatus((string) ($result['status'] ?? 'auth_pending'), (string) ($result['message'] ?? 'Google authorization is not complete.'));
-
+            if (in_array($result['status'] ?? '', ['access_denied', 'expired_token', 'code_already_exchanged', 'missing_refresh_token'], true)) {
+                if (!$this->googleSettings->save([
+                    'status' => GoogleDriveSettings::STATUS_DISCONNECTED,
+                    'device_code' => '', 'device_user_code' => '', 'device_verification_url' => '',
+                    'device_expires_at' => '', 'device_poll_after' => 0,
+                    'last_status' => $result['status'], 'last_error' => $result['message'],
+                ])) {
+                    return ['ok' => false, 'message' => __('Could not clear the Google Drive sign-in request. Reload and try again.', 'xerotact-shield-x-security')];
+                }
+                return $result;
+            }
+            if (($result['status'] ?? '') === 'slow_down') {
+                $interval += 5;
+            }
+            $this->googleSettings->save([
+                'device_interval' => $interval, 'device_poll_after' => time() + $interval,
+                'last_status' => (string) ($result['status'] ?? 'auth_pending'),
+                'last_error' => (string) ($result['message'] ?? ''), 'last_sync_at' => gmdate('c'),
+            ]);
             return $result;
         }
 
@@ -605,10 +669,11 @@ final class BackupStorageManager
         ]));
         $client = new GoogleDriveClient($pending);
         $about = $client->about();
-        $root = $client->ensureRootFolder();
+        $root = empty($about['ok']) ? [] : $client->ensureRootFolder();
 
         if (empty($about['ok']) || empty($root['ok'])) {
             $message = (string) ($about['message'] ?? $root['message'] ?? 'Google Drive setup could not be verified.');
+            $pending->clearAccessTokenCache();
             $this->googleSettings->recordStatus('connection_verify_failed', $message);
 
             return [
@@ -617,12 +682,22 @@ final class BackupStorageManager
             ];
         }
 
-        $this->googleSettings->saveConnected($refreshToken, (string) ($about['email'] ?? ''), (string) ($root['id'] ?? ''));
+        if (!$this->googleSettings->saveConnected($refreshToken, (string) ($about['email'] ?? ''), (string) ($root['id'] ?? ''))) {
+            $pending->clearAccessTokenCache();
+            return ['ok' => false, 'message' => __('Could not save the Google Drive connection. Check the current account and restart sign-in.', 'xerotact-shield-x-security')];
+        }
 
+        $this->resumeMatchingTransfers();
         return [
             'ok' => true,
             'message' => 'Google Drive connected.',
         ];
+    }
+
+    private function resumeMatchingTransfers(): void
+    {
+        ScheduledTransferQueue::schedule(ScheduledBackupRunner::HOOK);
+        ScheduledTransferQueue::schedule(ScheduledRestorePointRunner::HOOK);
     }
 
     /**
@@ -630,13 +705,27 @@ final class BackupStorageManager
      */
     public function disconnectGoogle(): array
     {
+        if (!$this->googleSettings->isCurrent()) {
+            return ['ok' => false, 'message' => __('The Google Drive connection changed. Reload before disconnecting.', 'xerotact-shield-x-security')];
+        }
         $revoke = $this->google->revokeRefreshToken();
-        $this->googleSettings->disconnect();
-        $this->settings->save(['mode' => BackupStorageSettings::MODE_LOCAL]);
+        $disconnected = $this->googleSettings->disconnect();
+        // A failed credentials write can still fall back to local storage for the
+        // same account. A replacement connection owns its own destination.
+        $local = $this->googleSettings->isCurrent() && $this->settings->save(['mode' => BackupStorageSettings::MODE_LOCAL]);
+
+        $message = 'Google Drive disconnected.';
+        if (!$disconnected && !$local) {
+            $message = __('Could not remove the saved Google Drive connection or switch backups to local storage. Retry disconnecting and check the backup destination.', 'xerotact-shield-x-security');
+        } elseif (!$disconnected) {
+            $message = __('Backups are set to local storage. Could not remove the saved Google Drive connection. Retry disconnecting.', 'xerotact-shield-x-security');
+        } elseif (!$local) {
+            $message = __('The saved Google Drive connection was removed. Select local storage and save the backup destination again.', 'xerotact-shield-x-security');
+        }
 
         $result = [
-            'ok' => true,
-            'message' => 'Google Drive disconnected.',
+            'ok' => $disconnected && $local,
+            'message' => $message,
         ];
 
         if (empty($revoke['ok'])) {
@@ -659,12 +748,297 @@ final class BackupStorageManager
             return $result;
         }
 
-        $this->googleSettings->recordStatus('test_ok', '');
+        $this->retryDriveCleanup();
+        if (!$this->googleSettings->recordStatus('test_ok', '')) {
+            return ['ok' => false, 'message' => __('The Google Drive test result could not be saved. Reload and check the current connection.', 'xerotact-shield-x-security')];
+        }
 
         return [
             'ok' => true,
             'message' => 'Google Drive connection works.',
         ];
+    }
+
+    /** Reconcile a signed catalog receipt before repeating an upload. The queue sends its own parents; other callers can ask for them. */
+    public function deliverScheduled(string $id, array $local, string $destination, bool $sendParents = false): array
+    {
+        $site = strpos($id, 'restore-') === 0;
+        $key = $site ? 'restore_id' : 'backup_id';
+        $local[$key] = $id;
+        $local['destination'] = $destination;
+        $local['defer_cleanup'] = true;
+        if ($destination === ScheduledTransferQueue::UNBOUND || $destination === '') {
+            return $this->withStorageState($local, 'local', 'paused',
+                __('This older job has no recorded Drive destination. The backup was kept locally. Confirm Drive settings and start a new backup for a remote copy.', 'xerotact-shield-x-security'));
+        }
+        if (!$this->settings->usesGoogle() || $destination !== $this->driveDestination()) {
+            return $this->withStorageState($local, $this->settings->mode(), 'paused',
+                __('The Google Drive destination changed. Reconnect the original destination to resume this transfer.', 'xerotact-shield-x-security'));
+        }
+        $catalog = $this->readCatalog();
+        if ($this->catalogReadFailed) {
+            return $this->withStorageState($local, $this->settings->mode(), 'paused',
+                __('Check the Drive catalog before retrying this backup.', 'xerotact-shield-x-security'));
+        }
+        $entry = $catalog[$site ? 'restore_points' : 'database_backups'][$id] ?? [];
+        $digest = (string) ($local['archive_sha256'] ?? '');
+        if (!$site) {
+            $path = $this->localDatabaseBackupPath($id);
+            $current = $path !== '' ? (string) hash_file('sha256', $path) : '';
+            // Older cursors have no digest. Bind cleanup to the file seen before delivery.
+            if (!isset($local['archive_sha256']) && $path !== '') {
+                $digest = $current;
+                $local['archive_sha256'] = $digest;
+            }
+            if (isset($local['archive_sha256']) && ($digest === '' || ($path !== '' && !hash_equals($digest, $current))
+                || (!empty($entry['sha256_checksum']) && !hash_equals($digest, $entry['sha256_checksum'])))) {
+                $local['ok'] = false;
+                $local['status'] = 'failed';
+                $local['transfer_blocked'] = true;
+                return $this->withStorageState($local, $this->settings->mode(), 'failed',
+                    __('The database archive changed after capture. The local file was retained. Create a new backup.', 'xerotact-shield-x-security'));
+            }
+        }
+        if ($entry) {
+            $check = $this->verifyScheduledReceipt($id, $entry, $site, $destination);
+            if (empty($check['ok'])) {
+                if (!empty($check['receipt_mismatch']) || ($check['status'] ?? '') === 'missing') {
+                    $local['transfer_blocked'] = true;
+                    $local['receipt_mismatch'] = true;
+                    return $this->withStorageState($local, $this->settings->mode(), 'failed', $check['message']);
+                }
+                $local['waiting_for_parent'] = !empty($check['waiting_for_parent']);
+                return $this->withStorageState($local, $this->settings->mode(), 'paused', $check['message']);
+            }
+            $local['status'] = 'completed';
+            $local['ok'] = true;
+            $local['message'] = __('Existing Google Drive backup verified.', 'xerotact-shield-x-security');
+            $result = $this->withStorageState($local, $this->settings->mode(), 'uploaded');
+        } elseif (empty($local['ok'])) {
+            $local['transfer_blocked'] = true;
+            return $this->withStorageState($local, $this->settings->mode(), 'failed',
+                (string) ($local['message'] ?? __('The local backup is unavailable.', 'xerotact-shield-x-security')));
+        } else {
+            $result = $site ? $this->handleRestorePointCreated($local, $sendParents) : $this->handleDatabaseBackupCreated($local);
+        }
+        if (($result['remote_status'] ?? '') === 'uploaded' && !$this->settings->keepsLocal() && !$this->targetedUploadPinsEnabled()) {
+            // The worker invokes this only after the cursor or pending record is durably cleared.
+            $result['retire_local'] = function () use ($site, $id, $destination, $digest): void {
+                if ($this->settings->keepsLocal($destination)) {
+                    return;
+                }
+                if ($site) {
+                    $this->retireUploadedPoint($id, $destination);
+                    return;
+                }
+                $path = $this->localDatabaseBackupPath($id);
+                if ($path !== '' && $digest !== '') {
+                    (new DatabaseBackupManager(null, $this->storage))->retireUploadedArchive($path, $digest);
+                }
+            };
+        }
+        return $result;
+    }
+
+    private function retireUploadedPoint(string $id, string $destination): void
+    {
+        $catalog = $this->readCatalog();
+        if ($this->catalogReadFailed) {
+            return;
+        }
+        $database = new DatabaseBackupManager(null, $this->storage);
+        $points = new RestorePointManager($this->storage, $database);
+        $points->retireUploadedChain($id, $destination, $catalog['restore_points'] ?? [], function (array $entry) use ($database): void {
+            $path = $this->localDatabaseBackupPath((string) $entry['database_backup_id']);
+            if ($path !== '' && !empty($entry['database_md5_checksum'])) {
+                $database->retireUnreferencedArchiveUnderInventoryLock($path, (string) ($entry['database_sha256_checksum'] ?? ''), $entry['database_md5_checksum']);
+            }
+        });
+    }
+
+    private function verifyScheduledReceipt(string $id, array $entry, bool $site, string $destination): array
+    {
+        $mismatch = ['ok' => false, 'receipt_mismatch' => true,
+            'message' => __('The existing Drive receipt does not match this backup or destination.', 'xerotact-shield-x-security')];
+        if (($entry[$site ? 'restore_id' : 'backup_id'] ?? '') !== $id || ($entry['destination'] ?? '') !== $destination) {
+            return $mismatch;
+        }
+        if (!$site) {
+            $path = $this->localDatabaseBackupPath($id);
+            if ($path !== '' && !hash_equals((string) ($entry['md5_checksum'] ?? ''), (string) md5_file($path))) {
+                return $mismatch;
+            }
+            return $this->verifyDatabaseBackupGoogleFile($entry);
+        }
+        $path = $this->storage->restoreManifest($this->restorePointDirectory() . '/' . $id);
+        if (is_file($path) && !hash_equals((string) ($entry['manifest_sha256'] ?? ''), (string) hash_file('sha256', $path))) {
+            return $mismatch;
+        }
+        $database = $this->localDatabaseBackupPath((string) ($entry['database_backup_id'] ?? ''));
+        if ($database !== '' && !hash_equals((string) ($entry['database_md5_checksum'] ?? ''), (string) md5_file($database))) {
+            return $mismatch;
+        }
+        if (is_file($path) && !$this->generationValid($this->readJson($path), $id, dirname($path), $database !== '', $database)) {
+            return $mismatch;
+        }
+        $parents = $this->verifyRemoteParents($entry);
+        return empty($parents['ok']) ? $parents : $this->verifyRestorePointGoogleFiles($entry, true);
+    }
+
+    /** A local-only or pre-upgrade baseline may have no parent at this destination. */
+    public function scheduledBaseAvailable(string $id): bool
+    {
+        $destination = $this->driveDestination();
+        $pending = ScheduledTransferQueue::pending(ScheduledRestorePointRunner::HOOK);
+        if (isset($pending[$id])) {
+            return empty($pending[$id]['blocked']) && empty($pending[$id]['waiting_for_parent'])
+                && ($pending[$id]['destination'] ?? '') === $destination;
+        }
+        $entry = $this->restorePointCatalogEntry($id);
+        return ($entry['destination'] ?? '') === $destination && !$this->remoteChainMissing($id);
+    }
+
+    /**
+     * Other new points keep a local baseline that never reached Drive. Otherwise every point made while
+     * Drive is full or signed out would be a full copy. The upload sends such a baseline first.
+     */
+    public function newPointCanUseBase(string $id): bool
+    {
+        if (!$this->googleReady()) {
+            return true;
+        }
+        if ($this->unsendable($id)) {
+            return false;
+        }
+        if ($this->scheduledBaseAvailable($id)) {
+            return true;
+        }
+        $unsent = $this->unsentPoints($id);
+        if (!$unsent) {
+            return false;
+        }
+        foreach ($unsent as $point) {
+            // A baseline that cannot be sent would hold back every later point.
+            if ($this->unsendable($point['restore_id'])
+                || ($point['database_backup_id'] !== '' && $this->localDatabaseBackupPath($point['database_backup_id']) === '')) {
+                return false;
+            }
+        }
+        $parent = $unsent[0]['base_restore_id'];
+
+        return $parent === '' || (!$this->unsendable($parent) && $this->scheduledBaseAvailable($parent));
+    }
+
+    /** An upload found this local point damaged, or a parent deleted from Drive, so new points need a full copy. */
+    private function unsendable(string $id): bool
+    {
+        return (bool) get_transient('shieldx_unsendable_' . $id) && !$this->restorePointCatalogEntry($id);
+    }
+
+    /**
+     * The local points from this one down to its first ancestor known to Drive or the transfer queue, oldest first.
+     * With $queued, points waiting normally in the queue are included, because its next retry can be hours away.
+     * @return array<int,array<string,string>> Empty when the point is already known or a local ancestor is missing.
+     */
+    private function unsentPoints(string $id, bool $queued = false): array
+    {
+        $points = $this->readCatalog()['restore_points'] ?? [];
+        $pending = ScheduledTransferQueue::pending(ScheduledRestorePointRunner::HOOK);
+        $unsent = [];
+        while ($id !== '' && !isset($points[$id])
+            && (!isset($pending[$id]) || ($queued && !ScheduledTransferQueue::needsAttention($pending[$id])))) {
+            $directory = $this->restorePointDirectory() . '/' . $id;
+            $manifest = isset($unsent[$id]) ? [] : $this->readJson($this->storage->restoreManifest($directory));
+            if (($manifest['restore_id'] ?? '') !== $id) {
+                return [];
+            }
+            $parent = ($manifest['snapshot_mode'] ?? '') === 'incremental' ? (string) ($manifest['base_restore_id'] ?? '') : '';
+            if ($parent === '' && ($manifest['snapshot_mode'] ?? '') === 'incremental') {
+                return [];
+            }
+            $unsent[$id] = ['restore_id' => $id, 'path' => $directory, 'base_restore_id' => $parent,
+                'database_backup_id' => (string) ($manifest['database_backup']['backup_id'] ?? '')];
+            $id = $parent;
+        }
+
+        return array_reverse(array_values($unsent));
+    }
+
+    /** Upload local parents that never reached Drive. Each finished parent is kept, so a later upload continues. */
+    private function uploadUnsentParents(string $id): string
+    {
+        $deadline = microtime(true) + 60;
+        // The queue settles a point that was sent here from its catalog receipt.
+        foreach ($this->unsentPoints($id, true) as $point) {
+            if (microtime(true) >= $deadline) {
+                return '';
+            }
+            $sent = $this->handleRestorePointCreated($point + ['ok' => true, 'defer_cleanup' => true]);
+            if (($sent['remote_status'] ?? '') !== 'uploaded') {
+                if (!empty($sent['transfer_blocked'])) {
+                    // Damaged or incomplete, so the next point starts a new full copy.
+                    set_transient('shieldx_unsendable_' . $point['restore_id'], 1, 30 * 86400);
+                }
+                return (string) ($sent['storage_message'] ?? '');
+            }
+        }
+
+        return '';
+    }
+
+    /**
+     * True only when Drive confirms that a baseline was deleted. One file per point is enough to notice
+     * a removed folder; the upload verifies every file. An error or a slow answer never counts as missing.
+     */
+    private function remoteChainMissing(string $id): bool
+    {
+        if (!$this->googleReady()) {
+            return false;
+        }
+        $points = $this->readCatalog()['restore_points'] ?? [];
+        $google = $this->google->quick();
+        $deadline = microtime(true) + 10;
+        for ($seen = []; $id !== '' && !isset($seen[$id]) && microtime(true) < $deadline; $id = (string) ($point['base_restore_id'] ?? '')) {
+            $seen[$id] = true;
+            $point = isset($points[$id]) && is_array($points[$id]) ? $points[$id] : [];
+            $fileId = (string) ($point['archive_google_file_id'] ?? '');
+            if ($fileId === '') {
+                foreach ($this->catalogFileEntries($point) as $file) {
+                    $fileId = (string) ($file['google_file_id'] ?? '');
+                    break;
+                }
+            }
+            if ($fileId === '') {
+                return false;
+            }
+            $check = $google->fileAvailable($fileId);
+            if (empty($check['ok'])) {
+                return ($check['status'] ?? '') === 'missing';
+            }
+        }
+
+        return false;
+    }
+
+    private function verifyRemoteParents(array $point): array
+    {
+        $seen = [];
+        $destination = $this->driveDestination();
+        while (($point['snapshot_mode'] ?? '') === 'incremental') {
+            $id = (string) ($point['base_restore_id'] ?? '');
+            $catalog = $catalog ?? $this->readCatalog();
+            $point = $catalog['restore_points'][$id] ?? [];
+            $check = [];
+            if ($id === '' || isset($seen[$id]) || ($point['restore_id'] ?? '') !== $id
+                || ($point['destination'] ?? '') !== $destination
+                || empty(($check = $this->verifyRestorePointGoogleFiles($point, true))['ok'])) {
+                // Only a confirmed deletion or changed file is final. An outage or a slow answer is not.
+                $lost = ($check['status'] ?? '') === 'missing' || !empty($check['receipt_mismatch']);
+                return ['ok' => false, 'waiting_for_parent' => true, 'lost' => $lost, 'message' => __('An incremental parent could not be verified on this Drive. Upload the parent or create a new full backup.', 'xerotact-shield-x-security')];
+            }
+            $seen[$id] = true;
+        }
+        return ['ok' => true];
     }
 
     /**
@@ -711,6 +1085,7 @@ final class BackupStorageManager
             'md5_checksum' => $state['md5'],
             'sha256_checksum' => $state['sha256'],
             'google_file_id' => $state['remote_id'],
+            'destination' => $this->driveDestination(),
             'google_size' => (int) $state['identity']['size'],
             'google_md5_checksum' => $state['md5'],
             'pre_change_restore' => true,
@@ -744,8 +1119,11 @@ final class BackupStorageManager
 
     public function retirePreparedDatabaseRestoreBackup(string $path): void
     {
-        if (!$this->settings->keepsLocal() && !is_link($path)) {
-            $this->deleteLocalFileIfSafe($path, $this->databaseBackupDirectory());
+        $id = pathinfo(FileStorage::logicalFilename($path), PATHINFO_FILENAME);
+        $entry = $this->readCatalog()['database_backups'][$id] ?? [];
+        if (!$this->catalogReadFailed && !empty($entry['pre_change_restore']) && !empty($entry['destination'])
+            && !empty($entry['sha256_checksum']) && !$this->settings->keepsLocal($entry['destination']) && !is_link($path)) {
+            (new DatabaseBackupManager(null, $this->storage))->retireUploadedArchive($path, $entry['sha256_checksum']);
         }
     }
 
@@ -779,6 +1157,7 @@ final class BackupStorageManager
         if (!$this->verifySiteDatabaseArchive($path, $backupId, $this->databaseBackupArchiveFormat($path))) {
             return $this->withStorageState($result, $this->settings->mode(), 'failed', 'The database archive is outside the authenticated site scope.');
         }
+        $destination = $this->driveDestination();
         $siteFolder = $this->siteFolderName();
         $folder = $this->google->ensureBackupFolderPath([$siteFolder, 'database-backups']);
         if (empty($folder['ok'])) {
@@ -802,6 +1181,7 @@ final class BackupStorageManager
 
         $entry = [
             'backup_id' => $backupId,
+            'destination' => $destination,
             'created_at' => (string) ($result['created_at'] ?? $this->createdAtFromBackupFile($path)),
             'table_count' => (int) ($result['tables'] ?? $result['table_count'] ?? 0),
             'rows_exported' => (int) ($result['rows_exported'] ?? 0),
@@ -849,8 +1229,12 @@ final class BackupStorageManager
         }
         $this->googleSettings->recordStatus('upload_ok', '');
 
-        if (!$this->settings->keepsLocal() && !$this->targetedUploadPinsEnabled()) {
-            $this->deleteLocalFileIfSafe($path, $this->databaseBackupDirectory());
+        if (empty($result['defer_cleanup']) && !$this->settings->keepsLocal($destination) && !$this->targetedUploadPinsEnabled()) {
+            $database = new DatabaseBackupManager(null, $this->storage);
+            if (!$database->retireUploadedArchive($path, $entry['sha256_checksum'], $entry['md5_checksum'])) {
+                return $this->withStorageState($result, $this->settings->mode(), 'uploaded',
+                    __('Upload verified. The local database archive was retained because cleanup could not finish safely.', 'xerotact-shield-x-security'));
+            }
         }
 
         return $this->withStorageState($result, $this->settings->mode(), 'uploaded', !$this->settings->keepsLocal() && $this->targetedUploadPinsEnabled()
@@ -861,18 +1245,18 @@ final class BackupStorageManager
      * @param array<string,mixed> $result
      * @return array<string,mixed>
      */
-    public function handleRestorePointCreated(array $result): array
+    public function handleRestorePointCreated(array $result, bool $sendParents = false): array
     {
         $databaseId = (string) ($result['database_backup_id'] ?? '');
         if ($this->targetedUploadPinsEnabled() && !empty($result['ok']) && $this->settings->usesGoogle() && $databaseId !== '') {
             $restoreId = (string) ($result['restore_id'] ?? '');
-            return $this->withDatabaseUploadPin($databaseId, substr(hash('sha256', 'shieldx-restore-upload:' . $restoreId), 0, 32), function () use ($result): array { return $this->uploadCreatedRestorePoint($result); }, $result);
+            return $this->withDatabaseUploadPin($databaseId, substr(hash('sha256', 'shieldx-restore-upload:' . $restoreId), 0, 32), function () use ($result, $sendParents): array { return $this->uploadCreatedRestorePoint($result, $sendParents); }, $result);
         }
-        return $this->uploadCreatedRestorePoint($result);
+        return $this->uploadCreatedRestorePoint($result, $sendParents);
     }
 
     /** @param array<string,mixed> $result @return array<string,mixed> */
-    private function uploadCreatedRestorePoint(array $result): array
+    private function uploadCreatedRestorePoint(array $result, bool $sendParents): array
     {
         if (empty($result['ok']) || !$this->settings->usesGoogle()) {
             return $this->withStorageState($result, 'local', 'local');
@@ -898,6 +1282,47 @@ final class BackupStorageManager
             return $this->withStorageState($result, $this->settings->mode(), 'failed', $message);
         }
 
+        $manifest = $this->readJson($this->storage->restoreManifest($directory));
+        if (($manifest['restore_id'] ?? '') !== $restoreId) {
+            $result['transfer_blocked'] = true;
+            return $this->withStorageState($result, $this->settings->mode(), 'failed',
+                __('The restore point manifest is unavailable or mismatched.', 'xerotact-shield-x-security'));
+        }
+        $databaseBackupId = (string) ($manifest['database_backup']['backup_id'] ?? $result['database_backup_id'] ?? '');
+        $databaseFile = $databaseBackupId !== '' ? $this->localDatabaseBackupPath($databaseBackupId) : '';
+        if ((!empty($manifest['include_database']) && $databaseBackupId === '')
+            || ($databaseBackupId !== '' && ($databaseFile === '' || !is_readable($databaseFile)))
+            || (!empty($result['database_backup_id']) && $result['database_backup_id'] !== $databaseBackupId)) {
+            $result['transfer_blocked'] = true;
+            return $this->withStorageState($result, $this->settings->mode(), 'failed',
+                __('The linked database archive is unavailable. Restore it before retrying the upload.', 'xerotact-shield-x-security'));
+        }
+        if ($databaseFile !== '' && !$this->verifySiteDatabaseArchive($databaseFile, $databaseBackupId, $this->databaseBackupArchiveFormat($databaseFile))) {
+            $result['transfer_blocked'] = true;
+            return $this->withStorageState($result, $this->settings->mode(), 'failed', 'The accompanying database archive is outside the authenticated site scope.');
+        }
+        if (!$this->generationValid($manifest, $restoreId, $directory, true, $databaseFile)) {
+            $result['transfer_blocked'] = true;
+            return $this->withStorageState($result, $this->settings->mode(), 'failed',
+                __('Restore point integrity verification failed. The local backup was retained.', 'xerotact-shield-x-security'));
+        }
+        $destination = $this->driveDestination();
+        $parents = $this->verifyRemoteParents($manifest);
+        if (empty($parents['ok']) && $sendParents) {
+            $parentError = $this->uploadUnsentParents((string) ($manifest['base_restore_id'] ?? ''));
+            $parents = $this->verifyRemoteParents($manifest);
+            if ($parentError !== '' && empty($parents['ok'])) {
+                $parents['message'] = $parentError;
+            }
+        }
+        if (empty($parents['ok'])) {
+            if (!empty($parents['lost'])) {
+                set_transient('shieldx_unsendable_' . $restoreId, 1, 30 * 86400);
+            }
+            $result['waiting_for_parent'] = true;
+            return $this->withStorageState($result, $this->settings->mode(), 'paused', $parents['message']);
+        }
+
         $siteFolder = $this->siteFolderName();
         $folder = $this->google->ensureBackupFolderPath([$siteFolder, 'restore-points', $restoreId]);
         if (empty($folder['ok'])) {
@@ -907,7 +1332,6 @@ final class BackupStorageManager
             return $this->withStorageState($result, $this->settings->mode(), 'failed', $message);
         }
 
-        $manifest = $this->readJson($this->storage->restoreManifest($directory));
         $v2 = (string) ($manifest['format'] ?? '') === 'shieldx-restore-point-v2';
         $bundle = $v2 && method_exists('\ZipArchive', 'open') && !is_file($this->storage->requiredSensitiveFile($directory . '/remote-upload.json'))
             ? $this->restorePointFiles($directory, true) : [];
@@ -924,19 +1348,13 @@ final class BackupStorageManager
             return $this->withStorageState($result, $this->settings->mode(), $status, $message);
         }
 
-        $databaseFile = '';
         $databaseUpload = [];
         $databaseSize = 0;
         $databaseMd5 = '';
         $databaseSha256 = '';
         $databasePartBased = false;
-        $databaseBackupId = (string) ($result['database_backup_id'] ?? '');
-        if ($databaseBackupId !== '') {
-            $databaseFile = $this->localDatabaseBackupPath($databaseBackupId);
-            if ($databaseFile !== '') {
-                if (!$this->verifySiteDatabaseArchive($databaseFile, $databaseBackupId, $this->databaseBackupArchiveFormat($databaseFile))) {
-                    return $this->withStorageState($result, $this->settings->mode(), 'failed', 'The accompanying database archive is outside the authenticated site scope.');
-                }
+        if ($databaseFile !== '') {
+            try {
                 $databaseSize = (int) filesize($databaseFile);
                 $databaseMd5 = (string) md5_file($databaseFile);
                 $databasePartBased = $this->usesDatabaseUploadParts($databaseFile, $databaseBackupId);
@@ -961,6 +1379,15 @@ final class BackupStorageManager
 
                     return $this->withStorageState($result, $this->settings->mode(), $status, $message);
                 }
+            } finally {
+                // The site upload has finished and has no resumable checkpoint.
+                // Its objects are not cataloged until the database also succeeds.
+                if (empty($databaseUpload['ok'])) {
+                    $this->deleteUploadedGoogleFiles(array_merge(
+                        (array) ($upload['uploaded_ids'] ?? []),
+                        [(string) ($upload['archive_google_file_id'] ?? '')]
+                    ));
+                }
             }
         }
 
@@ -972,7 +1399,13 @@ final class BackupStorageManager
             : [];
         $entry = [
             'restore_id' => $restoreId,
+            'destination' => $destination,
+            'manifest_sha256' => (string) hash_file('sha256', $this->storage->restoreManifest($directory)),
+            'recovery_ready' => $databaseFile !== '' && empty($manifest['truncated'])
+                && ($manifest['snapshot_scope'] ?? '') === 'full_site'
+                && (new RestorePointManager($this->storage, new DatabaseBackupManager(null, $this->storage)))->hasRecoveryFiles($manifest),
             'created_at' => (string) ($manifest['created_at'] ?? ''),
+            'created_us' => (string) ($manifest['created_us'] ?? ''),
             'reason' => (string) ($manifest['reason'] ?? ''),
             'files_count' => max(0, (int) ($upload['files_count'] ?? ($manifest['files_count'] ?? $result['files'] ?? 0))),
             'completed_at' => (string) ($manifest['completed_at'] ?? self::now()),
@@ -1039,10 +1472,11 @@ final class BackupStorageManager
         }
         $this->googleSettings->recordStatus('upload_ok', '');
 
-        if (!$this->settings->keepsLocal() && !$this->targetedUploadPinsEnabled()) {
-            $this->deleteLocalDirectoryIfSafe($directory, $this->restorePointDirectory());
-            if ($databaseFile !== '') {
-                $this->deleteLocalFileIfSafe($databaseFile, $this->databaseBackupDirectory());
+        if (empty($result['defer_cleanup']) && !$this->settings->keepsLocal($destination) && !$this->targetedUploadPinsEnabled()) {
+            $this->retireUploadedPoint($restoreId, $entry['destination']);
+            if (is_dir($directory) || ($databaseFile !== '' && is_file($databaseFile))) {
+                return $this->withStorageState($result, $this->settings->mode(), 'uploaded',
+                    __('Upload verified. Local files were kept because cleanup could not finish safely.', 'xerotact-shield-x-security'));
             }
         }
 
@@ -1079,8 +1513,17 @@ final class BackupStorageManager
         }
 
         $existing = $this->localDatabaseBackupPath($backupId);
+        $database = new DatabaseBackupManager($GLOBALS['wpdb'] ?? null, $this->storage);
         if ($existing !== '') {
-            return true;
+            if (is_link($existing)) {
+                return false;
+            }
+            if ($database->verifyDownloadedArchive($existing, $backupId, $this->databaseBackupArchiveFormat($existing))) {
+                return true;
+            }
+            if ($this->targetedUploadPinsEnabled()) {
+                return false;
+            }
         }
 
         if (!$this->googleReady()) {
@@ -1092,27 +1535,37 @@ final class BackupStorageManager
         $isPartBased = (string) ($entry['archive_format'] ?? '') === 'parts-v2'
             || !empty($entry['files_parts'])
             || (!empty($entry['files']) && is_array($entry['files']) && (int) ($entry['files_count'] ?? 0) > 0);
-        if ($isPartBased) {
-            $target = $this->databaseBackupTargetPath($backupId, $entry);
-            if ($target === '') {
-                return false;
-            }
-
-            $this->ensureDirectory(dirname($target));
-            $download = $this->downloadDatabaseBackupParts($backupId, $entry, $target);
-
-            return !empty($download['ok']) && is_file($target);
-        }
         $fileId = (string) ($entry['google_file_id'] ?? '');
-        if ($fileId === '') {
+        $target = $this->databaseBackupTargetPath($backupId, $entry);
+        if ($this->catalogReadFailed || (!$isPartBased && $fileId === '') || $target === '' || is_link($target)
+            || ($existing !== '' && $existing !== $target)) {
             return false;
         }
-
-        $target = $this->databaseBackupTargetPath($backupId, $entry);
         $this->ensureDirectory(dirname($target));
-        $result = $this->downloadLegacyDatabaseArchive($fileId, $target, $backupId, $entry);
-
-        return !empty($result['ok']) && is_file($target);
+        // Never hand the current file to a downloader that may truncate it.
+        $stage = $this->storage->newSensitiveFile(dirname($target) . '/.drive-repair-' . bin2hex(random_bytes(16)) . '.tmp');
+        try {
+            $download = $isPartBased
+                ? $this->downloadDatabaseBackupParts($backupId, $entry, $stage)
+                : $this->downloadLegacyDatabaseArchive($fileId, $stage, $backupId, $entry);
+            if (empty($download['ok']) || !$database->verifyDownloadedArchive(
+                $stage, $backupId, $this->databaseBackupExtensionFromEntry($entry)
+            )) {
+                return false;
+            }
+            if ($existing === '') {
+                if ($this->targetedUploadPinsEnabled()) {
+                    return function_exists('link') && @link($stage, $target);
+                }
+                return !file_exists($target) && !is_link($target) && @rename($stage, $target);
+            }
+            if ($database->verifyDownloadedArchive($target, $backupId, $this->databaseBackupArchiveFormat($target))) {
+                return true;
+            }
+            return !is_link($target) && @rename($stage, $target);
+        } finally {
+            $this->deleteFile($stage);
+        }
     }
 
     public function ensureRestorePointLocal(string $restoreId): bool
@@ -1127,27 +1580,122 @@ final class BackupStorageManager
      */
     public function ensureRestorePointLocalFromSource(string $restoreId, string $source = 'auto', bool $includeDatabase = true): array
     {
+        $plan = $this->restoreDownloadPlan($restoreId, $source, $includeDatabase);
+        if (empty($plan['ok'])) {
+            return $plan;
+        }
+        $result = ['ok' => true, 'source' => 'local'];
+        // Publish oldest first. A timeout must never leave a new child without a parent.
+        foreach (array_reverse($plan['downloads'], true) as $id => $database) {
+            $result = $this->stageGoogleGeneration($id, $database);
+            if (empty($result['ok'])) {
+                return $result;
+            }
+        }
+        return $result;
+    }
+
+    /** Inspect the signed chain without downloading it or modifying local backups. */
+    public function recoverySourcesAvailable(string $restoreId): bool
+    {
+        try {
+            $plan = $this->restoreDownloadPlan($restoreId, 'auto', true);
+            if (empty($plan['ok']) || empty($plan['downloads']) || !$this->googleReady()) {
+                return false;
+            }
+            foreach ($plan['downloads'] as $id => $database) {
+                $entry = $this->restorePointCatalogEntry($id);
+                if (($database && (empty($entry['database_backup_id']) || empty($entry['recovery_ready'])))
+                    || empty($this->verifyRestorePointGoogleFiles($entry, $database)['ok'])) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (\Throwable $error) {
+            return false;
+        }
+    }
+
+    /** Verify the already loaded capture without downloading or replacing local files. */
+    public function localRestoreChainValid(string $restoreId, array $manifest): bool
+    {
+        return !empty($this->restoreDownloadPlan($restoreId, 'local', true, $manifest)['ok']);
+    }
+
+    private function restoreDownloadPlan(string $restoreId, string $source, bool $includeDatabase, ?array $firstManifest = null): array
+    {
         $source = $this->sanitizeRestoreSource($source);
-        if (!$this->targetedUploadPinsEnabled() || $source === 'local'
-            || ($source === 'auto' && preg_match('/^restore-[0-9]{8}-[0-9]{6}-[a-f0-9]{32}$/D', strtolower(trim($restoreId))) === 1
-                && is_file($this->storage->restoreManifest($this->restorePointDirectory() . '/' . strtolower(trim($restoreId)))))) {
-            return $this->downloadRestorePointLocalFromSource($restoreId, $source, $includeDatabase);
+        $restoreId = strtolower(trim($restoreId));
+        $seen = [];
+        $downloads = [];
+        do {
+            if (!preg_match('/^restore-[0-9]{8}-[0-9]{6}-[a-f0-9]{32}$/D', $restoreId) || isset($seen[$restoreId])) {
+                return ['ok' => false, 'message' => 'Restore point identifier or baseline chain is invalid.'];
+            }
+            $seen[$restoreId] = true;
+            $directory = $this->restorePointDirectory() . '/' . $restoreId;
+            $manifest = $firstManifest ?? $this->readJson($this->storage->restoreManifest($directory));
+            $firstManifest = null;
+            if ($source === 'google' || !$this->generationValid($manifest, $restoreId, $directory, $includeDatabase)) {
+                if ($source === 'local') {
+                    return ['ok' => false, 'message' => $manifest === []
+                        ? 'Local restore point files are not available.'
+                        : 'Local restore point integrity verification failed.'];
+                }
+                $catalog = $catalog ?? $this->readCatalog();
+                $manifest = $catalog['restore_points'][$restoreId] ?? [];
+                if ($this->catalogReadFailed || ($manifest['restore_id'] ?? '') !== $restoreId) {
+                    return ['ok' => false, 'message' => 'No verified Google Drive catalog entry was found for this restore point.'];
+                }
+                $downloads[$restoreId] = $includeDatabase;
+            }
+            $includeDatabase = false;
+            $restoreId = (string) ($manifest['base_restore_id'] ?? '');
+        } while (($manifest['snapshot_mode'] ?? 'full') === 'incremental');
+        return ['ok' => true, 'downloads' => $downloads];
+    }
+
+    private function generationValid(array $manifest, string $id, string $directory, bool $includeDatabase, ?string $databasePath = null): bool
+    {
+        $databases = new DatabaseBackupManager($GLOBALS['wpdb'] ?? null, $this->storage);
+        $points = new RestorePointManager($this->storage, $databases);
+        if (!$points->verifyDownloadedManifest($manifest, $id)) {
+            return false;
+        }
+        if (($manifest['snapshot_scope'] ?? '') === 'setup_changes') {
+            // Scope receipts and optional event archives have a separate verifier.
+            return true;
+        }
+        if (!$points->snapshotFilesValid($manifest, $directory)) {
+            return false;
+        }
+        $reference = $manifest['database_backup'] ?? [];
+        if (!$includeDatabase || (empty($manifest['include_database']) && empty($reference['backup_id']))) {
+            return true;
+        }
+        $path = $databasePath ?? $this->localDatabaseBackupPath((string) ($reference['backup_id'] ?? ''));
+        return $path !== '' && is_array($reference) && $databases->verifiedSiteArchive($path, $reference) !== null;
+    }
+
+    private function stageGoogleGeneration(string $restoreId, bool $includeDatabase): array
+    {
+        if (!$this->targetedUploadPinsEnabled()) {
+            return $this->downloadGoogleGeneration($restoreId, $includeDatabase);
         }
         try {
             TargetedMutationFence::requireRecoveryPreparation();
-            $restoreId = strtolower(trim($restoreId));
-            return SetupDownloadPin::withLock($this->storage, $restoreId, function () use ($restoreId, $source, $includeDatabase): array {
-                if (!$includeDatabase) { return $this->downloadRestorePointLocalFromSource($restoreId, $source, false); }
+            return SetupDownloadPin::withLock($this->storage, $restoreId, function () use ($restoreId, $includeDatabase): array {
+                if (!$includeDatabase) { return $this->downloadGoogleGeneration($restoreId, false); }
                 $entry = $this->restorePointCatalogEntry($restoreId);
                 $databaseId = (string) ($entry['database_backup_id'] ?? '');
-                if ($databaseId === '') { return $this->downloadRestorePointLocalFromSource($restoreId, $source, $includeDatabase); }
-                return DatabaseDownloadPin::withLock($this->storage, $databaseId, function () use ($restoreId, $source, $includeDatabase, $databaseId): array {
+                if ($databaseId === '') { return $this->downloadGoogleGeneration($restoreId, $includeDatabase); }
+                return DatabaseDownloadPin::withLock($this->storage, $databaseId, function () use ($restoreId, $includeDatabase, $databaseId): array {
                     $pins = new ArchivePinRegistry($this->storage, (string) wp_salt('auth'));
                     $operation = DatabaseDownloadPin::operationId($databaseId);
                     $pins->withExclusiveLock(static function (ArchivePinRegistry $registry) use ($databaseId, $operation): void {
                         $registry->pin($databaseId, $operation, 'remote_restore');
                     });
-                    return $this->downloadRestorePointLocalFromSource($restoreId, $source, $includeDatabase);
+                    return $this->downloadGoogleGeneration($restoreId, $includeDatabase);
                 });
             });
         } catch (\Throwable $error) {
@@ -1156,30 +1704,9 @@ final class BackupStorageManager
     }
 
     /** @return array<string,mixed> */
-    private function downloadRestorePointLocalFromSource(string $restoreId, string $source, bool $includeDatabase): array
+    private function downloadGoogleGeneration(string $restoreId, bool $includeDatabase): array
     {
-        $restoreId = strtolower(trim($restoreId));
-        if (!preg_match('/^restore-[0-9]{8}-[0-9]{6}-[a-f0-9]{32}$/', $restoreId)) {
-            return [
-                'ok' => false,
-                'message' => 'Restore point identifier is invalid.',
-            ];
-        }
-
         $directory = $this->restorePointDirectory() . '/' . $restoreId;
-        $source = $this->sanitizeRestoreSource($source);
-        if ($source === 'local') {
-            return is_file($this->storage->restoreManifest($directory))
-                ? ['ok' => true, 'source' => 'local']
-                : ['ok' => false, 'message' => 'Local restore point files are not available.'];
-        }
-
-        if ($source === 'auto' && is_file($this->storage->restoreManifest($directory))) {
-            return [
-                'ok' => true,
-                'source' => 'local',
-            ];
-        }
 
         if (!$this->googleReady()) {
             return [
@@ -1350,67 +1877,117 @@ final class BackupStorageManager
             }
         }
 
-        if ($databaseTemporary !== '' && $this->targetedUploadPinsEnabled()) {
-            $target = $this->databaseBackupTargetPath($databaseBackupId, $entry, 'database_');
-            $alternate = $this->alternateDatabaseBackupPath($databaseBackupId, $target);
-            if (file_exists($target) || is_link($target) || ($alternate !== '' && (file_exists($alternate) || is_link($alternate)))) {
-                $this->deleteLocalDirectoryIfSafe($temporary, $this->restorePointDirectory());
-                $this->deleteFile($databaseTemporary);
-                return ['ok' => false, 'message' => 'A local database backup already exists and requires review before replacement.'];
-            }
-        }
-        if (is_dir($directory)) {
-            if ($this->targetedUploadPinsEnabled()) {
-                $this->deleteLocalDirectoryIfSafe($temporary, $this->restorePointDirectory());
-                $this->deleteFile($databaseTemporary);
-                return ['ok' => false, 'message' => 'A local restore point already exists and requires review before replacement.'];
-            }
-            $this->deleteLocalDirectoryIfSafe($directory, $this->restorePointDirectory());
-        }
-        $this->ensureDirectory(dirname($directory));
-        if (!rename($temporary, $directory)) {
+        $manifest = $this->readJson($this->storage->restoreManifest($temporary));
+        if (($manifest['base_restore_id'] ?? '') !== ($entry['base_restore_id'] ?? '')
+            || ($manifest['snapshot_mode'] ?? 'full') !== ($entry['snapshot_mode'] ?? 'full')
+            || ($includeDatabase && (string) ($manifest['database_backup']['backup_id'] ?? '') !== $databaseBackupId)
+            || !$this->generationValid($manifest, $restoreId, $temporary, $includeDatabase, $databaseTemporary)) {
             $this->deleteLocalDirectoryIfSafe($temporary, $this->restorePointDirectory());
             $this->deleteFile($databaseTemporary);
-
-            return [
-                'ok' => false,
-                'message' => 'Could not stage the Google Drive restore point locally.',
-            ];
+            return ['ok' => false, 'message' => 'The downloaded restore point failed integrity verification. Local files were retained.'];
         }
 
-        if ($databaseTemporary !== '') {
-            $databaseTarget = $this->databaseBackupTargetPath($databaseBackupId, $entry, 'database_');
-            $databaseAlternate = $this->alternateDatabaseBackupPath($databaseBackupId, $databaseTarget);
-            if ($this->targetedUploadPinsEnabled() && (file_exists($databaseTarget) || is_link($databaseTarget)
-                || ($databaseAlternate !== '' && (file_exists($databaseAlternate) || is_link($databaseAlternate))))) {
-                $this->deleteFile($databaseTemporary);
-                return ['ok' => false, 'message' => 'A local database backup already exists and requires review before replacement.'];
+        // Recovery may already hold a shared inventory lock. Serialize only the
+        // final swap here, after downloading and verifying all requested parts.
+        $lockPath = $this->restorePointDirectory() . '/.restore-publish.lock';
+        $lock = is_link($lockPath) ? false : @fopen($lockPath, 'c+b');
+        try {
+            if (!$lock || !flock($lock, LOCK_EX | LOCK_NB)) {
+                return ['ok' => false, 'message' => 'Restore staging is busy. Retry after the current operation.'];
             }
-            if ($this->targetedUploadPinsEnabled()) {
-                $published = @link($databaseTemporary, $databaseTarget);
-                if ($published) { $this->deleteFile($databaseTemporary); }
-            } else {
-                $this->deleteLocalFileIfSafe($databaseTarget, $this->databaseBackupDirectory());
-                if ($databaseAlternate !== '') {
-                    $this->deleteLocalFileIfSafe($databaseAlternate, $this->databaseBackupDirectory());
+            if (($manifest['snapshot_mode'] ?? '') === 'incremental') {
+                $parent = (string) ($manifest['base_restore_id'] ?? '');
+                $parentDirectory = $this->restorePointDirectory() . '/' . $parent;
+                if (!preg_match('/^restore-[0-9]{8}-[0-9]{6}-[a-f0-9]{32}$/D', $parent)
+                    || !is_file($this->storage->restoreManifest($parentDirectory))) {
+                    return ['ok' => false, 'message' => 'The required restore point parent is no longer available.'];
                 }
-                $published = rename($databaseTemporary, $databaseTarget);
             }
-            if (!$published) {
-                $this->deleteFile($databaseTemporary);
+            $target = $databaseTemporary !== '' ? $this->databaseBackupTargetPath($databaseBackupId, $entry, 'database_') : '';
+            $alternate = $target !== '' ? $this->alternateDatabaseBackupPath($databaseBackupId, $target) : '';
+            return $this->publishRestoreDownload($temporary, $directory, $databaseTemporary, $target, $alternate);
+        } finally {
+            if (is_resource($lock)) {
+                fclose($lock);
+            }
+            $this->deleteLocalDirectoryIfSafe($temporary, $this->restorePointDirectory());
+            $this->deleteFile($databaseTemporary);
+        }
+    }
 
-                return [
-                    'ok' => false,
-                    'message' => 'Could not stage the Google Drive database backup locally.',
-                ];
+    private function publishRestoreDownload(string $temporary, string $directory, string $database, string $target, string $alternate): array
+    {
+        $failure = ['ok' => false, 'message' => 'Could not stage the Google Drive restore point locally. Check storage and permissions.'];
+        $token = $this->temporaryToken();
+        if ($token === '' || ($database !== '' && ($target === '' || !@chmod($database, 0600)))) {
+            return $failure;
+        }
+        $previous = [];
+        foreach ([$directory, $target, $alternate] as $path) {
+            if ($path === '' || (!file_exists($path) && !is_link($path))) {
+                continue;
             }
-            chmod($databaseTarget, 0600);
+            if ($this->targetedUploadPinsEnabled() || is_link($path)
+                || TargetedFileRetention::overlapsProtectedStorage($this->storage, $path)
+                || ($path === $directory ? !$this->replaceableRestoreTree($path) : !is_file($path))) {
+                return $failure;
+            }
+            $previous[$path] = dirname($path) . '/.restore-previous-' . $token . '-' . basename($path);
         }
 
-        return [
-            'ok' => true,
-            'source' => 'google',
-        ];
+        // Keep same-filesystem rollback copies until both names are published.
+        $moved = [];
+        $published = false;
+        foreach ($previous as $path => $saved) {
+            if (file_exists($saved) || is_link($saved) || !@rename($path, $saved)) {
+                break;
+            }
+            $moved[$path] = $saved;
+        }
+        if (count($moved) === count($previous) && @rename($temporary, $directory)) {
+            $published = $database === '' || ($this->targetedUploadPinsEnabled()
+                ? @link($database, $target) : @rename($database, $target));
+            if (!$published && !@rename($directory, $temporary)) {
+                $failure['message'] = 'Could not roll back restore staging. Review the preserved local copies before retrying.';
+            }
+        }
+        if (!$published) {
+            foreach (array_reverse($moved, true) as $path => $saved) {
+                if (file_exists($path) || is_link($path) || !@rename($saved, $path)) {
+                    $failure['message'] = 'Could not roll back restore staging. Review the preserved local copies before retrying.';
+                }
+            }
+            return $failure;
+        }
+        foreach ($moved as $path => $saved) {
+            if ($path === $directory) {
+                $this->deleteLocalDirectoryIfSafe($saved, $this->restorePointDirectory());
+            } else {
+                $this->deleteLocalFileIfSafe($saved, $this->databaseBackupDirectory());
+            }
+        }
+        return ['ok' => true, 'source' => 'google'];
+    }
+
+    private function replaceableRestoreTree(string $directory): bool
+    {
+        if (!is_dir($directory) || !wp_is_writable($directory)) {
+            return false;
+        }
+        try {
+            $items = new \RecursiveIteratorIterator(
+                new \RecursiveDirectoryIterator($directory, \FilesystemIterator::SKIP_DOTS),
+                \RecursiveIteratorIterator::SELF_FIRST
+            );
+            foreach ($items as $item) {
+                if ($item->isLink() || ($item->isDir() && !$item->isWritable())) {
+                    return false;
+                }
+            }
+        } catch (\UnexpectedValueException $error) {
+            return false;
+        }
+        return true;
     }
 
     /**
@@ -1499,15 +2076,35 @@ final class BackupStorageManager
         return $this->sortAndLimit(array_values($byId), $limit);
     }
 
+    /** Preserve local metadata for remote archives, including linked site databases. */
+    public function catalogDatabaseReferences(): array
+    {
+        $catalog = $this->readCatalog();
+        if ($this->catalogReadFailed) {
+            return ['*' => true];
+        }
+        $ids = array_keys($catalog['database_backups'] ?? []);
+        return array_fill_keys(array_merge($ids, array_column($catalog['restore_points'] ?? [], 'database_backup_id')), true);
+    }
+
     public function catalogedRestorePointIds(bool $pluginsOnly = false): array
+    {
+        return array_keys($this->catalogedRestorePointOrder($pluginsOnly));
+    }
+
+    /** @return array<string,string> Restore IDs mapped to their fractional creation times. */
+    public function catalogedRestorePointOrder(bool $pluginsOnly = false): array
     {
         $ids = [];
         foreach ((array) ($this->readCatalog()['restore_points'] ?? []) as $key => $entry) {
             if (is_array($entry) && (!$pluginsOnly || strpos((string) ($entry['scope_package_update']['package'] ?? ''), 'plugin/') === 0)) {
-                $ids[] = (string) ($entry['restore_id'] ?? $key);
+                $id = (string) ($entry['restore_id'] ?? $key);
+                if ($id !== '') {
+                    $ids[$id] = (string) ($entry['created_us'] ?? '');
+                }
             }
         }
-        return array_filter($ids);
+        return $ids;
     }
 
     /**
@@ -1547,6 +2144,9 @@ final class BackupStorageManager
             if (isset($byId[$id])) {
                 $byId[$id]['storage_provider'] = 'both';
                 $byId[$id]['remote_status'] = 'uploaded';
+                if (isset($entry['recovery_ready'])) {
+                    $byId[$id]['recovery_ready'] = $entry['recovery_ready'];
+                }
                 continue;
             }
 
@@ -1621,22 +2221,28 @@ final class BackupStorageManager
             $fileId = (string) ($entry['database_google_file_id'] ?? '');
             $size = (int) ($entry['database_size'] ?? 0);
             $hash = strtolower((string) ($entry['database_md5_checksum'] ?? ''));
+            $sha = $entry['database_sha256_checksum'] ?? '';
             if (preg_match('/^db-[0-9]{8}-[0-9]{6}-[a-f0-9]{32}$/', $dbId) !== 1 || $fileId === '' || $size < 1
+                || !is_string($sha) || ($sha !== '' && preg_match('/^[a-f0-9]{64}$/iD', $sha) !== 1)
                 || preg_match('/^[a-f0-9]{32}$/', $hash) !== 1 || (string) ($entry['database_archive_format'] ?? '') !== 'zip') {
                 throw new \RuntimeException('The Google Drive visitor event archive catalog is invalid.');
             }
-            $plan[] = ['name' => $dbId . '.zip', 'id' => $fileId, 'size' => $size, 'algorithm' => 'md5', 'hash' => $hash, 'md5' => $hash];
+            $plan[] = ['name' => $dbId . '.zip', 'id' => $fileId, 'size' => $size,
+                'algorithm' => $sha !== '' ? 'sha256' : 'md5', 'hash' => $sha !== '' ? strtolower($sha) : $hash, 'md5' => $hash];
         }
         return $plan;
     }
 
     /** @return array<string,mixed> */
-    public function scopedSetupRemoteSummary(string $restoreId): array
+    public function scopedSetupRemoteSummary(string $restoreId, bool $forCleanup = false): array
     {
         if (preg_match('/^restore-[0-9]{8}-[0-9]{6}-[a-f0-9]{32}$/', $restoreId) !== 1) {
             return [];
         }
         $entry = $this->restorePointCatalogEntry($restoreId);
+        if ($forCleanup && (empty($entry['destination']) || $this->settings->keepsLocal($entry['destination']))) {
+            return [];
+        }
         $scope = (array) ($entry['scope_summary'] ?? []);
         $mode = (string) ($scope['scope_mode'] ?? '');
         [$archiveName] = self::scopedStream($scope, $mode);
@@ -1654,7 +2260,7 @@ final class BackupStorageManager
         ] + $scope;
     }
 
-    private static function scopedStream(array $scope, string $mode): array
+    public static function scopedStream(array $scope, string $mode): array
     {
         if ($mode === RestorePointManager::PACKAGE_UPDATE && isset($scope['scope_package_update']['archive'])) {
             return [NativePackageArchive::FILE, $scope['scope_package_update']['archive']];
@@ -1675,13 +2281,10 @@ final class BackupStorageManager
         if ($archiveFileId !== '') {
             $available = $this->google->fileAvailable($archiveFileId);
             if (empty($available['ok'])) {
-                return [
-                    'ok' => false,
-                    'message' => (string) ($available['message'] ?? 'The Google Drive restore point archive is not available.'),
-                ];
+                return $available;
             }
 
-            $verified = $this->verifyGoogleFileMetadata($entry, $available, 'archive_size', 'archive_md5_checksum');
+            $verified = $this->verifyGoogleFileMetadata($entry, $available, 'archive_size', 'archive_md5_checksum', 'archive_sha256_checksum');
             if (empty($verified['ok'])) {
                 return $verified;
             }
@@ -1698,13 +2301,13 @@ final class BackupStorageManager
             ];
         }
 
-        $fileCount = 0;
+        $paths = [];
         foreach ($this->catalogFileEntries($entry) as $file) {
-            if (!is_array($file)) {
-                continue;
+            $relative = $this->cleanRelativePath((string) ($file['relative_path'] ?? ''));
+            if ($relative === '' || isset($paths[$relative])) {
+                return ['ok' => false, 'message' => 'The Google Drive restore point contains an invalid or duplicate file path.'];
             }
-            $fileCount++;
-
+            $paths[$relative] = true;
             $fileId = (string) ($file['google_file_id'] ?? '');
             if ($fileId === '') {
                 return [
@@ -1715,30 +2318,20 @@ final class BackupStorageManager
 
             $available = $this->google->fileAvailable($fileId);
             if (empty($available['ok'])) {
-                return [
-                    'ok' => false,
-                    'message' => (string) ($available['message'] ?? 'A Google Drive restore point file is not available.'),
-                ];
+                return $available;
             }
-            $expectedSize = (int) ($file['size'] ?? -1);
-            $actualSize = (int) ($available['size'] ?? -1);
-            if ($expectedSize >= 0 && $actualSize >= 0 && $expectedSize !== $actualSize) {
-                return [
-                    'ok' => false,
-                    'message' => 'Google Drive restore point file size verification failed.',
-                ];
+            // The parts downloader requires an exact length (including zero) and SHA-256.
+            if (!$this->downloadPartMatches($file, $available)) {
+                return ['ok' => false, 'receipt_mismatch' => true, 'message' => 'Google Drive restore point part size or SHA-256 verification failed.'];
             }
-            $expectedMd5 = strtolower((string) ($file['md5_checksum'] ?? ''));
-            $actualMd5 = strtolower((string) ($available['md5Checksum'] ?? ''));
-            if ($expectedMd5 !== '' && $actualMd5 !== '' && !hash_equals($expectedMd5, $actualMd5)) {
-                return [
-                    'ok' => false,
-                    'message' => 'Google Drive restore point file checksum verification failed.',
-                ];
+            $verified = $this->verifyGoogleFileMetadata($file, $available, 'size', 'md5_checksum', 'sha256');
+            if (empty($verified['ok'])) {
+                return $verified;
             }
         }
 
-        if ($this->catalogReadFailed || $fileCount < 1) {
+        if ($this->catalogReadFailed || !isset($paths['manifest.json'])
+            || (int) ($entry['files_count'] ?? count($paths)) !== count($paths)) {
             return [
                 'ok' => false,
                 'message' => 'The Google Drive restore point catalog parts failed integrity verification.',
@@ -1746,6 +2339,17 @@ final class BackupStorageManager
         }
 
         return $this->verifyRestorePointGoogleDatabaseFile($entry, $includeDatabase);
+    }
+
+    private function downloadPartMatches(array $record, array $remote): bool
+    {
+        $expected = strtolower((string) ($record['sha256'] ?? ''));
+        $size = $record['size'] ?? null;
+        return !empty($remote['ok']) && (is_int($size) || (is_string($size) && ctype_digit($size)))
+            && (int) $size >= 0 && (int) $size <= min(BackupZip::MAX_ARCHIVE_BYTES, PHP_INT_MAX - 1)
+            && (int) $size === (int) ($remote['size'] ?? -1)
+            && preg_match('/^[a-f0-9]{64}$/D', $expected) === 1
+            && hash_equals($expected, strtolower((string) ($remote['sha256Checksum'] ?? '')));
     }
 
     /**
@@ -1772,17 +2376,10 @@ final class BackupStorageManager
                 }
                 $available = $this->google->fileAvailable($fileId);
                 if (empty($available['ok'])) {
-                    return [
-                        'ok' => false,
-                        'message' => (string) ($available['message'] ?? 'A Google Drive database backup part is not available.'),
-                    ];
+                    return $available;
                 }
-                $expectedSize = max(0, (int) ($file['size'] ?? 0));
-                if ($expectedSize > 0 && (int) ($available['size'] ?? 0) !== $expectedSize) {
-                    return [
-                        'ok' => false,
-                        'message' => 'Google Drive database backup part size verification failed.',
-                    ];
+                if (!$this->downloadPartMatches($file, $available)) {
+                    return ['ok' => false, 'receipt_mismatch' => true, 'message' => 'Google Drive database part size or SHA-256 verification failed.'];
                 }
             }
             if ($this->catalogReadFailed || $fileCount < 1 || (int) ($entry['files_count'] ?? $fileCount) !== $fileCount) {
@@ -1805,13 +2402,10 @@ final class BackupStorageManager
 
         $available = $this->google->fileAvailable($fileId);
         if (empty($available['ok'])) {
-            return [
-                'ok' => false,
-                'message' => (string) ($available['message'] ?? 'The Google Drive database backup is not available.'),
-            ];
+            return $available;
         }
 
-        return $this->verifyGoogleFileMetadata($entry, $available, 'size', 'md5_checksum');
+        return $this->verifyGoogleFileMetadata($entry, $available, 'size', 'md5_checksum', 'sha256_checksum');
     }
 
     /**
@@ -1847,17 +2441,10 @@ final class BackupStorageManager
                 }
                 $available = $this->google->fileAvailable($fileId);
                 if (empty($available['ok'])) {
-                    return [
-                        'ok' => false,
-                        'message' => (string) ($available['message'] ?? 'A Google Drive restore point database part is not available.'),
-                    ];
+                    return $available;
                 }
-                $expectedSize = max(0, (int) ($file['size'] ?? 0));
-                if ($expectedSize > 0 && (int) ($available['size'] ?? 0) !== $expectedSize) {
-                    return [
-                        'ok' => false,
-                        'message' => 'Google Drive restore point database part size verification failed.',
-                    ];
+                if (!$this->downloadPartMatches($file, $available)) {
+                    return ['ok' => false, 'receipt_mismatch' => true, 'message' => 'Google Drive database part size or SHA-256 verification failed.'];
                 }
             }
             if ($this->catalogReadFailed || $fileCount < 1 || (int) ($entry['database_files_count'] ?? $fileCount) !== $fileCount) {
@@ -1869,16 +2456,16 @@ final class BackupStorageManager
 
             return ['ok' => true];
         }
+        if ($includeDatabase && $databaseBackupId !== '' && $databaseFileId === '') {
+            return ['ok' => false, 'message' => __('The linked Google Drive database archive was not recorded.', 'xerotact-shield-x-security')];
+        }
         if ($includeDatabase && $databaseBackupId !== '' && $databaseFileId !== '') {
             $available = $this->google->fileAvailable($databaseFileId);
             if (empty($available['ok'])) {
-                return [
-                    'ok' => false,
-                    'message' => (string) ($available['message'] ?? 'The Google Drive database backup is not available.'),
-                ];
+                return $available;
             }
 
-            $verified = $this->verifyGoogleFileMetadata($entry, $available, 'database_size', 'database_md5_checksum');
+            $verified = $this->verifyGoogleFileMetadata($entry, $available, 'database_size', 'database_md5_checksum', 'database_sha256_checksum');
             if (empty($verified['ok'])) {
                 return $verified;
             }
@@ -1892,22 +2479,30 @@ final class BackupStorageManager
      * @param array<string,mixed> $available
      * @return array<string,mixed>
      */
-    private function verifyGoogleFileMetadata(array $entry, array $available, string $sizeKey, string $md5Key): array
+    private function verifyGoogleFileMetadata(array $entry, array $available, string $sizeKey, string $md5Key, string $shaKey): array
     {
         $expectedSize = (int) ($entry[$sizeKey] ?? 0);
         $actualSize = (int) ($available['size'] ?? 0);
         if ($expectedSize > 0 && $actualSize !== $expectedSize) {
             return [
                 'ok' => false,
+                'receipt_mismatch' => true,
                 'message' => 'Google Drive backup verification failed because the remote file size does not match the local backup.',
             ];
         }
 
+        // Never downgrade a signed SHA-256 receipt to a size or MD5 check.
+        $expectedSha = strtolower((string) ($entry[$shaKey] ?? ''));
+        $actualSha = strtolower((string) ($available['sha256Checksum'] ?? ''));
         $expectedMd5 = strtolower((string) ($entry[$md5Key] ?? ''));
         $actualMd5 = strtolower((string) ($available['md5Checksum'] ?? ''));
-        if ($expectedMd5 !== '' && $actualMd5 !== '' && !hash_equals($expectedMd5, $actualMd5)) {
+        $matches = $expectedSha !== ''
+            ? preg_match('/^[a-f0-9]{64}$/D', $expectedSha) && hash_equals($expectedSha, $actualSha)
+            : preg_match('/^[a-f0-9]{32}$/D', $expectedMd5) && hash_equals($expectedMd5, $actualMd5);
+        if (!$matches || ($expectedMd5 !== '' && $actualMd5 !== '' && !hash_equals($expectedMd5, $actualMd5))) {
             return [
                 'ok' => false,
+                'receipt_mismatch' => true,
                 'message' => 'Google Drive backup verification failed because the remote file checksum does not match the local backup.',
             ];
         }
@@ -1920,19 +2515,53 @@ final class BackupStorageManager
      */
     private function deleteUploadedGoogleFiles(array $fileIds): void
     {
-        $seen = [];
-        foreach ($fileIds as $fileId) {
+        $failed = [];
+        $done = [];
+        foreach (array_unique($fileIds) as $fileId) {
             $fileId = trim((string) $fileId);
-            if ($fileId === '' || isset($seen[$fileId])) {
+            if ($fileId === '') {
                 continue;
             }
-
-            $seen[$fileId] = true;
+            $key = $this->cleanupKey($fileId);
             try {
-                $this->google->deleteFile($fileId);
+                if (!empty($this->google->deleteFile($fileId)['ok'])) {
+                    $done[$key] = true;
+                    continue;
+                }
             } catch (\Throwable $error) {
-                continue;
+                // Keep the same object for a retry with the original destination.
             }
+            $failed[$key] = $fileId;
+        }
+        if (!$this->withCatalogLock(static function () use ($done, $failed): bool {
+            $pending = (array) get_option(self::CLEANUP_OPTION, []);
+            // Rotate failed attempts so one bad batch cannot starve later files.
+            $next = array_diff_key($pending, $done, $failed) + $failed;
+            return $next === $pending || update_option(self::CLEANUP_OPTION, $next, false)
+                || get_option(self::CLEANUP_OPTION) === $next;
+        })) {
+            \ShieldX\Support\ErrorLog::write('SHIELD-X could not save pending Google Drive cleanup. Review unverified uploads in Drive.');
+        }
+    }
+
+    private function cleanupKey(string $fileId): string
+    {
+        return hash_hmac('sha256', ScheduledTransferQueue::destination($this->googleSettings) . '|' . $fileId, $this->catalogHmacKey());
+    }
+
+    private function retryDriveCleanup(): void
+    {
+        $retry = [];
+        foreach ((array) get_option(self::CLEANUP_OPTION, []) as $key => $id) {
+            if (is_string($id) && is_string($key) && hash_equals($this->cleanupKey($id), $key)) {
+                $retry[] = $id;
+                if (count($retry) >= 5) {
+                    break;
+                }
+            }
+        }
+        if ($retry) {
+            $this->deleteUploadedGoogleFiles($retry);
         }
     }
 
@@ -2341,7 +2970,7 @@ final class BackupStorageManager
                     && hash_equals(strtolower((string) ($record['sha256'] ?? '')), $sha256);
                 if ($reusable) {
                     $available = $this->google->fileAvailable($fileId);
-                    $reusable = !empty($available['ok']);
+                    $reusable = $this->downloadPartMatches($record, $available);
                 }
                 if (!$reusable) {
                     $parent = dirname($relative);
@@ -2687,7 +3316,8 @@ final class BackupStorageManager
                 && hash_equals(strtolower((string) ($record['sha256'] ?? '')), strtolower($sha256));
             if ($reusable) {
                 $available = $this->google->fileAvailable($fileId);
-                $reusable = !empty($available['ok']);
+                $reusable = !empty($available['ok'])
+                    && !empty($this->verifyGoogleFileMetadata($record, $available, 'size', 'md5_checksum', 'sha256')['ok']);
             }
 
             if (!$reusable) {
@@ -3315,10 +3945,6 @@ final class BackupStorageManager
         return $items;
     }
 
-    /**
-     * @param array<string,mixed> $result
-     * @return array<string,mixed>
-     */
     private function targetedUploadPinsEnabled(): bool
     {
         return defined('SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS') && constant('SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS') === true;
@@ -3378,7 +4004,8 @@ final class BackupStorageManager
     private function sortAndLimit(array $items, int $limit): array
     {
         usort($items, static function (array $left, array $right): int {
-            return strtotime((string) ($right['created_at'] ?? '')) <=> strtotime((string) ($left['created_at'] ?? ''));
+            return (strtotime((string) ($right['created_at'] ?? '')) <=> strtotime((string) ($left['created_at'] ?? '')))
+                ?: strcmp((string) ($right['created_us'] ?? ''), (string) ($left['created_us'] ?? ''));
         });
 
         return array_slice($items, 0, max(1, min(50, $limit)));
@@ -3465,7 +4092,7 @@ final class BackupStorageManager
             return $this->emptyCatalog();
         }
 
-        $raw = is_readable($path) ? file_get_contents($path) : false;
+        $raw = self::readMetadataBytes($path);
         $decoded = is_string($raw) ? \ShieldX\Support\Json::decodeArrayRaw($raw, 0) : null;
         if (!is_array($decoded)) {
             $this->catalogReadFailed = true;
@@ -3576,7 +4203,7 @@ final class BackupStorageManager
             return null;
         }
 
-        $raw = is_readable($indexPath) ? file_get_contents($indexPath) : false;
+        $raw = self::readMetadataBytes($indexPath);
         $index = is_string($raw) ? \ShieldX\Support\Json::decodeArrayRaw($raw, 0) : null;
         $hmac = is_array($index) && isset($index['catalog_hmac']) && is_scalar($index['catalog_hmac'])
             ? (string) $index['catalog_hmac']
@@ -3606,7 +4233,7 @@ final class BackupStorageManager
                 }
 
                 $path = $this->catalogRecordPath($kind, $recordId, $metadata);
-                $recordRaw = is_readable($path) ? file_get_contents($path) : false;
+                $recordRaw = self::readMetadataBytes($path, (int) ($metadata['bytes'] ?? -1));
                 $record = is_string($recordRaw) ? \ShieldX\Support\Json::decodeArrayRaw($recordRaw, 0) : null;
                 $expectedHash = strtolower((string) ($metadata['sha256'] ?? ''));
                 $expectedBytes = (int) ($metadata['bytes'] ?? -1);
@@ -4157,16 +4784,24 @@ final class BackupStorageManager
         return (string) ($decoded['created_at'] ?? '');
     }
 
-    /**
-     * @return array<string,mixed>
-     */
+    private static function readMetadataBytes(string $path, int $limit = PHP_INT_MAX): ?string
+    {
+        if ($path === '' || !stream_is_local($path) || is_link($path) || !is_file($path) || !is_readable($path)) {
+            return null;
+        }
+        $size = @filesize($path);
+        if (!is_int($size) || $size < 1 || $size > $limit || $size === PHP_INT_MAX) {
+            return null;
+        }
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Only local metadata, bounded to detect changes during the read.
+        $bytes = file_get_contents($path, false, null, 0, $size + 1);
+        return is_string($bytes) && strlen($bytes) === $size ? $bytes : null;
+    }
+
+    /** @return array<string,mixed> */
     private function readJson(string $path): array
     {
-        if (!is_file($path) || !is_readable($path)) {
-            return [];
-        }
-
-        $raw = file_get_contents($path);
+        $raw = self::readMetadataBytes($path);
         $decoded = is_string($raw) ? \ShieldX\Support\Json::decodeArrayRaw($raw, 0) : null;
 
         return is_array($decoded) ? $decoded : [];
@@ -4175,7 +4810,7 @@ final class BackupStorageManager
     private function cleanRelativePath(string $path): string
     {
         $path = trim(str_replace('\\', '/', $path), '/');
-        if ($path === '' || strpos($path, '..') !== false || strpos($path, "\0") !== false) {
+        if (!RestorePointManager::validSnapshotPath($path)) {
             return '';
         }
 

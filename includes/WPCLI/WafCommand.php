@@ -68,7 +68,7 @@ final class WafCommand
         \WP_CLI::line('Mode: ' . $waf->mode());
         \WP_CLI::line('Engine: ' . $waf->engineVersion());
         \WP_CLI::line('Rules: ' . (string) ($summary['enabled'] ?? 0) . '/' . (string) ($summary['total'] ?? 0));
-        \WP_CLI::line('Hits 24h: ' . (string) ($stats['hits_24h'] ?? 0));
+        \WP_CLI::line('Hits 24h: ' . (string) ($stats['window_hits'] ?? 0));
         \WP_CLI::line('Total hits: ' . (string) ($stats['total_hits'] ?? 0));
         \WP_CLI::success('SHIELD-X WAF status completed.');
     }
@@ -104,7 +104,12 @@ final class WafCommand
         $rules = MinimalWaf::defaultRules();
         $summary = MinimalWaf::summarizeRules($rules);
         if (function_exists('update_option')) {
-            update_option('shieldx_waf_rules_refreshed_at', gmdate('c'), false);
+            $option = 'shieldx_waf_rules_refreshed_at';
+            $now = gmdate('c');
+            if (!update_option($option, $now, false) && get_option($option) !== $now) {
+                \WP_CLI::error('Bundled rules loaded, but the refresh time could not be saved.');
+                return;
+            }
         }
 
         if ($json) {

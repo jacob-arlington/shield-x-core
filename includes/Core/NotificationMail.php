@@ -12,8 +12,21 @@ final class NotificationMail
     public const LAST_SUCCESS = 'shieldx_notification_last_mail_success';
     public const LAST_ERROR = 'shieldx_notification_last_mail_error';
 
-    public static function send(array $recipients, string $subject, string $message): bool
+    /** @var array<string,array<int,string>> Request-local handoffs for the runner's synchronous audit hook. */
+    private static $scheduled = [];
+
+    public static function takeScheduledRecipients(string $event): array
     {
+        $sent = self::$scheduled[$event] ?? [];
+        unset(self::$scheduled[$event]);
+        return $sent;
+    }
+
+    public static function send(array $recipients, string $subject, string $message, string $scheduledEvent = ''): bool
+    {
+        if ($scheduledEvent !== '') {
+            unset(self::$scheduled[$scheduledEvent]);
+        }
         if (!$recipients || !function_exists('wp_mail')) {
             self::recordResult(false, !$recipients ? 'missing_recipient' : 'unavailable');
             return false;
@@ -27,7 +40,7 @@ final class NotificationMail
         };
         add_action('wp_mail_failed', $capture);
         try {
-            $sent = (bool) wp_mail($recipients, $subject, $message, EmailTemplate::headers());
+            $sent = wp_mail($recipients, $subject, $message, EmailTemplate::headers()) === true;
         } catch (\Throwable $failure) {
             $reason = self::classify($failure->getMessage());
             $sent = false;
@@ -35,6 +48,9 @@ final class NotificationMail
             remove_action('wp_mail_failed', $capture);
         }
         self::recordResult($sent, $reason);
+        if ($sent && $scheduledEvent !== '') {
+            self::$scheduled[$scheduledEvent] = $recipients;
+        }
         return $sent;
     }
 
@@ -66,6 +82,8 @@ final class NotificationMail
     public static function summary(): array
     {
         $error = (array) get_option(self::LAST_ERROR, []);
+        $success = get_option(self::LAST_SUCCESS, '');
+        $reason = is_string($error['reason'] ?? null) ? $error['reason'] : '';
         $messages = [
             'missing_recipient' => __('No notification recipient is configured.', 'xerotact-shield-x-security'),
             'unavailable' => __('WordPress mail is unavailable.', 'xerotact-shield-x-security'),
@@ -75,9 +93,9 @@ final class NotificationMail
             'rejected' => __('WordPress could not hand the message to the mailer.', 'xerotact-shield-x-security'),
         ];
         return [
-            'last_handoff_at' => (string) get_option(self::LAST_SUCCESS, ''),
-            'last_error_at' => (string) ($error['at'] ?? ''),
-            'last_error' => $messages[$error['reason'] ?? ''] ?? '',
+            'last_handoff_at' => is_string($success) ? $success : '',
+            'last_error_at' => is_string($error['at'] ?? null) ? $error['at'] : '',
+            'last_error' => $messages[$reason] ?? '',
         ];
     }
 }

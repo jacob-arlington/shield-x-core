@@ -251,7 +251,7 @@ final class Lockdown
             $actions[] = [
                 'type' => 'chmod_readonly',
                 'path' => $path,
-                'target' => is_dir($path) ? '0555' : '0444',
+                'target' => $this->readOnlyPermission($path),
                 'status' => $this->readOnlyPreviewStatus($path, $profile, $verifyDescendants),
                 'detail' => 'Make core, plugins, and themes read-only until lockdown is reverted or suspended.',
             ];
@@ -480,7 +480,7 @@ final class Lockdown
                     }
 
                     $chmodAttempted++;
-                    $target = is_dir($path) ? 0555 : 0444;
+                    $target = octdec($this->readOnlyPermission($path));
                     $beforeMode = $scoped ? $this->permission($path) : '';
                     if ($runtimeScoped) {
                         $expected = isset($manifest['setup_restore']['blocks'][$path]) ? $manifest['setup_restore']['blocks'][$path]['after']['mode']
@@ -541,8 +541,9 @@ final class Lockdown
             if ($runtimeScoped) {
                 LockdownActivationBackup::commit($this, $this->settings, $desired, $activation, $prepared);
             } else {
-                $this->settings->savePolicy($policy);
-                $this->settings->markEnabled((array) $manifest['coverage']);
+                if (!$this->settings->savePolicy($policy) || !$this->settings->markEnabled((array) $manifest['coverage'])) {
+                    throw new \RuntimeException('Unable to persist Lockdown activation.');
+                }
             }
             $this->defineRuntimeConstants($policy);
 
@@ -647,21 +648,21 @@ final class Lockdown
                     $this->settings->markDisabled($action . '_orphan_partial', $message);
                 }
 
-                return [
+                return $this->withKeptReadOnlyFiles([
                     'ok' => false,
                     'status' => 'orphan_recovery_failed',
                     'message' => $message,
                     'failed_paths' => array_slice(array_values(array_unique($failures)), 0, 25),
                     'restored_permissions' => (int) ($repair['permissions_changed'] ?? 0),
                     'removed_blocks' => (int) ($repair['blocks_removed'] ?? 0),
-                ];
+                ], $repair);
             }
 
-            if ($disableSettings) {
-                $this->settings->markDisabled($action);
+            if ($disableSettings && !$this->settings->markDisabled($action)) {
+                return $this->disableWriteFailure();
             }
 
-            return [
+            return $this->withKeptReadOnlyFiles([
                 'ok' => true,
                 'status' => 'no_manifest',
                 'message' => !empty($repair['changed'])
@@ -669,7 +670,7 @@ final class Lockdown
                     : 'No lockdown manifest was present.',
                 'restored_permissions' => (int) ($repair['permissions_changed'] ?? 0),
                 'removed_blocks' => (int) ($repair['blocks_removed'] ?? 0),
-            ];
+            ], $repair);
         }
 
         if (empty($manifest['hmac_valid'])) {
@@ -715,14 +716,26 @@ final class Lockdown
         }
 
         if ($disableSettings) {
+            if (!$this->settings->markDisabled($action)) {
+                return $this->disableWriteFailure();
+            }
             $this->clearSuspendMarker();
-            $this->settings->markDisabled($action);
         }
 
         return [
             'ok' => true,
             'status' => $action,
             'message' => 'Lockdown changes were reverted from the manifest.',
+        ];
+    }
+
+    /** @return array<string,mixed> */
+    private function disableWriteFailure(): array
+    {
+        return [
+            'ok' => false,
+            'status' => 'disable_write_failed',
+            'message' => 'Filesystem recovery finished, but the disabled Lockdown setting could not be saved. Retry the revert.',
         ];
     }
 
@@ -765,26 +778,28 @@ final class Lockdown
             );
             $this->settings->markDisabled('force_revert_partial', $message);
 
-            return [
+            return $this->withKeptReadOnlyFiles([
                 'ok' => false,
                 'status' => 'force_revert_partial',
                 'message' => $message,
                 'failed_paths' => array_slice(array_values(array_unique($failures)), 0, 25),
                 'restored_permissions' => (int) ($repair['permissions_changed'] ?? 0),
                 'removed_blocks' => (int) ($repair['blocks_removed'] ?? 0),
-            ];
+            ], $repair);
         }
 
+        if (!$this->settings->markDisabled('force_reverted')) {
+            return $this->disableWriteFailure();
+        }
         $this->clearSuspendMarker();
-        $this->settings->markDisabled('force_reverted');
 
-        return [
+        return $this->withKeptReadOnlyFiles([
             'ok' => true,
             'status' => 'force_reverted',
             'message' => 'Known SHIELD-X lockdown changes were removed without trusting the invalid manifest.',
             'restored_permissions' => (int) ($repair['permissions_changed'] ?? 0),
             'removed_blocks' => (int) ($repair['blocks_removed'] ?? 0),
-        ];
+        ], $repair);
     }
 
     /**
@@ -1479,14 +1494,15 @@ final class Lockdown
                 throw new \RuntimeException('A Lockdown rule changed during planning or has an unowned marker.');
             }
             $oldMode = $baseline['mode'] ?? $after['permissions'][$path]['mode'] ?? $source['mode'] ?? 0644;
-            $mode = isset($modeTargets[$path]) ? 0444 : ($existed ? $oldMode : 0644);
+            $mode = $existed ? $oldMode : 0644;
+            $mode = isset($modeTargets[$path]) ? self::readOnlyMode($mode, false) : $mode;
             if ($oldMode < 1 || $oldMode > 0777) {
                 throw new \RuntimeException('A planned Lockdown rule has an unsupported permission mode.');
             }
             $block = $this->markedBlock($marker, $body);
-            $sameRule = $baseline !== null && $this->setupBlockState($path, $marker)['fragment'] === $block;
-            $separator = $clean === '' ? '' : "\n\n";
-            $bytes = $sameRule ? $original : $clean . $separator . $block . "\n";
+            $sameRule = $baseline !== null && $this->setupBlockState($path, $marker)['fragment'] === $block
+                && $this->blockIsEffective($original, $marker, $block);
+            [$bytes, $separator] = $sameRule ? [$original, null] : $this->insertBlock($clean, $marker, $block);
             $owner = $source ?? stat(ScopedLocalFile::stagingDirectory());
             if (!is_array($owner) || strlen($bytes) > ScopedLocalFile::MAX_INLINE_BYTES) {
                 throw new \RuntimeException('The planned Lockdown rule exceeds the supported work or filesystem scope.');
@@ -1527,11 +1543,11 @@ final class Lockdown
                 $current = ['parent' => ScopedLocalFile::parentIdentity($path), 'mode' => $hardeningProjections[$path]['mode']];
             }
             $baseline = $after['permissions'][$path]['mode'] ?? $current['mode'];
-            $desired = is_dir($path) ? 0555 : 0444;
+            $desired = self::readOnlyMode($baseline, is_dir($path));
             if ($baseline !== $desired) {
                 $oldMode = str_pad(decoct($baseline), 4, '0', STR_PAD_LEFT);
                 $next['perms'][$path] = $oldMode;
-                $next['setup_restore']['permissions'][$path] = ['before' => $oldMode, 'after' => is_dir($path) ? '0555' : '0444',
+                $next['setup_restore']['permissions'][$path] = ['before' => $oldMode, 'after' => str_pad(decoct($desired), 4, '0', STR_PAD_LEFT),
                     'path_hash' => $this->setupPathHash($path)];
             }
             if ($current['mode'] === $desired) {
@@ -2142,11 +2158,14 @@ final class Lockdown
 
     /**
      * Repairs stale permissions from older/partial lockdown runs when the
-     * rollback manifest is missing. Only exact modes SHIELD-X applies are
-     * touched, so host-specific 0440/0750 policies are left alone.
+     * rollback manifest is missing. Restricted files such as a 0440 or 0400
+     * wp-config.php are left alone, because that may be the owner's choice.
+     * They are returned as "kept" so the administrator can review them.
+     * Restricted directories only get the owner's write permission back, so
+     * updates work again and nobody else gains access.
      *
      * @param array<string,mixed> $policy
-     * @return array{changed:int,failed:array<int,string>}
+     * @return array{changed:int,failed:array<int,string>,kept:array<int,string>}
      */
     private function restoreOrphanedReadOnlyPermissions(array $policy): array
     {
@@ -2156,6 +2175,7 @@ final class Lockdown
 
         $changed = 0;
         $failed = [];
+        $kept = [];
 
         foreach ($this->readOnlyPathsForApply($policy) as $path) {
             if (!file_exists($path)) {
@@ -2164,13 +2184,17 @@ final class Lockdown
 
             $current = $this->permission($path);
             $target = null;
-            if (is_dir($path) && $current === '0555') {
-                $target = 0755;
+            $mode = octdec($current);
+            if (is_dir($path) && $mode !== 0 && ($mode & 0222) === 0) {
+                $target = $mode | 0200;
             } elseif (is_file($path) && $current === '0444') {
                 $target = 0644;
             }
 
             if ($target === null) {
+                if ($current !== '' && is_file($path) && ($mode & 0222) === 0) {
+                    $kept[] = $path;
+                }
                 continue;
             }
 
@@ -2185,12 +2209,13 @@ final class Lockdown
         return [
             'changed' => $changed,
             'failed' => array_values(array_unique($failed)),
+            'kept' => array_values(array_unique($kept)),
         ];
     }
 
     /**
      * @param array<string,mixed> $policy
-     * @return array{changed:bool,permissions_changed:int,blocks_removed:int,failed:array<int,string>}
+     * @return array{changed:bool,permissions_changed:int,blocks_removed:int,failed:array<int,string>,kept:array<int,string>}
      */
     private function restoreOrphanedLockdownState(array $policy): array
     {
@@ -2206,7 +2231,37 @@ final class Lockdown
             'permissions_changed' => (int) ($permissions['changed'] ?? 0),
             'blocks_removed' => (int) ($blocks['changed'] ?? 0),
             'failed' => $failed,
+            'kept' => (array) ($permissions['kept'] ?? []),
         ];
+    }
+
+    /**
+     * Names read-only files that recovery left alone. Without a manifest it
+     * cannot know whether Lockdown or the owner removed their write access.
+     *
+     * @param array<string,mixed> $result
+     * @param array<string,mixed> $repair
+     * @return array<string,mixed>
+     */
+    private function withKeptReadOnlyFiles(array $result, array $repair): array
+    {
+        $kept = array_map([$this, 'relativeToRoot'], (array) ($repair['kept'] ?? []));
+        if ($kept === []) {
+            return $result;
+        }
+
+        $names = implode(', ', array_slice($kept, 0, 5)) . (count($kept) > 5 ? ', ...' : '');
+        $result['read_only_files'] = array_slice($kept, 0, 25);
+        $result['read_only_file_count'] = count($kept);
+        $result['read_only_warning'] = sprintf(
+            /* translators: 1: number of files, 2: file names. */
+            __('%1$d file(s) are still read-only because SHIELD-X cannot tell whether Lockdown or you made them read-only: %2$s. If updates fail, give the owner write permission again (for example 0440 to 0640, or 0400 to 0600).', 'xerotact-shield-x-security'),
+            count($kept),
+            $names
+        );
+        $result['message'] = trim((string) ($result['message'] ?? '') . ' ' . $result['read_only_warning']);
+
+        return $result;
     }
 
     /**
@@ -3708,7 +3763,7 @@ final class Lockdown
 
         foreach ($this->readOnlyTargets(LockdownSettings::normalizePolicy($policy)) as $path) {
             $permission = $this->permission($path);
-            $target = is_dir($path) ? '0555' : '0444';
+            $target = $this->readOnlyPermission($path);
             $states[] = [
                 'path' => $path,
                 'permission' => $permission,
@@ -3782,8 +3837,7 @@ final class Lockdown
             return 'will_apply';
         }
 
-        $target = is_dir($path) ? '0555' : '0444';
-        if ($this->permission($path) !== $target) {
+        if ($this->permission($path) !== $this->readOnlyPermission($path)) {
             return 'needs_reapply';
         }
 
@@ -4177,7 +4231,48 @@ HTACCESS;
 HTACCESS;
         }
 
-        return implode("\n\n", $parts);
+        return Hardening::allowNetworkFileHandler(implode("\n\n", $parts));
+    }
+
+    /** Read-only mode for a path: the current mode without write access, never wider. */
+    private static function readOnlyMode(int $mode, bool $directory): int
+    {
+        $readOnly = $mode & ($directory ? 0555 : 0444);
+
+        // A mode without any read access has nothing to keep; leave it as it is.
+        return $readOnly !== 0 ? $readOnly : $mode;
+    }
+
+    private function readOnlyPermission(string $path): string
+    {
+        $mode = $this->permission($path);
+
+        return $mode === '' ? (is_dir($path) ? '0555' : '0444')
+            : str_pad(decoct(self::readOnlyMode(octdec($mode), is_dir($path))), 4, '0', STR_PAD_LEFT);
+    }
+
+    /**
+     * Place a block and report the separator that its removal must take away.
+     *
+     * @return array{0:string,1:string}
+     */
+    private function insertBlock(string $contents, string $marker, string $block): array
+    {
+        $offset = $marker === self::ROOT_MARKER ? Hardening::rootRulesOffset($contents) : null;
+        if ($offset !== null) {
+            return [substr($contents, 0, $offset) . $block . "\n" . substr($contents, $offset), ''];
+        }
+        $separator = $contents === '' ? '' : "\n\n";
+
+        return [$contents . $separator . $block . "\n", $separator];
+    }
+
+    private function blockIsEffective(string $contents, string $marker, string $block): bool
+    {
+        $position = strpos($contents, $block);
+        $offset = $marker === self::ROOT_MARKER ? Hardening::rootRulesOffset($contents) : null;
+
+        return $position !== false && ($offset === null || $position < $offset);
     }
 
     /**
@@ -4206,9 +4301,13 @@ HTACCESS;
         $content = $exists ? file_get_contents($path) : '';
         $content = is_string($content) ? $content : '';
         $before = $setupScoped ? $this->setupBlockState($path, $marker) : [];
+        [$next, $separator] = $this->insertBlock($content, $marker, $block);
+        if ($planned === null && $separator !== '') {
+            $next = rtrim($content) . $separator . $block . "\n";
+        }
         if ($planned !== null && ($planned['before'] !== $before || $planned['after']['fragment'] !== $block
             || $planned['path_hash'] !== $this->plannedBlockPathHash($path)
-            || $planned['separator'] !== ($content === '' ? '' : "\n\n"))) {
+            || $planned['separator'] !== $separator)) {
             throw new \RuntimeException('A planned Lockdown rule changed before writing.');
         }
 
@@ -4226,8 +4325,7 @@ HTACCESS;
             return;
         }
 
-        $next = ($planned !== null ? $content : rtrim($content)) . ($content !== '' ? "\n\n" : '') . $block . "\n";
-        $writeMode = $planned !== null && $exists ? $before['mode'] : '0644';
+        $writeMode = $exists ? ($before['mode'] ?? $this->permission($path)) : '0644';
         if ($setupScoped) {
             if ($before['exists'] !== $exists || $before['fragment'] !== '') {
                 throw new \RuntimeException('A lockdown managed block changed before it was backed up.');
@@ -4263,8 +4361,8 @@ HTACCESS;
                 'after' => $intent['after'],
                 'path_hash' => $this->setupPathHash($path),
             ];
-            if ($planned !== null) {
-                $manifest['setup_restore']['blocks'][$path]['separator'] = $planned['separator'];
+            if ($planned !== null || $separator === '') {
+                $manifest['setup_restore']['blocks'][$path]['separator'] = $separator;
             }
             unset($manifest['setup_restore']['pending_block']);
         }
@@ -4297,15 +4395,21 @@ HTACCESS;
             if ($before['fragment'] !== '' || ($before['exists'] && octdec($before['mode']) === 0)) {
                 throw new \RuntimeException('A previous Lockdown rule or an unsupported mode requires recovery before activation.');
             }
+            $block = $this->markedBlock($marker, $body);
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- The bounded local rule file was inspected above.
+            $contents = $before['exists'] ? file_get_contents($path) : '';
+            if (!is_string($contents)) {
+                throw new \RuntimeException('A Lockdown rule file could not be read.');
+            }
             $blocks[$path] = ['marker' => $marker, 'before' => $before,
-                'after' => ['exists' => true, 'fragment' => $this->markedBlock($marker, $body), 'mode' => $before['exists'] ? $before['mode'] : '0644'],
+                'after' => ['exists' => true, 'fragment' => $block, 'mode' => $before['exists'] ? $before['mode'] : '0644'],
                 'path_hash' => $this->plannedBlockPathHash($path),
-                'separator' => $before['exists'] && filesize($path) > 0 ? "\n\n" : ''];
+                'separator' => $this->insertBlock($contents, $marker, $block)[1]];
         }
         $permissions = [];
         foreach ($readOnlyPaths as $path) {
             $before = $this->permission($path);
-            $after = is_dir($path) ? '0555' : '0444';
+            $after = $this->readOnlyPermission($path);
             if (is_link($path) || $before === '' || octdec($before) === 0) {
                 throw new \RuntimeException('A Lockdown permission target cannot be restored safely.');
             }
@@ -4465,7 +4569,7 @@ HTACCESS;
             return 'will_write';
         }
 
-        return strpos($content, $this->markedBlock($marker, $body)) !== false ? 'already_applied' : 'needs_reapply';
+        return $this->blockIsEffective($content, $marker, $this->markedBlock($marker, $body)) ? 'already_applied' : 'needs_reapply';
     }
 
     private function removeLockdownBlock(string $path, bool $deleteIfEmpty): bool
@@ -4493,7 +4597,7 @@ HTACCESS;
         }
 
         $content = trim($content) === '' ? '' : rtrim(ltrim($content, "\n")) . "\n";
-        $write = $this->filesystem->putContents($path, $content, 0644);
+        $write = $this->filesystem->putContents($path, $content, octdec($this->permission($path)));
 
         return !empty($write['ok']);
     }

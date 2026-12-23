@@ -48,7 +48,11 @@ final class VirtualPatchUpdateService
             return $verified;
         }
 
-        $summary = $this->repository->applyBundle($verified['bundle']);
+        try {
+            $summary = $this->repository->applyBundle($verified['bundle']);
+        } catch (\RuntimeException $error) {
+            return ['ok' => false, 'error_code' => 'storage_failed', 'message' => $error->getMessage()];
+        }
         $this->audit('info', 'virtual_patch.update_completed', [
             'source' => $this->safeSource($source),
             'sequence' => (int) ($verified['bundle']['sequence'] ?? 0),
@@ -94,7 +98,11 @@ final class VirtualPatchUpdateService
             return $verified;
         }
 
-        $this->repository->applyCatalog($verified['catalog'], $payloadHash);
+        try {
+            $this->repository->applyCatalog($verified['catalog'], $payloadHash);
+        } catch (\RuntimeException $error) {
+            return ['ok' => false, 'error_code' => 'storage_failed', 'message' => $error->getMessage()];
+        }
         $this->audit('info', 'virtual_patch.catalog_completed', [
             'source' => $this->safeSource($source),
             'sequence' => (int) ($verified['catalog']['sequence'] ?? 0),
@@ -150,7 +158,11 @@ final class VirtualPatchUpdateService
             return $verified;
         }
 
-        $summary = $this->repository->applyRepositoryBundle($verified['bundle'], $catalogEntry);
+        try {
+            $summary = $this->repository->applyRepositoryBundle($verified['bundle'], $catalogEntry);
+        } catch (\RuntimeException $error) {
+            return ['ok' => false, 'error_code' => 'storage_failed', 'message' => $error->getMessage()];
+        }
         $this->audit('info', 'virtual_patch.repository_completed', [
             'source' => $this->safeSource($source),
             'repository_id' => $repositoryId,

@@ -1401,7 +1401,15 @@ final class FileShadowCopyManager
     private function excerptLine(int $line, string $text): array
     {
         if (strlen($text) > self::EXCERPT_LINE_BYTES) {
-            $text = substr($text, 0, self::EXCERPT_LINE_BYTES) . ' ... [line truncated]';
+            $marker = ' ... [line truncated]';
+            $end = self::EXCERPT_LINE_BYTES - strlen($marker);
+            if (preg_match('//u', $text) === 1) {
+                // Do not cut a valid multibyte character in half.
+                while ($end > 0 && (ord($text[$end]) & 0xC0) === 0x80) {
+                    --$end;
+                }
+            }
+            $text = substr($text, 0, $end) . $marker;
         }
 
         return [

@@ -25,6 +25,9 @@ final class ResumableJobStore
     /** @var FileStorage */
     private $storage;
 
+    /** @var array<string,string> */
+    private $owners = [];
+
     public function __construct(FileStorage $storage)
     {
         $this->storage = $storage;
@@ -41,9 +44,24 @@ final class ResumableJobStore
             return [];
         }
 
-        $existing = $this->read($type, $jobId);
-        if (is_array($existing)) {
-            return $existing;
+        $this->ensureDirectory($directory);
+        $lock = $this->lockJob($directory);
+        if (!$lock) {
+            return [];
+        }
+        try {
+            return $this->startLocked($type, $jobId, $state, $leaseSeconds, $directory);
+        } finally {
+            fclose($lock);
+        }
+    }
+
+    private function startLocked(string $type, string $jobId, array $state, int $leaseSeconds, string $directory): array
+    {
+        $path = $this->statePath($type, $jobId);
+        if ($path === '' || file_exists($path) || is_link($path)) {
+            // Preserve an unreadable checkpoint. Its parts belong to the original cursor.
+            return $this->read($type, $jobId) ?? [];
         }
 
         $this->ensureDirectory($directory . '/parts');
@@ -89,6 +107,43 @@ final class ResumableJobStore
      */
     public function checkpoint(string $type, string $jobId, array $changes): bool
     {
+        $lock = $this->lockJob($this->jobDirectory($type, $jobId));
+        if (!$lock) {
+            return false;
+        }
+        try {
+            unset($changes['lease_id']);
+            return $this->checkpointLocked($type, $jobId, $changes);
+        } finally {
+            fclose($lock);
+        }
+    }
+
+    /** @return resource|false */
+    private function lockJob(string $directory)
+    {
+        $path = $directory . '/state.lock';
+        if ($directory === '' || !is_dir($directory) || is_link($path)) {
+            return false;
+        }
+        $lock = @fopen($path, 'c+b');
+        if ($lock && !flock($lock, LOCK_EX | LOCK_NB)) {
+            fclose($lock);
+            return false;
+        }
+        clearstatcache();
+        return $lock;
+    }
+
+    private function mayWrite(string $directory, array $state): bool
+    {
+        $owner = (string) ($state['lease_id'] ?? '');
+        return $owner === '' || ($this->owners[$directory] ?? '') === $owner
+            || (!isset($this->owners[$directory]) && (int) ($state['lease_expires_at'] ?? 0) <= time());
+    }
+
+    private function checkpointLocked(string $type, string $jobId, array $changes): bool
+    {
         $state = $this->read($type, $jobId);
         if (!is_array($state)) {
             return false;
@@ -97,6 +152,9 @@ final class ResumableJobStore
             return false;
         }
 
+        if (!isset($changes['lease_id']) && !$this->mayWrite($this->jobDirectory($type, $jobId), $state)) {
+            return false;
+        }
         $next = $this->normaliseState(array_merge($state, $changes), $jobId);
         $next['updated_at'] = gmdate('c');
         $next['checksum'] = $this->stateChecksum($next);
@@ -112,9 +170,23 @@ final class ResumableJobStore
      */
     public function appendPart(string $type, string $jobId, string $partId, string $contents, array $metadata = []): bool
     {
+        $directory = $this->jobDirectory($type, $jobId);
+        $lock = $this->lockJob($directory);
+        if (!$lock) {
+            return false;
+        }
+        try {
+            return $this->appendLocked($type, $jobId, $partId, $contents, $metadata);
+        } finally {
+            fclose($lock);
+        }
+    }
+
+    private function appendLocked(string $type, string $jobId, string $partId, string $contents, array $metadata): bool
+    {
         $state = $this->read($type, $jobId);
         $partId = $this->safePartId($partId);
-        if (!is_array($state) || $partId === '') {
+        if (!is_array($state) || $partId === '' || !$this->mayWrite($this->jobDirectory($type, $jobId), $state)) {
             return false;
         }
 
@@ -122,13 +194,19 @@ final class ResumableJobStore
         if ($directory === '') {
             return false;
         }
-        $partPath = $this->storage->sensitiveFile($directory . '/parts/' . $partId . '.part', true);
-        if ($partPath === '') {
-            return false;
-        }
         $sha256 = hash('sha256', $contents);
         $bytes = strlen($contents);
         if (isset($metadata['sha256']) && preg_match('/^[a-f0-9]{64}$/i', (string) $metadata['sha256']) === 1 && !hash_equals(strtolower((string) $metadata['sha256']), $sha256)) {
+            return false;
+        }
+
+        $entry = $this->partEntry($directory, $state, $partId);
+        if ($entry === null || ($entry !== [] && !$this->matchesPart($entry, $contents))) {
+            return false;
+        }
+        $terminal = in_array($state['status'] ?? '', ['completed', 'failed', 'cancelled'], true);
+        $partPath = $this->storage->sensitiveFile($directory . '/parts/' . $partId . '.part', !$terminal);
+        if ($partPath === '' || ($terminal && ($entry === [] || !is_file($partPath)))) {
             return false;
         }
 
@@ -140,7 +218,7 @@ final class ResumableJobStore
             }
         } else {
             $temporary = FileStorage::temporaryFile($directory . '/parts', 'part-');
-            if (!is_string($temporary) || $temporary === '' || file_put_contents($temporary, $contents, LOCK_EX) === false) {
+            if (!is_string($temporary) || $temporary === '' || file_put_contents($temporary, $contents, LOCK_EX) !== $bytes) {
                 if (is_string($temporary) && $temporary !== '' && is_file($temporary)) {
                     unlink($temporary);
                 }
@@ -149,28 +227,16 @@ final class ResumableJobStore
             }
             chmod($temporary, 0600);
             if (!rename($temporary, $partPath)) {
-                if (is_file($partPath)) {
-                    $existingHash = hash_file('sha256', $partPath);
-
-                    return is_string($existingHash) && hash_equals($sha256, $existingHash);
-                }
-
                 unlink($temporary);
-
                 return false;
             }
         }
 
-        $manifest = isset($state['part_manifest']) && is_array($state['part_manifest']) ? $state['part_manifest'] : [];
-        $manifestParts = isset($state['part_manifest_parts']) && is_array($state['part_manifest_parts']) ? $state['part_manifest_parts'] : [];
-        foreach ($manifest as $entry) {
-            if (is_array($entry) && (string) ($entry['part_id'] ?? '') === $partId) {
-                return (string) ($entry['sha256'] ?? '') === $sha256 && (int) ($entry['bytes'] ?? -1) === $bytes;
-            }
-        }
-        if ($this->partManifestContains($directory, $manifestParts, $partId, $sha256, $bytes)) {
+        if ($entry !== []) {
             return true;
         }
+        $manifest = isset($state['part_manifest']) && is_array($state['part_manifest']) ? $state['part_manifest'] : [];
+        $manifestParts = isset($state['part_manifest_parts']) && is_array($state['part_manifest_parts']) ? $state['part_manifest_parts'] : [];
 
         $manifest[] = [
             'part_id' => $partId,
@@ -196,7 +262,7 @@ final class ResumableJobStore
             'items_completed' => (int) ($state['items_completed'] ?? 0) + max(0, (int) ($metadata['items'] ?? 0)),
         ];
 
-        return $this->checkpoint($type, $jobId, $changes);
+        return $this->checkpointLocked($type, $jobId, $changes);
     }
 
     /**
@@ -226,13 +292,32 @@ final class ResumableJobStore
             return null;
         }
 
+        $state = $this->read($type, $jobId);
+        $entry = $state !== null ? $this->partEntry($directory, $state, $partId) : null;
+        if (!$entry) {
+            return null;
+        }
         $path = $this->storage->sensitiveFile($directory . '/parts/' . $partId . '.part');
-        $contents = is_readable($path) ? file_get_contents($path) : false;
+        $contents = is_file($path) && is_readable($path) ? file_get_contents($path) : false;
 
-        return is_string($contents) ? $contents : null;
+        return is_string($contents) && $this->matchesPart($entry, $contents) ? $contents : null;
     }
 
     public function lease(string $type, string $jobId, string $leaseId = '', int $leaseSeconds = self::DEFAULT_LEASE_SECONDS): bool
+    {
+        $directory = $this->jobDirectory($type, $jobId);
+        $lock = $this->lockJob($directory);
+        if (!$lock) {
+            return false;
+        }
+        try {
+            return $this->leaseLocked($type, $jobId, $leaseId, $leaseSeconds);
+        } finally {
+            fclose($lock);
+        }
+    }
+
+    private function leaseLocked(string $type, string $jobId, string $leaseId, int $leaseSeconds): bool
     {
         $state = $this->read($type, $jobId);
         if (!is_array($state) || in_array((string) ($state['status'] ?? ''), ['completed', 'failed', 'cancelled'], true)) {
@@ -253,10 +338,14 @@ final class ResumableJobStore
             return false;
         }
 
-        return $this->checkpoint($type, $jobId, [
+        $saved = $this->checkpointLocked($type, $jobId, [
             'lease_id' => $leaseId,
             'lease_expires_at' => time() + max(1, $leaseSeconds),
         ]);
+        if ($saved) {
+            $this->owners[$this->jobDirectory($type, $jobId)] = $leaseId;
+        }
+        return $saved;
     }
 
     public function pause(string $type, string $jobId, string $reason): bool
@@ -399,7 +488,7 @@ final class ResumableJobStore
             return false;
         }
         $temporary = FileStorage::temporaryFile(dirname($path), 'state-');
-        if (!is_string($temporary) || $temporary === '' || file_put_contents($temporary, $json . "\n", LOCK_EX) === false) {
+        if (!is_string($temporary) || $temporary === '' || file_put_contents($temporary, $json . "\n", LOCK_EX) !== strlen($json) + 1) {
             if (is_string($temporary) && $temporary !== '' && is_file($temporary)) {
                 unlink($temporary);
             }
@@ -417,33 +506,50 @@ final class ResumableJobStore
         return true;
     }
 
-    /**
-     * @param array<int,mixed> $shards
-     */
-    private function partManifestContains(string $directory, array $shards, string $partId, string $sha256, int $bytes): bool
+    private function matchesPart(array $entry, string $contents): bool
     {
-        foreach ($shards as $shard) {
-            if (!is_array($shard)) {
+        return ($entry['bytes'] ?? null) === strlen($contents)
+            && is_string($entry['sha256'] ?? null)
+            && hash_equals($entry['sha256'], hash('sha256', $contents));
+    }
+
+    /** An empty array means absent. A null result means the manifest could not be verified. */
+    private function partEntry(string $directory, array $state, string $partId): ?array
+    {
+        foreach ($state['part_manifest'] ?? [] as $entry) {
+            if (($entry['part_id'] ?? '') === $partId) {
+                return $entry;
+            }
+        }
+        foreach ($state['part_manifest_parts'] ?? [] as $shard) {
+            // The signed descriptor lets sequential exports skip unrelated shards.
+            // Older jobs have no bounds and still require a verified shard read.
+            if (isset($shard['first_id'], $shard['last_id'])
+                && (strcmp($partId, $shard['first_id']) < 0 || strcmp($partId, $shard['last_id']) > 0)) {
                 continue;
             }
             $path = (string) ($shard['path'] ?? '');
             if (!preg_match('~^parts/(?:[a-f0-9]{32}-)?manifest-[0-9]{8}\.jsonl$~D', $path)) {
-                continue;
+                return null;
             }
-            $absolute = $directory . '/' . substr($path, strlen('parts/'));
-            $raw = is_readable($absolute) ? file_get_contents($absolute) : false;
-            if (!is_string($raw)) {
+            $absolute = $directory . '/' . $path;
+            $raw = !is_link($absolute) && is_file($absolute) && is_readable($absolute) ? file_get_contents($absolute) : false;
+            if (!is_string($raw) || !$this->matchesPart($shard, $raw)) {
+                return null;
+            }
+            // Valid part identifiers never need JSON escaping. Skip unrelated shards before decoding.
+            if (strpos($raw, '"' . $partId . '"') === false) {
                 continue;
             }
             foreach (preg_split('/\r?\n/', trim($raw)) ?: [] as $line) {
                 $entry = Json::decodeArrayRaw((string) $line, 0);
                 if (is_array($entry) && (string) ($entry['part_id'] ?? '') === $partId) {
-                    return (string) ($entry['sha256'] ?? '') === $sha256 && (int) ($entry['bytes'] ?? -1) === $bytes;
+                    return $entry;
                 }
             }
         }
 
-        return false;
+        return [];
     }
 
     /**
@@ -467,7 +573,7 @@ final class ResumableJobStore
             return null;
         }
         $temporary = FileStorage::temporaryFile($directory . '/parts', 'manifest-');
-        if (!is_string($temporary) || $temporary === '' || file_put_contents($temporary, $contents, LOCK_EX) === false) {
+        if (!is_string($temporary) || $temporary === '' || file_put_contents($temporary, $contents, LOCK_EX) !== strlen($contents)) {
             if (is_string($temporary) && $temporary !== '' && is_file($temporary)) {
                 unlink($temporary);
             }
@@ -482,7 +588,11 @@ final class ResumableJobStore
         }
         chmod($path, 0600);
 
+        $ids = array_column($entries, 'part_id');
+        sort($ids, SORT_STRING);
         return [
+            'first_id' => $ids[0],
+            'last_id' => $ids[count($ids) - 1],
             'part_id' => 'manifest-' . sprintf('%08d', max(0, $number)),
             'path' => 'parts/' . basename($path),
             'bytes' => strlen($contents),

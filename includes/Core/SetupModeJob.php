@@ -111,6 +111,9 @@ final class SetupModeJob
             if ($this->active($existing)) {
                 if (($existing['mode'] ?? '') === $mode && !empty($existing['apply_lockdown']) === $applyLockdown && (int) ($existing['user_id'] ?? 0) === $userId
                     && (($existing['scope'] ?? '') !== 'setup_changes' || ($existing['event_policy'] ?? '') === 'retain')) {
+                    if (($existing['status'] === 'paused' && !empty($existing['schedule_resume'])) || in_array($existing['status'], ['queued', 'running'], true)) {
+                        $this->schedule($existing);
+                    }
                     return $existing;
                 }
                 return ['ok' => false, 'message' => __('Another setup change is pending. Finish or review it before selecting a different profile.', 'xerotact-shield-x-security')];
@@ -128,7 +131,7 @@ final class SetupModeJob
             if (!$this->save($state)) {
                 return ['ok' => false, 'message' => __('Could not save the setup job.', 'xerotact-shield-x-security')];
             }
-            $this->schedule();
+            $this->schedule($state);
             return $state;
         } finally {
             $this->unlock($token);
@@ -175,7 +178,10 @@ final class SetupModeJob
                 return $state;
             }
             if (in_array((string) ($state['status'] ?? ''), ['queued', 'initializing', 'running', 'applying'], true)) {
-                $this->schedule();
+                if (!SchedulerBridge::ensureSingleEvent(self::HOOK)) {
+                    $state['status'] = 'paused';
+                    $state['message'] = __('Setup is busy and WordPress could not schedule another attempt. Retry when the current worker finishes.', 'xerotact-shield-x-security');
+                }
             }
             return $state;
         }
@@ -276,6 +282,10 @@ final class SetupModeJob
         }
         try {
             $state = $this->status();
+            if ((($state['status'] ?? '') === 'paused' && !empty($state['schedule_resume'])) || in_array($state['status'] ?? '', ['queued', 'running'], true)) {
+                $this->schedule($state);
+                return $state;
+            }
             if (($state['status'] ?? '') !== 'paused') {
                 return $state;
             }
@@ -314,7 +324,11 @@ final class SetupModeJob
                     && (!empty($state['restore_id']) || ($state['phase'] ?? '') !== 'initializing')) {
                     return ['ok' => false, 'status' => 'uncertain', 'message' => __('Review and recover the interrupted setup restore point before acknowledging it.', 'xerotact-shield-x-security')];
                 }
-                delete_option(self::OPTION);
+                if (!RequestCache::deleteOptionConfirmed(self::OPTION)) {
+                    $state['ok'] = false;
+                    $state['message'] = __('The setup acknowledgement could not be saved. Retry after checking database writes.', 'xerotact-shield-x-security');
+                    return $state;
+                }
                 return ['ok' => true, 'status' => ''];
             }
             return $state;
@@ -363,7 +377,7 @@ final class SetupModeJob
             if (!$this->save($state)) {
                 throw new \RuntimeException('The recovery progress could not be saved.');
             }
-            $this->schedule();
+            $this->schedule($state);
             return $state;
         } catch (\Throwable $error) {
             $state = $this->status();
@@ -412,7 +426,7 @@ final class SetupModeJob
             return $this->fail($state, __('Could not save restore point progress.', 'xerotact-shield-x-security'));
         }
         if ($state['status'] === 'running') {
-            $this->schedule();
+            $this->schedule($state);
         }
         return $state;
     }
@@ -484,7 +498,7 @@ final class SetupModeJob
                 if (!$this->save($state)) {
                     throw new \RuntimeException('Could not save visitor-event backup progress.');
                 }
-                $this->schedule();
+                $this->schedule($state);
                 return $state;
             }
             if (!is_array($result)) {
@@ -529,7 +543,7 @@ final class SetupModeJob
         if (!$this->save($state)) {
             throw new \RuntimeException('Could not save targeted setup progress.');
         }
-        $this->schedule();
+        $this->schedule($state);
         return $state;
     }
 
@@ -561,7 +575,7 @@ final class SetupModeJob
             RemoteSettingsSave::stopSetupProfile($state['restore_id']);
             throw new \RuntimeException('Could not save targeted setup progress.');
         }
-        $this->schedule();
+        $this->schedule($state);
         return $state;
     }
 
@@ -569,7 +583,7 @@ final class SetupModeJob
     {
         $id = (string) $state['restore_id'];
         $userId = (int) $state['user_id'];
-        $this->schedule();
+        SchedulerBridge::ensureSingleEvent(self::HOOK);
         RemoteSettingsSave::run($id, true);
         $job = RemoteSettingsSave::status($id, $userId);
         if (($job['status'] ?? '') === 'completed') {
@@ -595,6 +609,7 @@ final class SetupModeJob
         if (!$this->save($state)) {
             throw new \RuntimeException('Could not save targeted setup progress.');
         }
+        $this->schedule($state);
         return $state;
     }
 
@@ -623,7 +638,7 @@ final class SetupModeJob
             throw new \RuntimeException('Could not save targeted backup progress.');
         }
         if ($state['status'] === 'running') {
-            $this->schedule();
+            $this->schedule($state);
         }
         return $state;
     }
@@ -723,7 +738,7 @@ final class SetupModeJob
             return $this->fail($state, __('Could not save restore point upload progress.', 'xerotact-shield-x-security'));
         }
         if ($state['status'] === 'running') {
-            $this->schedule();
+            $this->schedule($state);
         }
         return $state;
     }
@@ -917,10 +932,29 @@ final class SetupModeJob
         return get_option(self::OPTION, []) === $state;
     }
 
-    private function schedule(): void
+    private function schedule(array &$state): void
     {
-        if (function_exists('wp_schedule_single_event') && (!function_exists('wp_next_scheduled') || !wp_next_scheduled(self::HOOK))) {
-            wp_schedule_single_event(time() + 10, self::HOOK);
+        $scheduled = SchedulerBridge::ensureSingleEvent(self::HOOK);
+        if ($scheduled && empty($state['schedule_resume'])) {
+            return;
+        }
+        $status = $state['schedule_resume'] ?? $state['status'];
+        if (!in_array($status, ['queued', 'running'], true)) {
+            return;
+        }
+        unset($state['schedule_resume']);
+        $state['status'] = $status;
+        if ($scheduled) {
+            $state['message'] = __('Setup is scheduled to continue.', 'xerotact-shield-x-security');
+        } elseif (function_exists('wp_doing_ajax') && wp_doing_ajax()) {
+            $state['message'] = __('WordPress could not schedule background setup. Keep this page open to continue.', 'xerotact-shield-x-security');
+        } else {
+            $state['schedule_resume'] = $status;
+            $state['status'] = 'paused';
+            $state['message'] = __('WordPress could not schedule setup. Select Resume to retry.', 'xerotact-shield-x-security');
+        }
+        if (!$this->save($state)) {
+            throw new \RuntimeException('Setup scheduling progress could not be saved.');
         }
     }
 

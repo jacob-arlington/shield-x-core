@@ -1218,6 +1218,32 @@ final class AddonRegistry
             return $this->sanitizeAddonIds($decoded['addons']);
         }
 
+        // Coordinate fallback repair with Updates and recheck after acquiring its lock.
+        $lockPath = dirname($manifestPath) . '/.shieldx-update.lock';
+        try {
+            $lock = is_link($lockPath) ? null : new \SplFileObject($lockPath, 'c+b');
+        } catch (\RuntimeException $error) {
+            $lock = null;
+        }
+        try {
+            $repair = $lock && $lock->flock(LOCK_EX | LOCK_NB);
+            if ($repair) {
+                clearstatcache();
+                $raw = is_readable($manifestPath) ? file_get_contents($manifestPath) : false;
+                $decoded = Json::decodeArray($raw, 65536);
+                if (is_array($decoded) && isset($decoded['addons']) && is_array($decoded['addons'])) {
+                    return $this->sanitizeAddonIds($decoded['addons']);
+                }
+            }
+            return $this->discoverCompanionIds($baseDir, $repair ? $manifestPath : '');
+        } finally {
+            unset($lock);
+        }
+    }
+
+    /** @return string[] */
+    private function discoverCompanionIds(string $baseDir, string $manifestPath): array
+    {
         $discovered = [];
         $items = scandir($baseDir);
         if (is_array($items)) {
@@ -1235,7 +1261,9 @@ final class AddonRegistry
         }
 
         $discovered = $this->sanitizeAddonIds($discovered);
-        $this->writeCompanionAddonManifest($manifestPath, $discovered);
+        if ($manifestPath !== '' && is_array($items)) {
+            $this->writeCompanionAddonManifest($manifestPath, $discovered);
+        }
 
         return $discovered;
     }
@@ -1275,10 +1303,26 @@ final class AddonRegistry
             return;
         }
 
-        // The registry is only a durable index of add-ons already present in
-        // the companion directory. A failed write is harmless: discovery above
-        // still makes the installed add-on available on this request.
-        @file_put_contents($path, $payload . "\n", LOCK_EX);
+        try {
+            $temporary = dirname($path) . '/.shieldx-registry-' . bin2hex(random_bytes(16));
+            $file = new \SplFileObject($temporary, 'xb');
+        } catch (\Exception $error) {
+            return;
+        }
+        $published = false;
+        try {
+            $payload .= "\n";
+            if ($file->fwrite($payload) === strlen($payload) && $file->fflush()) {
+                unset($file);
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename -- Readers require atomic replacement. WP_Filesystem::move() can delete the destination or copy in place.
+                $published = @rename($temporary, $path);
+            }
+        } finally {
+            unset($file);
+            if (!$published) {
+                wp_delete_file($temporary);
+            }
+        }
     }
 
     private function requireModuleFile(string $file, string $source, bool $includeDisabled): bool

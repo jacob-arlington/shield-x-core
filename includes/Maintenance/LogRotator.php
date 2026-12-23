@@ -12,6 +12,7 @@ use ShieldX\Security\AuditLogger;
 use ShieldX\Storage\DurableJobStore;
 use ShieldX\Storage\FileStorage;
 use ShieldX\Storage\ResumableJobStore;
+use ShieldX\Storage\ScanResultStore;
 use ShieldX\Support\WordPressPaths;
 
 final class LogRotator
@@ -65,7 +66,7 @@ final class LogRotator
         $this->durableJobs = $durableJobs ?: new DurableJobStore();
         $this->settings = $settings;
         $this->wpdb = $wpdb;
-        $this->wordpressRoot = $this->normalizeDirectory($wordpressRoot);
+        $this->wordpressRoot = $wordpressRoot === '' ? '' : $this->normalizeDirectory($wordpressRoot);
         $this->logger = $logger;
         $this->resumableJobs = $resumableJobs ?: new ResumableJobStore($storage);
     }
@@ -180,7 +181,7 @@ final class LogRotator
             ];
         }
 
-        $inventory = $this->fileInventoryFromFiles(isset($job['files']) && is_array($job['files']) ? $job['files'] : [], $excludedFileLogs);
+        $inventory = $this->fileInventoryFromFiles(isset($job['files']) && is_array($job['files']) ? $job['files'] : [], $excludedFileLogs, true);
         $totalFiles = (int) ($inventory['count'] ?? 0);
         $excludedFiles = (int) ($inventory['excluded_count'] ?? 0);
         $result = [
@@ -199,8 +200,11 @@ final class LogRotator
             'recent' => isset($inventory['recent']) && is_array($inventory['recent']) ? $inventory['recent'] : [],
         ];
 
-        if ($this->settings) {
-            $this->settings->recordLastFileScan($result);
+        if ($this->settings && !$this->settings->recordLastFileScan($result)) {
+            $this->writeLogScanJob($job);
+            $result['status'] = 'paused';
+
+            return $result;
         }
 
         $this->deleteLogScanJob((string) ($job['scan_id'] ?? ''));
@@ -276,7 +280,9 @@ final class LogRotator
                 if ($offset > 0) {
                     $iterator->seek($offset);
                 }
-            } catch (\Exception $error) {
+            } catch (\Throwable $error) {
+                $job['truncated'] = true;
+                $job['truncation_reason'] = 'directory_unavailable';
                 continue;
             }
 
@@ -493,17 +499,18 @@ final class LogRotator
         $scanTruncationReason = (string) ($fileScan['truncation_reason'] ?? '');
         $scanTruncationLimit = max(0, (int) ($fileScan['truncation_limit'] ?? 0));
 
-        if (empty($settings['enabled']) && !$manual) {
+        $invalid = !empty($settings['invalid_targets']);
+        if ($invalid || (empty($settings['enabled']) && !$manual)) {
             $remaining = $this->fileInventoryFromLastScan($excludedFileLogs);
             $result = [
-                'status' => 'skipped',
+                'status' => $invalid ? 'failed' : 'skipped',
                 'manual' => $manual,
                 'ran_at' => $started,
                 'retention_days' => (int) $settings['retention_days'],
                 'max_files' => (int) $settings['max_files'],
                 'targets' => $selected,
                 'excluded_file_logs' => $excludedFileLogs,
-                'target_results' => [],
+                'target_results' => $invalid ? ['settings' => ['status' => 'failed']] : [],
                 'deleted_files' => 0,
                 'deleted_bytes' => 0,
                 'trimmed_files' => 0,
@@ -515,7 +522,7 @@ final class LogRotator
                 'scan_truncated' => $scanTruncated,
                 'scan_truncation_reason' => $scanTruncationReason,
                 'scan_truncation_limit' => $scanTruncationLimit,
-                'message' => 'Log rotation is disabled.',
+                'message' => $invalid ? 'Invalid log rotation targets. Save your selection again.' : 'Log rotation is disabled.',
             ];
             $this->record($result);
 
@@ -528,6 +535,7 @@ final class LogRotator
         $failedFiles = 0;
         $deletedRows = 0;
         $hasWarnings = false;
+        $limitedTargets = [];
 
         foreach ($selected as $target) {
             if ($target === 'file_daily_logs') {
@@ -537,19 +545,22 @@ final class LogRotator
             }
 
             $targetResults[$target] = $result;
+            if (!empty($result['batch_limit_reached'])) {
+                $limitedTargets[] = $target;
+            }
             $deletedFiles += (int) ($result['deleted_files'] ?? 0);
             $deletedBytes += (int) ($result['deleted_bytes'] ?? 0);
             $failedFiles += (int) ($result['failed_files'] ?? 0);
             $deletedRows += (int) ($result['deleted_rows'] ?? 0);
 
-            if (in_array((string) ($result['status'] ?? ''), ['failed', 'completed_with_warnings'], true)) {
+            if (in_array((string) ($result['status'] ?? ''), ['failed', 'skipped', 'completed_with_warnings'], true)) {
                 $hasWarnings = true;
             }
         }
 
         $hasWarnings = $hasWarnings || $failedFiles > 0;
 
-        $remaining = $this->fileInventoryFromFiles($this->rotationLogFiles(), $excludedFileLogs);
+        $remaining = $targetResults['file_daily_logs']['remaining'] ?? $this->fileInventoryFromLastScan($excludedFileLogs);
         $result = [
             'status' => $hasWarnings ? 'completed_with_warnings' : 'completed',
             'manual' => $manual,
@@ -570,7 +581,9 @@ final class LogRotator
             'scan_truncated' => $scanTruncated,
             'scan_truncation_reason' => $scanTruncationReason,
             'scan_truncation_limit' => $scanTruncationLimit,
-            'message' => $hasWarnings ? 'Log rotation completed with warnings.' : 'Log rotation completed.',
+            'message' => $limitedTargets
+                ? 'Log rotation reached its batch limit. Remaining rows will be retried on the next rotation.'
+                : ($hasWarnings ? 'Log rotation completed with warnings.' : 'Log rotation completed.'),
         ];
         $this->record($result);
         $this->logRotationResult($result);
@@ -589,11 +602,13 @@ final class LogRotator
     {
         $this->storage->ensure();
         $settings = $this->settings ? $this->settings->all() : $this->defaultSettings();
+        if (!empty($settings['invalid_targets'])) {
+            return $this->individualRotationResult('failed', '', 0, 0, __('Review and save the log rotation policy before rotating a file.', 'xerotact-shield-x-security'));
+        }
         $excludedFileLogs = $this->excludedFileLogs($settings);
-        $requested = trim(str_replace('\\', '/', $name), "/ \t\n\r\0\x0B");
-        $requested = strtolower($requested);
+        $requested = str_replace('\\', '/', $name);
 
-        if ($requested === '' || strpos($requested, '..') !== false || preg_match('/^[A-Za-z]:/', $requested) === 1 || strpos($requested, '/') === 0) {
+        if ($requested === '' || in_array('..', explode('/', $requested), true) || preg_match('/^[A-Za-z]:/', $requested) === 1 || strpos($requested, '/') === 0) {
             return $this->individualRotationResult('failed', '', 0, 0, __('The selected log name is invalid.', 'xerotact-shield-x-security'));
         }
 
@@ -604,8 +619,8 @@ final class LogRotator
                 continue;
             }
 
-            $key = strtolower($this->fileLogKey($file));
-            if ($key === $requested || (strpos($requested, '/') === false && strtolower(basename($file)) === $requested)) {
+            $key = $this->fileLogKey($file);
+            if ($key === $requested) {
                 $matches[$file] = $file;
             }
         }
@@ -647,6 +662,9 @@ final class LogRotator
     {
         $this->storage->ensure();
         $settings = $this->settings ? $this->settings->all() : $this->defaultSettings();
+        if (!empty($settings['invalid_targets'])) {
+            return ['status' => 'failed', 'job_id' => '', 'message' => __('Invalid log rotation targets. Save your selection again.', 'xerotact-shield-x-security')];
+        }
         $jobId = $this->newLogRotationJobId();
         $selected = $this->selectedTargets($settings);
         $excludedFileLogs = $this->excludedFileLogs($settings);
@@ -670,6 +688,7 @@ final class LogRotator
             'db_index' => 0,
             'targets' => $selected,
             'excluded_file_logs' => $excludedFileLogs,
+            'legacy_exclusions' => $this->legacyExclusions(),
             'retention_days' => (int) ($settings['retention_days'] ?? 90),
             'max_files' => (int) ($settings['max_files'] ?? 90),
             'scan_entries' => 0,
@@ -714,11 +733,53 @@ final class LogRotator
             ];
         }
 
+        if (in_array($state['status'] ?? '', ['completed', 'failed', 'cancelled'], true)) {
+            return $this->progressiveLogRotationResult($state);
+        }
+        if (!$this->resumableJobs->lease('log_rotation', $jobId, '', 300)) {
+            return $this->progressiveLogRotationResult(array_merge($state, [
+                'status' => 'paused',
+                'paused_reason' => __('Rotation is busy or storage is unavailable. Retry this batch.', 'xerotact-shield-x-security'),
+            ]));
+        }
+        try {
+            // A prior request may have advanced the cursor before we acquired the lease.
+            $owned = $this->resumableJobs->read('log_rotation', $jobId);
+            return $owned ? $this->runOwnedRotationBatch($jobId, $owned) : $this->rotationWriteFailure($state);
+        } finally {
+            $this->resumableJobs->checkpoint('log_rotation', $jobId, ['lease_expires_at' => 0]);
+        }
+    }
+
+    private function rotationWriteFailure(array $state): array
+    {
+        $state['status'] = 'paused';
+        $state['paused_reason'] = __('Rotation progress could not be saved. Check storage before resuming.', 'xerotact-shield-x-security');
+        return $this->progressiveLogRotationResult($state);
+    }
+
+    private function runOwnedRotationBatch(string $jobId, array $state): array
+    {
         $status = (string) ($state['status'] ?? 'running');
         if ($status === 'completed') {
             return $this->progressiveLogRotationResult($state);
         }
-        if ($status === 'paused' || $status === 'failed' || $status === 'cancelled') {
+        if ($status === 'paused') {
+            if (!$this->resumableJobs->resume('log_rotation', $jobId)) {
+                return $this->progressiveLogRotationResult($state);
+            }
+            $state['status'] = 'running';
+            $state['paused_reason'] = '';
+            if (($state['phase'] ?? '') === 'files' && !$this->restoreRotationQueue($jobId, $state)) {
+                $message = __('The original queue cannot be recovered. Check storage or start a new rotation.', 'xerotact-shield-x-security');
+                $this->resumableJobs->pause('log_rotation', $jobId, $message);
+                $state['status'] = 'paused';
+                $state['paused_reason'] = $message;
+
+                return $this->progressiveLogRotationResult($state);
+            }
+        }
+        if ($status === 'failed' || $status === 'cancelled') {
             return $this->progressiveLogRotationResult($state);
         }
 
@@ -748,7 +809,10 @@ final class LogRotator
     {
         try {
             $scanId = (string) ($state['scan_id'] ?? '');
-            $scan = $this->scanFileLogsForRotation($scanId);
+            // Database-only rotation must not depend on what the filesystem scan can read.
+            $scan = in_array('file_daily_logs', (array) ($state['targets'] ?? []), true)
+                ? $this->scanFileLogsForRotation($scanId)
+                : ['status' => 'completed', 'items' => []];
             $scanStatus = (string) ($scan['status'] ?? 'failed');
             $state['scan_id'] = (string) ($scan['scan_id'] ?? $scanId);
             $state['scan_entries'] = max(0, (int) ($scan['scanned_entries'] ?? 0));
@@ -757,12 +821,26 @@ final class LogRotator
             $state['scan_truncation_limit'] = max(0, (int) ($scan['truncation_limit'] ?? 0));
 
             if ($scanStatus === 'running') {
-                $this->resumableJobs->checkpoint('log_rotation', $jobId, [
+                if (!$this->resumableJobs->checkpoint('log_rotation', $jobId, [
                     'scan_id' => $state['scan_id'],
                     'scan_entries' => $state['scan_entries'],
-                ]);
+                ])) {
+                    return $this->rotationWriteFailure($state);
+                }
 
                 return $this->progressiveLogRotationProgress($state, $scan);
+            }
+
+            if ($scanStatus === 'paused') {
+                $message = __('The log inventory could not be saved. Check database access and resume.', 'xerotact-shield-x-security');
+                if (!$this->resumableJobs->checkpoint('log_rotation', $jobId, ['scan_id' => $state['scan_id']])) {
+                    return $this->rotationWriteFailure($state);
+                }
+                $this->resumableJobs->pause('log_rotation', $jobId, $message);
+                $state['status'] = 'paused';
+                $state['paused_reason'] = $message;
+
+                return $this->progressiveLogRotationResult($state);
             }
 
             if ($scanStatus !== 'completed') {
@@ -803,8 +881,11 @@ final class LogRotator
             $state['items_total'] = max(0, (int) ($queue['items'] ?? 0));
             $state['bytes_total'] = max(0, (int) ($queue['bytes'] ?? 0));
             $state['status'] = 'running';
-            $this->resumableJobs->checkpoint('log_rotation', $jobId, [
+            if (!$this->resumableJobs->checkpoint('log_rotation', $jobId, [
                 'phase' => 'files',
+                'scan_id' => $state['scan_id'],
+                'queue_hash' => $queue['hash'],
+                'queue_size' => $queue['size'],
                 'queue_path' => $state['queue_path'],
                 'cursor' => 0,
                 'items_total' => $state['items_total'],
@@ -813,7 +894,9 @@ final class LogRotator
                 'scan_truncated' => false,
                 'scan_truncation_reason' => '',
                 'scan_truncation_limit' => 0,
-            ]);
+            ])) {
+                return $this->rotationWriteFailure($state);
+            }
 
             return $this->progressiveLogRotationResult((array) $this->resumableJobs->read('log_rotation', $jobId));
         } catch (\Throwable $error) {
@@ -851,10 +934,12 @@ final class LogRotator
             $next['db_index'] = 0;
         }
 
-        $this->resumableJobs->checkpoint('log_rotation', $jobId, $changes + [
+        if (!$this->resumableJobs->checkpoint('log_rotation', $jobId, $changes + [
             'phase' => (string) ($next['phase'] ?? 'files'),
             'db_index' => (int) ($next['db_index'] ?? 0),
-        ]);
+        ])) {
+            return $this->rotationWriteFailure($next);
+        }
 
         return $this->progressiveLogRotationResult((array) $this->resumableJobs->read('log_rotation', $jobId));
     }
@@ -868,7 +953,9 @@ final class LogRotator
         $targets = isset($state['db_targets']) && is_array($state['db_targets']) ? array_values(array_map('strval', $state['db_targets'])) : [];
         $index = max(0, (int) ($state['db_index'] ?? 0));
         if ($index >= count($targets)) {
-            $this->resumableJobs->complete('log_rotation', $jobId);
+            if (!$this->resumableJobs->complete('log_rotation', $jobId)) {
+                return $this->rotationWriteFailure($state);
+            }
             $completed = (array) $this->resumableJobs->read('log_rotation', $jobId);
             $result = $this->progressiveLogRotationResult($completed);
             $this->record($result);
@@ -880,9 +967,17 @@ final class LogRotator
 
         $target = (string) $targets[$index];
         $result = $this->rotateDatabaseTarget($target, (int) ($state['retention_days'] ?? 90), true, 1);
-        if ((string) ($result['status'] ?? '') === 'failed') {
+        if (($result['status'] ?? '') !== 'completed') {
             $message = __('Database log rotation failed. The job can be resumed after the database error is fixed.', 'xerotact-shield-x-security');
-            $this->resumableJobs->pause('log_rotation', $jobId, $message);
+            $state['deleted_rows'] = (int) ($state['deleted_rows'] ?? 0) + max(0, (int) ($result['deleted_rows'] ?? 0));
+            if (!$this->resumableJobs->checkpoint('log_rotation', $jobId, [
+                'deleted_rows' => $state['deleted_rows'],
+                'status' => 'paused',
+                'paused_reason' => $message,
+                'last_error' => $message,
+            ])) {
+                return $this->rotationWriteFailure($state);
+            }
             $state['status'] = 'paused';
             $state['paused_reason'] = $message;
             $state['last_error'] = $message;
@@ -893,10 +988,12 @@ final class LogRotator
         $deletedRows = (int) ($state['deleted_rows'] ?? 0) + max(0, (int) ($result['deleted_rows'] ?? 0));
         $remainingRows = isset($result['remaining']) && is_array($result['remaining']) ? max(0, (int) ($result['remaining']['count'] ?? 0)) : 0;
         $nextIndex = $remainingRows > 0 ? $index : $index + 1;
-        $this->resumableJobs->checkpoint('log_rotation', $jobId, [
+        if (!$this->resumableJobs->checkpoint('log_rotation', $jobId, [
             'db_index' => $nextIndex,
             'deleted_rows' => $deletedRows,
-        ]);
+        ])) {
+            return $this->rotationWriteFailure($state);
+        }
 
         return $this->progressiveLogRotationResult((array) $this->resumableJobs->read('log_rotation', $jobId));
     }
@@ -905,7 +1002,7 @@ final class LogRotator
      * @param array<int,mixed> $items
      * @return array<string,mixed>|null
      */
-    private function writeLogRotationQueue(string $jobId, array $items): ?array
+    private function writeLogRotationQueue(string $jobId, array $items, bool $rebuild = false): ?array
     {
         $directory = $this->logRotationJobDirectory();
         $path = $this->storage->newSensitiveFile($directory . '/' . strtolower($jobId) . '.jsonl');
@@ -916,27 +1013,32 @@ final class LogRotator
 
         $count = 0;
         $bytes = 0;
+        $hash = hash_init('sha256');
+        $length = 0;
         foreach ($items as $item) {
             $candidate = is_array($item) && isset($item['path']) && is_scalar($item['path']) ? (string) $item['path'] : '';
-            $file = $candidate !== '' ? $this->safeRotationLogFile($candidate) : '';
+            $file = $rebuild ? $candidate : ($candidate !== '' ? $this->safeRotationLogFile($candidate) : '');
             if ($file === '') {
                 continue;
             }
 
-            $line = wp_json_encode($file, JSON_UNESCAPED_SLASHES);
-            if (!is_string($line) || fwrite($handle, $line . "\n") === false) {
+            $line = wp_json_encode([$file, $item['identity'] ?? ''], JSON_UNESCAPED_SLASHES);
+            if (!is_string($line) || fwrite($handle, $line . "\n") !== strlen($line) + 1) {
                 fclose($handle);
                 $this->deleteLogRotationQueue($path);
 
                 return null;
             }
 
+            hash_update($hash, $line . "\n");
+            $length += strlen($line) + 1;
             $count++;
             $bytes += is_file($file) ? max(0, (int) filesize($file)) : 0;
         }
 
+        $flushed = fflush($handle);
         $closed = fclose($handle);
-        if (!$closed) {
+        if (!$flushed || !$closed) {
             $this->deleteLogRotationQueue($path);
 
             return null;
@@ -945,9 +1047,46 @@ final class LogRotator
 
         return [
             'path' => $path,
+            'hash' => hash_final($hash),
+            'size' => $length,
             'items' => $count,
             'bytes' => $bytes,
         ];
+    }
+
+    // Reconstruct only the exact original queue so the saved byte offset remains valid.
+    private function restoreRotationQueue(string $jobId, array &$state): bool
+    {
+        $path = (string) ($state['queue_path'] ?? '');
+        $hash = (string) ($state['queue_hash'] ?? '');
+        if (is_file($path) && $this->pathIsWithin($path, $this->logRotationJobDirectory())
+            && ($hash === '' || hash_file('sha256', $path) === $hash)) {
+            return true;
+        }
+        $scan = $this->settings ? $this->settings->lastFileScan() : [];
+        $hasFiles = in_array('file_daily_logs', (array) ($state['targets'] ?? []), true);
+        if ($hash === '' || ($hasFiles && ($scan['scan_id'] ?? '') !== ($state['scan_id'] ?? null))) {
+            return false;
+        }
+        $items = $hasFiles ? ($scan['items'] ?? []) : [];
+        try {
+            $queue = $this->writeLogRotationQueue($jobId, (array) $items, true);
+        } catch (\Throwable $error) {
+            return false;
+        }
+        if (!$queue || $queue['hash'] !== $hash
+            || !$this->resumableJobs->checkpoint('log_rotation', $jobId, ['queue_path' => $queue['path']])) {
+            if ($queue) {
+                $this->deleteLogRotationQueue($queue['path']);
+            }
+            return false;
+        }
+        if ($path !== $queue['path']) {
+            $this->deleteLogRotationQueue($path);
+        }
+        $state['queue_path'] = $queue['path'];
+
+        return true;
     }
 
     /**
@@ -968,16 +1107,31 @@ final class LogRotator
         }
 
         $cursor = max(0, (int) ($state['cursor'] ?? 0));
+        $length = (int) (fstat($handle)['size'] ?? -1);
+        $invalid = ['error' => __('The rotation queue is incomplete. Check storage and resume to rebuild it.', 'xerotact-shield-x-security')];
+        if ($cursor > $length || (isset($state['queue_size']) && $length !== (int) $state['queue_size'])
+            || ($cursor === 0 && isset($state['queue_hash']) && hash_file('sha256', $path) !== $state['queue_hash'])) {
+            fclose($handle);
+            return $invalid;
+        }
         if (fseek($handle, $cursor, SEEK_SET) !== 0) {
             fclose($handle);
 
             return ['error' => __('The log rotation queue cursor could not be restored. Resume the job to retry it.', 'xerotact-shield-x-security')];
         }
 
-        $excludedMap = $this->excludedFileLogMap(isset($state['excluded_file_logs']) && is_array($state['excluded_file_logs']) ? $state['excluded_file_logs'] : []);
+        $current = $this->settings ? $this->settings->all() : $this->defaultSettings();
+        if (!empty($current['invalid_targets'])) {
+            fclose($handle);
+            return ['error' => __('Review the current log exclusions before resuming.', 'xerotact-shield-x-security')];
+        }
+        $added = array_unique(array_merge($state['added_exclusions'] ?? [], $this->excludedFileLogs($current)));
+        $excludedMap = $this->excludedFileLogMap((array) ($state['excluded_file_logs'] ?? []), $state['legacy_exclusions'] ?? true)
+            + $this->excludedFileLogMap($added);
         $processed = 0;
         $deletedFiles = 0;
         $deletedBytes = 0;
+        $changedFiles = 0;
         $failedFiles = 0;
         $bytesCompleted = max(0, (int) ($state['bytes_completed'] ?? 0));
         $started = microtime(true);
@@ -986,6 +1140,10 @@ final class LogRotator
         while ($processed < self::LOG_ROTATION_BATCH_FILES && microtime(true) - $started < self::LOG_ROTATION_BATCH_SECONDS) {
             $line = fgets($handle);
             if ($line === false) {
+                if (!feof($handle)) {
+                    fclose($handle);
+                    return $invalid;
+                }
                 $done = true;
                 break;
             }
@@ -993,13 +1151,19 @@ final class LogRotator
             $nextCursor = ftell($handle);
             $cursor = is_int($nextCursor) ? $nextCursor : $cursor + strlen($line);
             $processed++;
-            $file = \ShieldX\Support\Json::decodeStringRaw($line, 8192);
-            if (!is_string($file) || $file === '') {
-                continue;
+            $entry = \ShieldX\Support\Json::decodeArrayRaw($line, 8192);
+            $file = $entry[0] ?? null;
+            if (!is_string($file) || $file === '' || substr($line, -1) !== "\n") {
+                fclose($handle);
+                return $invalid;
             }
 
             $file = $this->safeRotationLogFile($file);
             if ($file === '') {
+                continue;
+            }
+            if (empty($entry[1]) || !is_string($entry[1]) || $entry[1] !== $this->rotationIdentity($file, substr_count($entry[1], ':') === 5)) {
+                $changedFiles++;
                 continue;
             }
 
@@ -1019,18 +1183,23 @@ final class LogRotator
 
         if (!$done) {
             $position = ftell($handle);
-            $done = is_int($position) && $position >= (int) filesize($path);
+            $done = is_int($position) && $position === $length;
         }
         fclose($handle);
+        if ($done && ($cursor !== $length || (int) $state['items_completed'] + $processed !== (int) $state['items_total'])) {
+            return $invalid;
+        }
 
         return [
             'done' => $done,
             'changes' => [
                 'cursor' => $cursor,
+                'added_exclusions' => array_values($added),
                 'items_completed' => max(0, (int) ($state['items_completed'] ?? 0)) + $processed,
                 'bytes_completed' => $bytesCompleted,
                 'deleted_files' => max(0, (int) ($state['deleted_files'] ?? 0)) + $deletedFiles,
                 'deleted_bytes' => max(0, (int) ($state['deleted_bytes'] ?? 0)) + $deletedBytes,
+                'changed_files' => max(0, (int) ($state['changed_files'] ?? 0)) + $changedFiles,
                 'failed_files' => max(0, (int) ($state['failed_files'] ?? 0)) + $failedFiles,
             ],
         ];
@@ -1077,6 +1246,7 @@ final class LogRotator
             'deleted_bytes' => max(0, (int) ($state['deleted_bytes'] ?? 0)),
             'trimmed_files' => 0,
             'trimmed_bytes' => 0,
+            'changed_files' => max(0, (int) ($state['changed_files'] ?? 0)),
             'failed_files' => max(0, (int) ($state['failed_files'] ?? 0)),
             'deleted_rows' => max(0, (int) ($state['deleted_rows'] ?? 0)),
             'items_completed' => $itemsCompleted,
@@ -1094,7 +1264,20 @@ final class LogRotator
                 : (string) ($state['paused_reason'] ?? __('Log rotation is continuing in small batches.', 'xerotact-shield-x-security')),
         ];
 
+        $result['excluded_file_logs'] = array_values(array_unique(array_merge($result['excluded_file_logs'], $state['added_exclusions'] ?? [])));
         if ($status === 'completed') {
+            if ($result['failed_files'] > 0) {
+                $result['status'] = 'completed_with_warnings';
+                $result['message'] = __('Some eligible logs could not be deleted. Check filesystem permissions.', 'xerotact-shield-x-security');
+            }
+            if ($result['changed_files'] > 0) {
+                $result['status'] = 'completed_with_warnings';
+                $result['message'] = ($result['failed_files'] > 0 ? $result['message'] . ' ' : '')
+                    . __('Some logs changed during rotation and were skipped. Scan again to review them.', 'xerotact-shield-x-security');
+            }
+            if ($result['excluded_file_logs']) {
+                $result['message'] .= ' ' . __('Excluded logs were kept.', 'xerotact-shield-x-security');
+            }
             $excluded = $result['excluded_file_logs'];
             $remaining = $this->fileInventoryFromFiles($this->rotationLogFiles(), $excluded);
             $result['remaining_files'] = (int) ($remaining['count'] ?? 0);
@@ -1178,8 +1361,38 @@ final class LogRotator
     }
 
     /**
-     * @return array<string,mixed>
+     * @return \Generator<int,\SplFileInfo>
      */
+    private function cleanupEntries(string $directory, array &$cursor, int $depth = 0): \Generator
+    {
+        $entries = new \FilesystemIterator($directory, \FilesystemIterator::SKIP_DOTS);
+        $offset = max(0, (int) ($cursor[$depth]['offset'] ?? 0));
+        if ($offset > 0) {
+            $entries->seek($offset);
+        }
+        while ($entries->valid()) {
+            $item = $entries->current();
+            $path = $item->getPathname();
+            if (($cursor[$depth]['name'] ?? '') !== $item->getFilename()) {
+                $cursor = array_slice($cursor, 0, $depth);
+            }
+            $cursor[$depth] = ['offset' => $offset, 'name' => $item->getFilename()];
+            $entries->next();
+            if (!$item->isLink() && (!$item->isDir() || !$this->shouldSkipTemporaryCleanupDirectory($path))) {
+                if ($item->isDir()) {
+                    yield from $this->cleanupEntries($path, $cursor, $depth + 1);
+                }
+                yield $item;
+            }
+            // Deleted entries no longer occupy a slot when the directory is reopened.
+            if (file_exists($path) || is_link($path)) {
+                $offset++;
+            }
+        }
+        unset($cursor[$depth]);
+    }
+
+    /** @return array<string,mixed> */
     public function cleanupTemporaryFiles(bool $manual = true): array
     {
         $this->storage->ensure();
@@ -1216,36 +1429,21 @@ final class LogRotator
         $truncated = false;
         $deleted = [];
 
+        $previous = $this->settings ? $this->settings->lastTempCleanup() : [];
+        $cursor = ($previous['root'] ?? '') === $root && is_array($previous['cursor'] ?? null)
+            ? $previous['cursor'] : [];
         try {
-            $iterator = new \RecursiveIteratorIterator(
-                new \RecursiveCallbackFilterIterator(
-                    new \RecursiveDirectoryIterator($root, \FilesystemIterator::SKIP_DOTS),
-                    function (\SplFileInfo $current): bool {
-                        if ($current->isLink()) {
-                            return false;
-                        }
-
-                        if (!$current->isDir()) {
-                            return true;
-                        }
-
-                        return !$this->shouldSkipTemporaryCleanupDirectory($current->getPathname());
-                    }
-                ),
-                \RecursiveIteratorIterator::CHILD_FIRST
-            );
-
-            foreach ($iterator as $item) {
+            foreach ($this->cleanupEntries($root, $cursor) as $item) {
                 if (!$item instanceof \SplFileInfo) {
                     continue;
                 }
 
-                $scannedEntries++;
-                if ($scannedEntries > self::TEMP_CLEANUP_MAX_ENTRIES) {
+                if ($scannedEntries >= self::TEMP_CLEANUP_MAX_ENTRIES) {
                     $truncated = true;
                     break;
                 }
 
+                $scannedEntries++;
                 $path = $item->getPathname();
                 if ($item->isLink()) {
                     continue;
@@ -1276,13 +1474,15 @@ final class LogRotator
                     }
                 }
             }
-        } catch (\UnexpectedValueException $error) {
+        } catch (\RuntimeException $error) {
+            $cursor = [];
             $truncated = true;
         }
 
         $failed = $failedFiles + $failedDirectories;
         $result = [
-            'status' => $failed > 0 ? 'completed_with_warnings' : 'completed',
+            'status' => $truncated ? 'partial' : ($failed > 0 ? 'completed_with_warnings' : 'completed'),
+            'cursor' => $truncated ? $cursor : [],
             'manual' => $manual,
             'ran_at' => $started,
             'root' => $root,
@@ -1295,9 +1495,8 @@ final class LogRotator
             'truncated' => $truncated,
             'min_age_seconds' => self::TEMP_CLEANUP_MIN_AGE_SECONDS,
             'deleted' => $deleted,
-            'message' => $failed > 0
-                ? 'Temporary cleanup completed with warnings.'
-                : 'Temporary cleanup completed.',
+            'message' => $truncated ? 'Temporary cleanup is incomplete. Run it again to continue.'
+                : ($failed > 0 ? 'Temporary cleanup completed with warnings.' : 'Temporary cleanup completed.'),
         ];
         $this->recordTempCleanup($result);
         $this->logTempCleanupResult($result);
@@ -1335,36 +1534,16 @@ final class LogRotator
         $truncated = false;
         $items = [];
 
+        $previous = $this->settings ? $this->settings->lastTempCleanup() : [];
+        $cursor = ($previous['root'] ?? '') === $root && is_array($previous['cursor'] ?? null)
+            ? $previous['cursor'] : [];
         try {
-            $iterator = new \RecursiveIteratorIterator(
-                new \RecursiveCallbackFilterIterator(
-                    new \RecursiveDirectoryIterator($root, \FilesystemIterator::SKIP_DOTS),
-                    function (\SplFileInfo $current): bool {
-                        if ($current->isLink()) {
-                            return false;
-                        }
-
-                        if (!$current->isDir()) {
-                            return true;
-                        }
-
-                        return !$this->shouldSkipTemporaryCleanupDirectory($current->getPathname());
-                    }
-                ),
-                \RecursiveIteratorIterator::CHILD_FIRST
-            );
-
-            foreach ($iterator as $item) {
-                if (!$item instanceof \SplFileInfo) {
-                    continue;
-                }
-
-                $scannedEntries++;
-                if ($scannedEntries > self::TEMP_CLEANUP_MAX_ENTRIES) {
+            foreach ($this->cleanupEntries($root, $cursor) as $item) {
+                if ($scannedEntries >= self::TEMP_CLEANUP_MAX_ENTRIES) {
                     $truncated = true;
                     break;
                 }
-
+                ++$scannedEntries;
                 $path = $item->getPathname();
                 if ($item->isLink()) {
                     continue;
@@ -1418,7 +1597,22 @@ final class LogRotator
         $now = time();
         $cutoff = $now - ($retentionDays * 86400);
         $today = $this->siteDate($now);
-        $files = $this->rotationLogFiles();
+        // Refresh the inventory independently of admin previews. Resume large
+        // trees on the next retention pass instead of repeatedly scanning page one.
+        $last = $this->settings ? $this->settings->lastResult() : [];
+        $id = (string) ($last['target_results']['file_daily_logs']['discovery_id'] ?? '');
+        $job = ($id !== '' ? $this->readLogScanJob($id) : null) ?: $this->newLogScanJob();
+        $started = microtime(true);
+        do {
+            $job = $this->processLogScanJob($job);
+        } while ($job['queue'] && microtime(true) - $started < self::LOG_SCAN_BATCH_SECONDS);
+        if ($job['queue']) {
+            $this->writeLogScanJob($job);
+        } elseif ($id !== '') {
+            $this->deleteLogScanJob($id);
+        }
+        $incomplete = !empty($job['queue']) || !empty($job['truncated']);
+        $files = $this->rotationLogFiles($job['files']);
         $keepTodayLogs = true;
 
         foreach ($files as $file) {
@@ -1442,8 +1636,9 @@ final class LogRotator
             }
         }
 
-        $files = array_values(array_filter($this->rotationLogFiles(), function (string $file) use ($today, $excludedMap, $keepTodayLogs, $now): bool {
-            return !$this->fileIsProtectedFromRotation($file, $today, $excludedMap, $keepTodayLogs, $now);
+        $inventory = $files;
+        $files = array_values(array_filter($files, function (string $file) use ($today, $excludedMap, $keepTodayLogs, $now): bool {
+            return is_file($file) && !$this->fileIsProtectedFromRotation($file, $today, $excludedMap, $keepTodayLogs, $now);
         }));
         usort($files, static function (string $left, string $right): int {
             return ((int) (is_file($left) ? filemtime($left) : 0)) <=> ((int) (is_file($right) ? filemtime($right) : 0));
@@ -1477,7 +1672,9 @@ final class LogRotator
         $failedFiles = count($failedFilePaths);
 
         return [
-            'status' => $failedFiles > 0 ? 'completed_with_warnings' : 'completed',
+            'status' => $failedFiles > 0 || $incomplete ? 'completed_with_warnings' : 'completed',
+            'discovery_id' => $job['queue'] ? $job['scan_id'] : '',
+            'discovery_incomplete' => $incomplete,
             'type' => 'file',
             'deleted_files' => $deletedFiles,
             'deleted_bytes' => $deletedBytes,
@@ -1486,7 +1683,7 @@ final class LogRotator
             'failed_files' => $failedFiles,
             'deleted_rows' => 0,
             'excluded_files' => $excludedFileLogs,
-            'remaining' => $this->fileInventoryFromFiles($this->rotationLogFiles(), $excludedFileLogs),
+            'remaining' => $this->fileInventoryFromFiles($inventory, $excludedFileLogs),
         ];
     }
 
@@ -1526,22 +1723,33 @@ final class LogRotator
 
         $deletedRows = 0;
         $failed = false;
+        $limited = false;
         $sqls = $all ? $this->databaseDeleteAllSqls($definition) : $this->databaseDeleteSqls($definition);
         foreach ($sqls as $sql) {
             $cutoff = !$all && strpos($sql, '%s') !== false
                 ? gmdate('Y-m-d H:i:s', time() - ($this->databaseDeleteRetentionDays($sql, $retentionDays) * 86400))
                 : '';
-            $deleted = $this->chunkedDatabaseDelete($sql, $cutoff, $maxBatches);
-            if ($deleted < 0) {
+            [$deleted, $ok] = $this->chunkedDatabaseDelete($sql, $cutoff, $maxBatches);
+            $deletedRows += $deleted;
+            if (!$ok) {
                 $failed = true;
                 continue;
             }
 
-            $deletedRows += $deleted;
+            if (!$all && $deleted === $maxBatches * self::DATABASE_DELETE_BATCH_ROWS) {
+                // Only a full final batch needs an eligibility check. Newer rows can remain.
+                $probe = 'SELECT 1 FROM ' . substr($sql, strlen('DELETE FROM ')) . ' LIMIT 1';
+                $probe = $cutoff === '' ? $probe : $this->wpdb->prepare($probe, $cutoff);
+                $limited = $limited || !method_exists($this->wpdb, 'get_var') || $this->wpdb->get_var($probe) !== null;
+                $failed = $failed || !empty($this->wpdb->last_error);
+            }
         }
 
+        $remaining = $this->databaseTargetInventory($target);
+        $failed = $failed || !empty($remaining['error']);
         return [
-            'status' => $failed ? 'failed' : 'completed',
+            'status' => $failed ? 'failed' : ($limited ? 'completed_with_warnings' : 'completed'),
+            'batch_limit_reached' => $limited,
             'type' => 'database',
             'deleted_files' => 0,
             'deleted_bytes' => 0,
@@ -1549,7 +1757,7 @@ final class LogRotator
             'trimmed_bytes' => 0,
             'failed_files' => 0,
             'deleted_rows' => $deletedRows,
-            'remaining' => $this->databaseTargetInventory($target),
+            'remaining' => $remaining,
         ];
     }
 
@@ -1590,7 +1798,7 @@ final class LogRotator
      * @param array<int,mixed> $files
      * @return array<string,mixed>
      */
-    private function fileInventoryFromFiles(array $files, array $excludedFileLogs = []): array
+    private function fileInventoryFromFiles(array $files, array $excludedFileLogs = [], bool $forRotation = false): array
     {
         $excludedMap = $this->excludedFileLogMap($excludedFileLogs);
         $items = [];
@@ -1631,6 +1839,7 @@ final class LogRotator
                 'name' => $name,
                 'basename' => basename($file),
                 'path' => $file,
+                'identity' => $forRotation ? $this->rotationIdentity($file) : '',
                 'size' => max(0, $size),
                 'modified_at' => is_int($modified) ? gmdate('Y-m-d H:i:s', $modified) : '',
                 'excluded' => $excluded,
@@ -1662,7 +1871,7 @@ final class LogRotator
         }
 
         if (!empty($files)) {
-            return $this->fileInventoryFromFiles($files, $excludedFileLogs);
+            return $this->fileInventoryFromFiles(array_unique(array_merge($files, $this->logFiles(false))), $excludedFileLogs);
         }
 
         return $this->fileInventory($excludedFileLogs, false);
@@ -1671,7 +1880,7 @@ final class LogRotator
     /**
      * @return array<int,string>
      */
-    private function rotationLogFiles(): array
+    private function rotationLogFiles(?array $fresh = null): array
     {
         $scan = $this->settings ? $this->settings->lastFileScan() : [];
         $items = isset($scan['items']) && is_array($scan['items']) ? $scan['items'] : [];
@@ -1683,7 +1892,7 @@ final class LogRotator
             }
         }
 
-        $candidates = $files ? $files : $this->logFiles(true);
+        $candidates = array_merge($files, $fresh ?? $this->logFiles(!$files));
         $verified = [];
         foreach ($candidates as $candidate) {
             $file = is_scalar($candidate) ? $this->safeRotationLogFile((string) $candidate) : '';
@@ -1753,20 +1962,53 @@ final class LogRotator
 
     /**
      * @param array<int,string> $excludedFileLogs
+     * @param array<int,string>|bool|null $legacy Names matched without regard to case. Older jobs stored a switch for all names.
      * @return array<string,bool>
      */
-    private function excludedFileLogMap(array $excludedFileLogs): array
+    private function excludedFileLogMap(array $excludedFileLogs, $legacy = null): array
     {
         $map = [];
+        // Older policies stored only lowercase keys. Keep their protection while the name stays listed.
+        $legacy = $legacy ?? $this->legacyExclusions();
 
         foreach ($excludedFileLogs as $file) {
-            $key = strtolower($file);
+            $key = $file;
             if ($key !== '') {
                 $map[$key] = true;
+                if (is_array($legacy) ? in_array($key, $legacy, true) : ($legacy && (!$this->settings || $key === strtolower($key)))) {
+                    $map['legacy:' . strtolower($key)] = true;
+                }
             }
         }
 
         return $map;
+    }
+
+    /** @return array<int,string>|bool */
+    private function legacyExclusions()
+    {
+        return $this->settings ? LogRotationSettings::caseInsensitiveExclusions() : true;
+    }
+
+    private function rotationIdentity(string $file, bool $verifyContent = false): string
+    {
+        $observed = time();
+        clearstatcache(true, $file);
+        $stat = @stat($file);
+        if (!$stat) {
+            return '';
+        }
+        $identity = implode(':', [$stat['dev'], $stat['ino'], $stat['ctime'], $stat['mtime'], $stat['size']]);
+        // Only a recent inode can be rewritten in the same timestamp tick.
+        if (!$verifyContent && max($stat['ctime'], $stat['mtime']) < $observed) {
+            return $identity;
+        }
+        // Avoid unbounded reads while a large log is actively being written.
+        if ($stat['size'] > 8388608 || !is_file($file) || is_link($file)) {
+            return '';
+        }
+        $digest = @hash_file('sha256', $file);
+        return $digest === false ? '' : $identity . ':' . $digest;
     }
 
     /**
@@ -1774,8 +2016,10 @@ final class LogRotator
      */
     private function fileIsExcludedFromRotation(string $file, array $excludedMap): bool
     {
-        return isset($excludedMap[strtolower($this->fileLogKey($file))])
-            || isset($excludedMap[strtolower(basename($file))]);
+        $key = $this->fileLogKey($file);
+        return isset($excludedMap[$key])
+            || isset($excludedMap['legacy:' . strtolower($key)])
+            || isset($excludedMap['legacy:' . strtolower(basename($file))]);
     }
 
     /**
@@ -1805,7 +2049,10 @@ final class LogRotator
         $newest = '';
         foreach ($this->databaseInventorySqls($definition) as $sql) {
             $row = $this->wpdb->get_row($sql, defined('ARRAY_A') ? ARRAY_A : 'ARRAY_A');
-            $row = is_array($row) ? $row : [];
+            if (!is_array($row) || !empty($this->wpdb->last_error)
+                || !is_numeric($row['record_count'] ?? $row['RECORD_COUNT'] ?? null)) {
+                return ['count' => 0, 'oldest_at' => '', 'newest_at' => '', 'error' => true];
+            }
 
             $count += (int) ($row['record_count'] ?? $row['RECORD_COUNT'] ?? 0);
             $rowOldest = (string) ($row['oldest_at'] ?? $row['OLDEST_AT'] ?? '');
@@ -1862,9 +2109,9 @@ final class LogRotator
                 ],
             ],
             'db_scan_history' => [
-                'inventory_sql' => "SELECT COUNT(*) AS record_count, MIN(started_at) AS oldest_at, MAX(started_at) AS newest_at FROM {$prefix}shieldx_scans",
-                'delete_sql' => "DELETE FROM {$prefix}shieldx_scans WHERE started_at < %s",
-                'delete_all_sql' => "DELETE FROM {$prefix}shieldx_scans",
+                'inventory_sql' => "SELECT COUNT(*) AS record_count, MIN(started_at) AS oldest_at, MAX(started_at) AS newest_at FROM {$prefix}shieldx_scans WHERE status IN ('completed','failed','partial','cancelled')",
+                'delete_sql' => "DELETE FROM {$prefix}shieldx_scans WHERE started_at < %s AND status IN ('completed','failed','partial','cancelled')",
+                'delete_all_sql' => "DELETE FROM {$prefix}shieldx_scans WHERE status IN ('completed','failed','partial','cancelled')",
             ],
             'db_resolved_threats' => [
                 'inventory_sql' => "SELECT COUNT(*) AS record_count, MIN(COALESCE(resolved_at, last_detected, first_detected)) AS oldest_at, MAX(COALESCE(resolved_at, last_detected, first_detected)) AS newest_at FROM {$prefix}shieldx_threats WHERE status <> 'active'",
@@ -2295,37 +2542,11 @@ final class LogRotator
 
     private function isRuntimeLogFile(string $path): bool
     {
-        $name = strtolower(basename($path));
-        if ($this->isDocumentationFile($name)) {
-            return false;
-        }
-
-        if ($name === 'error_log' || $name === 'php_errorlog') {
-            return true;
-        }
-
-        if (preg_match('/\.(?:log(?:\.[A-Za-z0-9_-]+)?|jsonl|ndjson)$/i', $name)) {
-            return true;
-        }
-
-        return $this->pathHasLogDirectory($path) && preg_match('/\.(?:txt|json|csv)$/i', $name) === 1;
-    }
-
-    private function pathHasLogDirectory(string $path): bool
-    {
-        foreach (explode('/', $this->normalizeFile($path)) as $segment) {
-            $segment = strtolower($segment);
-            if ($segment === 'log' || $segment === 'logs' || $segment === 'debug' || $segment === 'debugs' || substr($segment, -4) === 'logs' || substr($segment, -5) === '-logs' || substr($segment, -5) === '_logs') {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private function isDocumentationFile(string $name): bool
-    {
-        return preg_match('/^(?:change(?:log)?|changelog|readme|license|licence|copying|credits)(?:[-_.].*)?\.(?:txt|md|html?)$/', $name) === 1;
+        $file = $this->normalizeFile($path);
+        $root = $this->wordpressRoot();
+        // A parent directory outside WordPress must not qualify an entire site as a log directory.
+        $relative = $root !== '' && strpos($file, $root . '/') === 0 ? substr($file, strlen($root) + 1) : basename($file);
+        return LogRotationSettings::matchesLogPath($relative);
     }
 
     /**
@@ -2456,7 +2677,7 @@ final class LogRotator
             'enabled' => true,
             'retention_days' => 90,
             'max_files' => 90,
-            'targets' => array_keys(self::targetCatalog()),
+            'targets' => $this->hasDatabase() ? array_keys(self::targetCatalog()) : ['file_daily_logs'],
             'excluded_file_logs' => [],
         ];
     }
@@ -2475,25 +2696,28 @@ final class LogRotator
         return $retentionDays;
     }
 
-    private function chunkedDatabaseDelete(string $sql, string $cutoff = '', int $maxBatches = self::DATABASE_DELETE_MAX_BATCHES): int
+    /** @return array{int,bool} Committed rows and whether every query succeeded. */
+    private function chunkedDatabaseDelete(string $sql, string $cutoff = '', int $maxBatches = self::DATABASE_DELETE_MAX_BATCHES): array
     {
         $batchSql = $this->databaseDeleteBatchSql($sql);
         if ($batchSql === '') {
-            return -1;
+            return [0, false];
         }
 
         $deletedRows = 0;
         for ($batch = 0; $batch < max(1, min(self::DATABASE_DELETE_MAX_BATCHES, $maxBatches)); $batch++) {
-            if ($cutoff !== '') {
-                $query = $this->wpdb->prepare($batchSql, $cutoff);
+            if (strpos($sql, 'shieldx_scans WHERE') !== false && is_dir($this->storage->baseDir() . '/scan-results')) {
+                [$deleted, $ok] = $this->retireScanHistory($sql, $cutoff);
+                if (!$ok) {
+                    return [$deletedRows + $deleted, false];
+                }
             } else {
-                $query = $batchSql;
-            }
-
-            // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Rotation SQL is plugin-owned, table names are fixed, and cutoff values are prepared above when present.
-            $deleted = $this->wpdb->query($query);
-            if ($deleted === false) {
-                return -1;
+                $query = $cutoff !== '' ? $this->wpdb->prepare($batchSql, $cutoff) : $batchSql;
+                // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Fixed rotation SQL with prepared cutoff values.
+                $deleted = $this->wpdb->query($query);
+                if ($deleted === false) {
+                    return [$deletedRows, false];
+                }
             }
 
             $deletedCount = max(0, (int) $deleted);
@@ -2504,7 +2728,81 @@ final class LogRotator
             }
         }
 
-        return $deletedRows;
+        return [$deletedRows, true];
+    }
+
+    /** @return array{int,bool} */
+    private function retireScanHistory(string $sql, string $cutoff): array
+    {
+        $directory = $this->storage->baseDir() . '/scan-results';
+        $path = $directory . '/retention.lock';
+        if (is_link($directory) || is_link($path)) {
+            return [0, false];
+        }
+        $lock = fopen($path, 'c+b');
+        if (!$lock) {
+            return [0, false];
+        }
+        try {
+            if (!flock($lock, LOCK_EX | LOCK_NB)) {
+                return [0, false];
+            }
+            // Persist IDs before the DELETE so a timeout between SQL and file cleanup is recoverable.
+            $key = 'shieldx_scan_retention_pending';
+            $pending = get_option($key, []);
+            $deadline = microtime(true) + self::LOG_ROTATION_BATCH_SECONDS;
+            if (!is_array($pending) || !$this->purgeRetiredResults($pending, $deadline)) {
+                return [0, false];
+            }
+            $select = 'SELECT scan_id FROM ' . substr($sql, strlen('DELETE FROM ')) . ' LIMIT ' . self::DATABASE_DELETE_BATCH_ROWS;
+            $ids = $this->wpdb->get_col($cutoff !== '' ? $this->wpdb->prepare($select, $cutoff) : $select);
+            if (!is_array($ids) || !empty($this->wpdb->last_error)) {
+                return [0, false];
+            }
+            if (!$ids) {
+                delete_option($key);
+                return [0, true];
+            }
+            $args = $cutoff !== '' ? array_merge([$cutoff], $ids) : $ids;
+            update_option($key, $ids, false);
+            if (get_option($key) !== $ids) {
+                return [0, false];
+            }
+            $deleted = $this->wpdb->query($this->wpdb->prepare($sql . ' AND scan_id IN (' . implode(',', array_fill(0, count($ids), '%s')) . ')', ...$args));
+            if ($deleted === false) {
+                return [0, false];
+            }
+            if (!$this->purgeRetiredResults($ids, $deadline)) {
+                return [(int) $deleted, false];
+            }
+            delete_option($key);
+            return [(int) $deleted, true];
+        } finally {
+            fclose($lock);
+        }
+    }
+
+    private function purgeRetiredResults(array $ids, float $deadline): bool
+    {
+        if (!$ids) {
+            return true;
+        }
+        $table = $this->wpdb->prefix . 'shieldx_scans';
+        $lookup = 'SELECT scan_id FROM %i WHERE scan_id IN (' . implode(',', array_fill(0, count($ids), '%s')) . ')';
+        $retained = $this->wpdb->get_col($this->wpdb->prepare($lookup, array_merge([$table], $ids)));
+        if (!is_array($retained) || !empty($this->wpdb->last_error)) {
+            return false;
+        }
+        $removeEmptyDirectory = function (string $path): bool {
+            return !is_link($path) && $this->removeCleanupDirectory($path);
+        };
+        foreach (array_diff($ids, $retained) as $id) {
+            if (is_string($id) && preg_match('/^[a-f0-9]{32}$/D', $id)
+                && !(new ScanResultStore($this->storage, $id))->purge($deadline, $removeEmptyDirectory)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private function databaseDeleteBatchSql(string $sql): string
@@ -2524,20 +2822,26 @@ final class LogRotator
     /**
      * @param array<string,mixed> $result
      */
-    private function record(array $result): void
+    private function record(array &$result): void
     {
-        if ($this->settings) {
-            $this->settings->recordLastResult($result);
+        if ($this->settings && !$this->settings->recordLastResult($result)) {
+            if (($result['status'] ?? '') === 'completed') {
+                $result['status'] = 'completed_with_warnings';
+            }
+            $result['message'] = trim(($result['message'] ?? '') . ' The rotation result could not be saved.');
         }
     }
 
     /**
      * @param array<string,mixed> $result
      */
-    private function recordTempCleanup(array $result): void
+    private function recordTempCleanup(array &$result): void
     {
-        if ($this->settings) {
-            $this->settings->recordLastTempCleanup($result);
+        if ($this->settings && !$this->settings->recordLastTempCleanup($result)) {
+            if (($result['status'] ?? '') === 'completed') {
+                $result['status'] = 'completed_with_warnings';
+            }
+            $result['message'] = trim(($result['message'] ?? '') . ' The temporary cleanup result could not be saved.');
         }
     }
 

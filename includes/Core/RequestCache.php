@@ -61,6 +61,43 @@ final class RequestCache
         return $instance;
     }
 
+    /** @param mixed $expected */
+    public static function confirmOptionWrite(string $name, $expected, bool $updated): bool
+    {
+        if (!$updated) {
+            self::refreshOption($name);
+        }
+        if (get_option($name) === $expected) {
+            return true;
+        }
+        self::forgetOption($name);
+        return false;
+    }
+
+    /** A failed delete can still populate WordPress's negative option cache. */
+    public static function deleteOptionConfirmed(string $name): bool
+    {
+        $missing = new \stdClass();
+        if (get_option($name, $missing) !== $missing) {
+            delete_option($name);
+        }
+        self::refreshOption($name);
+        return get_option($name, $missing) === $missing;
+    }
+
+    public static function refreshOption(string $name): void
+    {
+        if (function_exists('wp_cache_delete')) {
+            wp_cache_delete($name, 'options');
+            foreach (['alloptions', 'notoptions'] as $bucket) {
+                $values = function_exists('wp_cache_get') ? wp_cache_get($bucket, 'options') : false;
+                if (is_array($values) && array_key_exists($name, $values)) {
+                    wp_cache_delete($bucket, 'options');
+                }
+            }
+        }
+    }
+
     public static function forget(string $key): void
     {
         unset(self::$instances[$key]);

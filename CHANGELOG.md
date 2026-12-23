@@ -4,6 +4,76 @@ The WordPress.org-formatted `readme.txt` remains the release-notes source used
 by WordPress. This file provides the same concise history for source-package
 reviewers.
 
+## 2.7.12
+
+- Restore full databases on busy sites and without primary keys, behind a short maintenance page. Improve multisite, large table and interrupted job safety.
+- Keep Google Drive backups moving after a removed folder, a full Drive, an expired sign-in or an outage. Restore points stay incremental and missing earlier points upload first.
+- Improve scanner accuracy for files, databases and known vulnerabilities, and refuse repairs that cannot be made safely.
+- Improve firewall, login protection, rate limits, licensing, scheduled tasks, visitor history and log handling.
+
+## 2.7.11
+
+- Retry verified LiteSpeed checks while WP Toolkit rules take effect. Keep backup authentication consistent across HTTPS and scheduled cron requests.
+
+## 2.7.10
+
+- Verify LiteSpeed disconnect protection on both plugin update routes and preserve WP Toolkit restrictions when wp-admin uses separate rewrite rules.
+
+## 2.7.9
+
+- Help WordPress finish plugin updates and exit maintenance mode after a browser disconnect on supported LiteSpeed hosts.
+- Show vendor errors and let administrators continue to the next plugin without skipping its backup.
+
+## 2.7.8
+
+- Retry brief backup lock conflicts during bulk plugin updates.
+
+## 2.7.7
+
+- Preserve current settings when concurrent edits or incomplete forms would overwrite them.
+- Improve recurring task recovery and validation of notification schedules.
+
+## 2.7.6
+
+- Prevent false webshell alerts when SHIELD-X scans its own admin and scanner files.
+- Preserve existing settings when importing incomplete scan schedules or saving concurrent login security changes.
+- Improve scheduled task retries, notification handling and advisory coverage reporting.
+
+## 2.7.5
+
+- Improve scheduled advisory coverage and reduce false malware alerts in plugin files, database content and protected logs.
+- Verify plugin files against the installed release and clear stale upgrade backup findings.
+- Improve recurring task timing and preserve backup and notification settings.
+
+## 2.7.4
+
+- Reduce HTTP 429 errors for WooCommerce shoppers sharing an IP address by counting cart and checkout refreshes separately during traffic bursts.
+
+## 2.7.3
+
+- Reduce intermittent firewall blocks on WooCommerce and YayCurrency requests when the server pauses a PHP worker during inspection.
+- Preserve scan schedules, backup retention and notification preferences when imported settings are incomplete.
+- Improve setup previews and handling of incomplete virtual patch records.
+
+## 2.7.2
+
+- Prevent a duplicate page request and browser warning when Human Challenge uses its built-in JavaScript solver.
+- Preserve newer schedule settings when saving older forms and improve backup retries and retention checks.
+- Improve scan and firewall counts, notification handling, setup previews and log exclusions.
+
+## 2.7.1
+
+- Choose whether to block XML-RPC, allow only verified Jetpack and WordPress.com requests, or allow all. Existing settings are preserved.
+- Prevent the firewall from flagging verified Jetpack callbacks as enumeration probes while keeping other firewall checks active.
+
+## 2.7.0
+
+Improve Google Drive backup retries and upload verification. Keep scheduled report times accurate, make incomplete scans and failed database checks clearer, and fix spacing in the plugin update dialog.
+
+## 2.1.0
+
+Keep scheduled backups, restore points and scans in sync when settings change. Improve recovery after interrupted transfers, prevent duplicate notifications and preserve newer firewall and threat feed decisions when background jobs overlap.
+
 ## 2.0.257
 
 An expiry extension for an unchanged virtual patch preserves the site's active decision. Changes to a rule or a lapse in enforcement require fresh review.

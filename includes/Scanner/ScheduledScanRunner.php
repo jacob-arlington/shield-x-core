@@ -9,12 +9,14 @@ defined('ABSPATH') || exit;
 use ShieldX\Core\EmailTemplate;
 use ShieldX\Core\NotificationManager;
 use ShieldX\Core\NotificationMail;
+use ShieldX\Core\NotificationSettings;
 use ShieldX\Core\SchedulerBridge;
 use ShieldX\Security\AuditLogger;
 
 final class ScheduledScanRunner
 {
     public const HOOK = 'shieldx_scheduled_scan';
+    public const MANUAL_CONTINUATION = 'shieldx_continue_manual_scan';
     private const LOCK_OPTION_PREFIX = 'shieldx_scheduled_scan_lease_';
     private const LOCK_TTL = 1800;
     private const PROGRESS_OPTION_PREFIX = 'shieldx_scheduled_scan_progress_';
@@ -57,39 +59,88 @@ final class ScheduledScanRunner
         return $schedules;
     }
 
-    public static function ensureScheduled(ScheduledScanSettings $settings, bool $force = false): void
+    public static function ensureScheduled(ScheduledScanSettings $settings, bool $force = false): bool
     {
         if (!function_exists('wp_next_scheduled') || !function_exists('wp_schedule_event') || !function_exists('wp_clear_scheduled_hook')) {
-            return;
+            return false;
         }
 
-        if (!SchedulerBridge::active() && !get_option(\ShieldX\Core\Activator::CORE_SCAN_SCHEDULES)) {
-            wp_clear_scheduled_hook(self::HOOK, []);
-            foreach (ScheduledScanSettings::types() as $type) {
-                wp_clear_scheduled_hook(self::HOOK, [$type]);
-            }
-            return;
-        }
-
+        $inactive = !SchedulerBridge::active() && !get_option(\ShieldX\Core\Activator::CORE_SCAN_SCHEDULES);
         wp_clear_scheduled_hook(self::HOOK, []);
-
+        $ready = !wp_next_scheduled(self::HOOK, []);
         foreach (ScheduledScanSettings::types() as $type) {
             $args = [$type];
-
-            if (!$settings->enabled($type)) {
+            if ($inactive || !$settings->enabled($type)) {
                 wp_clear_scheduled_hook(self::HOOK, $args);
+                $ready = !wp_next_scheduled(self::HOOK, $args) && $ready;
                 continue;
             }
 
-            $currentSchedule = function_exists('wp_get_schedule') ? wp_get_schedule(self::HOOK, $args) : '';
-            if ($force || ($currentSchedule !== '' && $currentSchedule !== false && $currentSchedule !== $settings->recurrence($type))) {
-                wp_clear_scheduled_hook(self::HOOK, $args);
-            }
+            $ready = self::ensureRecurrence($type, $settings->recurrence($type), $force) && $ready;
+        }
+        return $ready;
+    }
 
-            if (!wp_next_scheduled(self::HOOK, $args)) {
-                wp_schedule_event(self::nextRunTimestamp($settings->recurrence($type)), $settings->recurrence($type), self::HOOK, $args);
+    /** A legacy one-off batch can share the type argument with a recurring timer. */
+    public static function recurringEvents(string $type): array
+    {
+        return SchedulerBridge::recurringEvents(self::HOOK, [$type]);
+    }
+
+    /** WordPress may still hold a due snapshot from before the fallback schedule changed. */
+    public static function skipRetiredScan($pre, $event)
+    {
+        $args = $event->args ?? [];
+        if ($pre !== null || ($event->hook ?? '') !== self::HOOK || !is_array($args) || count($args) !== 1
+            || !in_array($args[0] ?? null, ScheduledScanSettings::types(), true) || !wp_doing_cron()
+            || SchedulerBridge::active() || !get_option(\ShieldX\Core\Activator::CORE_SCAN_SCHEDULES)) {
+            return $pre;
+        }
+        $events = self::recurringEvents($args[0]);
+        if (!$events && !ScheduledScanSettings::fromWordPress()->enabled($args[0])) {
+            return true;
+        }
+        return $events && !isset($events[$event->timestamp]) ? true : $pre;
+    }
+
+    private static function ensureRecurrence(string $type, string $recurrence, bool $force): bool
+    {
+        $args = [$type];
+        $events = self::recurringEvents($type);
+        $interval = self::intervalForRecurrence($recurrence);
+        $keep = null;
+        foreach ($events as $timestamp => $event) {
+            if (!$force && $timestamp <= time() + $interval + 60 && $event->schedule === $recurrence && (int) ($event->interval ?? $interval) === $interval) {
+                $keep = $timestamp;
+                break;
             }
         }
+        if ($keep === null) {
+            $keep = self::nextRunTimestamp($recurrence);
+            while (isset($events[$keep]) || (function_exists('wp_get_scheduled_event')
+                && (int) (wp_get_scheduled_event(self::HOOK, $args, $keep)->timestamp ?? 0) === $keep)) {
+                ++$keep;
+            }
+            if (wp_schedule_event($keep, $recurrence, self::HOOK, $args) !== true) {
+                return false;
+            }
+            $replacement = function_exists('wp_get_scheduled_event')
+                ? wp_get_scheduled_event(self::HOOK, $args, $keep) : (self::recurringEvents($type)[$keep] ?? null);
+            if (!$replacement || (int) ($replacement->timestamp ?? $keep) !== $keep
+                || $replacement->schedule !== $recurrence || (int) ($replacement->interval ?? $interval) !== $interval) {
+                return false;
+            }
+        }
+
+        $ready = true;
+        // A single-slot cron backend can replace the old occurrence in the same write.
+        $remaining = self::recurringEvents($type);
+        foreach (array_intersect_key($events, $remaining) as $timestamp => $event) {
+            if ($timestamp !== $keep) {
+                $ready = function_exists('wp_unschedule_event') && wp_unschedule_event($timestamp, self::HOOK, $args) === true && $ready;
+            }
+        }
+        return $ready;
     }
 
     public static function nextRunTimestamp(string $recurrence, ?int $now = null): int
@@ -99,8 +150,12 @@ final class ScheduledScanRunner
         return $now + self::intervalForRecurrence($recurrence);
     }
 
-    public static function clearScheduled(): void
+    public static function clearScheduled(bool $shutdown = true): void
     {
+        if ($shutdown && function_exists('wp_unschedule_hook')) {
+            wp_unschedule_hook(self::MANUAL_CONTINUATION);
+            wp_unschedule_hook(self::HOOK);
+        }
         if (function_exists('wp_clear_scheduled_hook')) {
             wp_clear_scheduled_hook(self::HOOK, []);
             foreach (ScheduledScanSettings::types() as $type) {
@@ -108,7 +163,9 @@ final class ScheduledScanRunner
             }
         }
 
-        self::releaseLock();
+        if ($shutdown) {
+            self::releaseLock();
+        }
     }
 
     /**
@@ -161,7 +218,7 @@ final class ScheduledScanRunner
     /**
      * @return array<string,mixed>
      */
-    public function run(bool $force = false, string $type = ScheduledScanSettings::TYPE_FILE): array
+    public function run(bool $force = false, string $type = ScheduledScanSettings::TYPE_FILE, string $expectedScanId = ''): array
     {
         $type = ScheduledScanSettings::sanitizeType($type);
         $lockAcquired = false;
@@ -178,23 +235,51 @@ final class ScheduledScanRunner
             if (!$this->acquireLock($type)) {
                 $this->safeLog('warning', 'scan.schedule_skipped', ['reason' => 'lock_active', 'scan_type' => $type]);
 
-                $result = [
+                return [
                     'status' => 'skipped',
                     'reason' => 'lock_active',
                     'error' => 'Another scheduled scan is already running.',
                     'scan_type' => $type,
                 ];
-                $this->safeRecordRun($result, false, $type);
-
-                return $result;
             }
             $lockAcquired = true;
+            $state = $this->readProgressState($type);
+            $currentId = (string) ($state['scan_id'] ?? '');
+            if ($currentId !== '' && self::hasFinished($type, $currentId)) {
+                $this->deleteProgressState($type);
+                $currentId = '';
+            }
+            if ($expectedScanId !== '' && $currentId !== $expectedScanId) {
+                return ['status' => 'skipped', 'reason' => 'stale_continuation', 'scan_type' => $type];
+            }
 
-            $result = $this->runScanForType($type);
+            $result = $this->runScanForType($type, $currentId, $expectedScanId !== '');
             $result['scan_type'] = $type;
-            if ((string) ($result['status'] ?? '') === 'running') {
+            $busy = !empty($result['busy']);
+            if ($busy || (string) ($result['status'] ?? '') === 'running') {
+                $scanId = (string) ($result['scan_id'] ?? '');
+                $manual = $force || ($scanId === $currentId && !empty($state['forced']));
+                // Keep the retry marker until the next batch consumes this cursor. A lock
+                // collision can consume a WordPress event without advancing the job.
+                if (!$this->writeProgressState($type, $scanId, true, $manual)) {
+                    $result = $this->progressWriteFailure($scanId) + $result;
+                    if (!$busy) {
+                        $this->safeRecordRun($result, false, $type);
+                    }
+                    return $result;
+                }
+                if (!self::scheduleContinuation($type, $scanId, $manual)) {
+                    $result = SchedulerBridge::pausedContinuation($result);
+                    if (!$busy) {
+                        $this->safeRecordRun($result, false, $type);
+                    }
+                    $this->safeLog('warning', 'scan.schedule_continuation_failed', ['scan_type' => $type]);
+                    return $result;
+                }
+                if ($busy) {
+                    return ['reason' => 'lock_active'] + $result;
+                }
                 $this->safeRecordRun($result, false, $type);
-                $this->safeScheduleContinuation($type);
                 $this->safeLog('info', 'scan.scheduled_continuing', [
                     'scan_type' => $type,
                     'scan_id' => (string) ($result['scan_id'] ?? ''),
@@ -224,8 +309,8 @@ final class ScheduledScanRunner
                 $this->safeEnsureScheduled($type);
             }
 
-            $partial = ($result['status'] ?? '') === 'partial';
-            $this->safeLog($partial || (int) ($result['issues_found'] ?? 0) > 0 ? 'warning' : 'info', $partial ? 'scan.scheduled_failed' : 'scan.scheduled_completed', [
+            $failed = in_array($result['status'] ?? '', ['partial', 'failed'], true);
+            $this->safeLog($failed || (int) ($result['issues_found'] ?? 0) > 0 ? 'warning' : 'info', $failed ? 'scan.scheduled_failed' : 'scan.scheduled_completed', [
                 'scan_type' => $type,
                 'scan_id' => (string) ($result['scan_id'] ?? ''),
                 'status' => (string) ($result['status'] ?? ''),
@@ -277,11 +362,14 @@ final class ScheduledScanRunner
     /**
      * @param array<string,mixed> $result
      */
-    private function safeRecordRun(array $result, bool $notified, string $type): void
+    private function safeRecordRun(array &$result, bool $notified, string $type): void
     {
         try {
-            $this->settings->recordRun($result, $notified, $type);
+            if (!$this->settings->recordRun($result, $notified, $type)) {
+                throw new \RuntimeException('WordPress could not confirm the run history write.');
+            }
         } catch (\Throwable $error) {
+            $result['history_save_failed'] = true;
             $this->safeLog('warning', 'scan.record_run_failed', [
                 'scan_type' => $type,
                 'error' => $error->getMessage(),
@@ -298,15 +386,20 @@ final class ScheduledScanRunner
         }
     }
 
-    private function safeScheduleContinuation(string $type): void
+    public static function retryContinuation(): void
     {
-        try {
-            $this->scheduleContinuation($type);
-        } catch (\Throwable $error) {
-            $this->safeLog('warning', 'scan.schedule_continuation_failed', [
-                'scan_type' => $type,
-                'error' => $error->getMessage(),
-            ]);
+        foreach (ScheduledScanSettings::types() as $type) {
+            $state = get_option(self::PROGRESS_OPTION_PREFIX . $type, []);
+            if (empty($state['retry_continuation']) || empty($state['scan_id']) || self::isLocked($type)
+                || self::hasFinished($type, (string) $state['scan_id'])) {
+                continue;
+            }
+            if (!empty($state['forced'])) {
+                self::scheduleContinuation($type, (string) $state['scan_id'], true);
+            } elseif ((SchedulerBridge::active() || get_option(\ShieldX\Core\Activator::CORE_SCAN_SCHEDULES))
+                && ScheduledScanSettings::fromWordPress()->enabled($type)) {
+                self::scheduleContinuation($type, (string) $state['scan_id'], false);
+            }
         }
     }
 
@@ -337,10 +430,10 @@ final class ScheduledScanRunner
     /**
      * @return array<string,mixed>
      */
-    private function runScanForType(string $type): array
+    private function runScanForType(string $type, string $scanId, bool $continuation): array
     {
         if ($type === ScheduledScanSettings::TYPE_DATABASE) {
-            return $this->runProgressiveFileScan($type, ['database'], $this->settings->databaseDepth($type));
+            return $this->runProgressiveFileScan($type, ['database'], $scanId, $continuation, $this->settings->databaseDepth($type));
         }
 
         if ($type === ScheduledScanSettings::TYPE_VULNERABILITY) {
@@ -356,19 +449,23 @@ final class ScheduledScanRunner
             return $result;
         }
 
-        $scopes = $this->settings->scopes($type);
+        $scopes = $this->scanner->sanitizeFileScopes($this->settings->scopes($type));
+        if (!$scopes) {
+            return ['status' => 'failed', 'error' => 'No file scopes are available.'];
+        }
 
-        return $this->runProgressiveFileScan($type, $scopes);
+        return $this->runProgressiveFileScan($type, $scopes, $scanId, $continuation);
     }
 
     /**
      * @param array<int,string> $scopes
      * @return array<string,mixed>
      */
-    private function runProgressiveFileScan(string $type, array $scopes, string $databaseDepth = 'quick'): array
+    private function runProgressiveFileScan(string $type, array $scopes, string $scanId, bool $continuation, string $databaseDepth = 'quick'): array
     {
-        $state = $this->readProgressState($type);
-        $scanId = (string) ($state['scan_id'] ?? '');
+        $reserveId = function (string $id) use ($type): bool {
+            return $this->writeProgressState($type, $id);
+        };
         if ($scanId === '') {
             $job = $this->scanner->startProgressiveScan(
                 null,
@@ -376,15 +473,22 @@ final class ScheduledScanRunner
                 'shield-x-scan',
                 true,
                 'scan',
-                $databaseDepth
+                $databaseDepth,
+                $reserveId
             );
+            if (($job['reason'] ?? '') === 'history_start_failed') {
+                $this->deleteProgressState($type);
+                return $job;
+            }
             $scanId = (string) ($job['scan_id'] ?? '');
-            $this->writeProgressState($type, $scanId);
+            if ($scanId === '') {
+                return $this->progressWriteFailure($scanId);
+            }
         }
 
         $result = $this->runProgressiveBatches($scanId);
         $status = (string) ($result['status'] ?? 'failed');
-        if ($status === 'completed') {
+        if (in_array($status, ['completed', 'partial'], true)) {
             $this->deleteProgressState($type);
             $completed = isset($result['result']) && is_array($result['result']) ? $result['result'] : $result;
             $completed['scheduled_progressive'] = true;
@@ -394,7 +498,6 @@ final class ScheduledScanRunner
         }
 
         if ($status === 'running') {
-            $this->writeProgressState($type, $scanId);
             $result['scheduled_progressive'] = true;
             $result['reason'] = 'scheduled_scan_continuing';
 
@@ -402,7 +505,9 @@ final class ScheduledScanRunner
         }
 
         if ($status === 'paused') {
-            $this->writeProgressState($type, $scanId);
+            if (empty($result['busy']) && !$this->writeProgressState($type, $scanId)) {
+                return $this->progressWriteFailure($scanId);
+            }
             $result['scheduled_progressive'] = true;
             $result['reason'] = 'scheduled_scan_paused';
 
@@ -410,6 +515,10 @@ final class ScheduledScanRunner
         }
 
         $this->deleteProgressState($type);
+        // A timer for one job must never start another if its checkpoint is missing.
+        if ($continuation) {
+            return $result;
+        }
         if ($scanId !== '') {
             $job = $this->scanner->startProgressiveScan(
                 $this->settings->maxFiles($type),
@@ -417,12 +526,19 @@ final class ScheduledScanRunner
                 'shield-x-scan',
                 true,
                 'scan',
-                $databaseDepth
+                $databaseDepth,
+                $reserveId
             );
+            if (($job['reason'] ?? '') === 'history_start_failed') {
+                $this->deleteProgressState($type);
+                return $job;
+            }
             $scanId = (string) ($job['scan_id'] ?? '');
-            $this->writeProgressState($type, $scanId);
+            if ($scanId === '') {
+                return $this->progressWriteFailure($scanId);
+            }
             $retry = $this->runProgressiveBatches($scanId);
-            if ((string) ($retry['status'] ?? '') === 'completed') {
+            if (in_array($retry['status'] ?? '', ['completed', 'partial'], true)) {
                 $this->deleteProgressState($type);
                 $completed = isset($retry['result']) && is_array($retry['result']) ? $retry['result'] : $retry;
                 $completed['scheduled_progressive'] = true;
@@ -485,23 +601,61 @@ final class ScheduledScanRunner
         return is_array($state) ? $state : [];
     }
 
-    private function writeProgressState(string $type, string $scanId): void
+    private function progressWriteFailure(string $scanId): array
+    {
+        $message = __('WordPress could not save scan progress. Check database access and run the scan again.', 'xerotact-shield-x-security');
+        return [
+            'scan_id' => $scanId, 'status' => 'paused', 'reason' => 'progress_write_failed',
+            'error' => $message, 'paused_reason' => $message, 'message' => $message,
+        ];
+    }
+
+    private function writeProgressState(string $type, string $scanId, bool $retry = false, bool $forced = false): bool
     {
         if ($scanId === '' || !function_exists('update_option')) {
-            return;
+            return false;
         }
 
-        update_option($this->progressOptionName($type), [
+        $state = [
             'scan_id' => $scanId,
             'type' => $type,
+            'retry_continuation' => $retry,
+            'forced' => $forced,
             'updated_at' => self::formatTimestamp(time()),
-        ], false);
+        ];
+        update_option($this->progressOptionName($type), $state, false);
+        return $this->readProgressState($type) === $state;
+    }
+
+    private static function hasFinished(string $type, string $scanId): bool
+    {
+        $history = get_option('shieldx_scheduled_scan_last_run_' . $type, []);
+        return ($history['last_scan_id'] ?? '') === $scanId
+            && in_array($history['last_status'] ?? '', ['completed', 'partial', 'failed'], true);
     }
 
     private function deleteProgressState(string $type): void
     {
+        $scanId = (string) ($this->readProgressState($type)['scan_id'] ?? '');
         if (function_exists('delete_option')) {
             delete_option($this->progressOptionName($type));
+        }
+        if ($scanId !== '' && ($this->readProgressState($type)['scan_id'] ?? '') === $scanId) {
+            update_option($this->progressOptionName($type), [], false);
+            if (($this->readProgressState($type)['scan_id'] ?? '') === $scanId) {
+                $this->safeLog('warning', 'scan.progress_cleanup_failed', ['scan_type' => $type, 'scan_id' => $scanId]);
+            }
+        }
+        if ($scanId !== '' && function_exists('wp_clear_scheduled_hook')) {
+            wp_clear_scheduled_hook(self::HOOK, [$type, $scanId]);
+            wp_clear_scheduled_hook(self::MANUAL_CONTINUATION, [$type, $scanId]);
+        }
+        // Older one-offs shared the recurring arguments. Retire only the exact single event.
+        if (function_exists('wp_get_scheduled_event') && function_exists('wp_unschedule_event')) {
+            $legacy = wp_get_scheduled_event(self::HOOK, [$type]);
+            if ($legacy && empty($legacy->schedule)) {
+                wp_unschedule_event($legacy->timestamp, self::HOOK, [$type]);
+            }
         }
     }
 
@@ -510,13 +664,10 @@ final class ScheduledScanRunner
         return self::PROGRESS_OPTION_PREFIX . ScheduledScanSettings::sanitizeType($type);
     }
 
-    private function scheduleContinuation(string $type): void
+    private static function scheduleContinuation(string $type, string $scanId, bool $manual): bool
     {
-        if (!function_exists('wp_schedule_single_event')) {
-            return;
-        }
-
-        wp_schedule_single_event(time() + self::PROGRESS_CONTINUATION_DELAY, self::HOOK, [$type]);
+        $hook = $manual ? self::MANUAL_CONTINUATION : self::HOOK;
+        return $scanId !== '' && SchedulerBridge::ensureContinuation($hook, [$type, $scanId], self::PROGRESS_CONTINUATION_DELAY, true);
     }
 
     private function acquireLock(string $type): bool
@@ -526,10 +677,8 @@ final class ScheduledScanRunner
         $shieldxLockOption = self::lockOptionName($type);
         $value = (string) $now . ':' . $token;
 
-        // add_option() is backed by a unique option_name index, making this
-        // acquisition atomic across overlapping cron requests.
         if (function_exists('add_option') && function_exists('get_option')) {
-            if (add_option($shieldxLockOption, $value, '', 'no')) {
+            if ($this->insertLease($shieldxLockOption, $value)) {
                 $this->lockTokens[$type] = $token;
 
                 return true;
@@ -595,6 +744,21 @@ final class ScheduledScanRunner
         $started = (int) explode(':', $value, 2)[0];
 
         return $started <= 0 || $started + self::LOCK_TTL < $now;
+    }
+
+    private function insertLease(string $name, string $value): bool
+    {
+        global $wpdb;
+        if (isset($wpdb->options) && is_callable([$wpdb, 'query']) && is_callable([$wpdb, 'prepare'])) {
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Only the first owner may insert this lease.
+            $inserted = $wpdb->query($wpdb->prepare("INSERT IGNORE INTO %i (option_name, option_value, autoload) VALUES (%s, %s, 'no')", $wpdb->options, $name, $value));
+            if (function_exists('wp_cache_delete')) {
+                wp_cache_delete('notoptions', 'options');
+                wp_cache_delete($name, 'options');
+            }
+            return $inserted === 1;
+        }
+        return add_option($name, $value, '', 'no');
     }
 
     private function replaceExpiredOptionLock(string $shieldxLockOption, string $current, string $replacement): bool
@@ -679,15 +843,20 @@ final class ScheduledScanRunner
         $issuesFound = (int) ($result['issues_found'] ?? 0);
         $type = ScheduledScanSettings::sanitizeType((string) ($result['scan_type'] ?? ScheduledScanSettings::TYPE_FILE));
         $critical = $failed || self::hasCriticalScanIssues($result);
-        $shouldSend = $this->settings->emailReportsEnabled($type)
-            || ($issuesFound > 0 && $this->settings->alertOnIssues($type))
-            || ($failed && $this->settings->alertOnFailure($type));
+        $stored = NotificationSettings::stored(ScheduledScanSettings::OPTION_NAME);
+        if (!$stored) {
+            return false;
+        }
+        $settings = new ScheduledScanSettings($stored);
+        $shouldSend = $settings->emailReportsEnabled($type)
+            || ($issuesFound > 0 && $settings->alertOnIssues($type))
+            || ($failed && $settings->alertOnFailure($type));
 
         if (!$critical || !$shouldSend || !NotificationManager::allowsImmediateMail($critical)) {
             return false;
         }
 
-        $recipients = $this->notificationRecipients($type);
+        $recipients = $settings->deliveryRecipients($type);
         if (empty($recipients)) {
             return false;
         }
@@ -697,7 +866,8 @@ final class ScheduledScanRunner
         return NotificationMail::send(
             $recipients,
             $subject,
-            EmailTemplate::render($subject, $this->mailContent($result), 'SHIELD-X scheduled scan report')
+            EmailTemplate::render($subject, $this->mailContent($result), 'SHIELD-X scheduled scan report'),
+            $failed ? 'scan.scheduled_failed' : 'scan.scheduled_completed'
         );
     }
 
@@ -748,23 +918,6 @@ final class ScheduledScanRunner
         }
 
         return false;
-    }
-
-    /**
-     * @return array<int,string>
-     */
-    private function notificationRecipients(string $type): array
-    {
-        $recipients = $this->settings->recipients($type);
-
-        if (!empty($recipients)) {
-            return $recipients;
-        }
-
-        $adminEmail = function_exists('get_option') ? (string) get_option('admin_email', '') : '';
-        $adminEmail = function_exists('sanitize_email') ? sanitize_email($adminEmail) : $adminEmail;
-
-        return filter_var($adminEmail, FILTER_VALIDATE_EMAIL) ? [$adminEmail] : [];
     }
 
     /**

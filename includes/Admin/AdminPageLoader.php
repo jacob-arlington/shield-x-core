@@ -766,6 +766,16 @@ $this->page()->restoreCoreFile();
         $this->page()->downloadRestoreHandoff();
     }
 
+    public function manageScheduledTransfer(): void
+    {
+        $this->page()->manageScheduledTransfer();
+    }
+
+    public function cancelBlockedRestoreUpload(): void
+    {
+        $this->page()->cancelBlockedRestoreUpload();
+    }
+
     public function deleteRestorePoint(): void
     {
         $this->page()->deleteRestorePoint();

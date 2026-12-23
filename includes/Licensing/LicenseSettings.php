@@ -58,16 +58,44 @@ public const SERVER_URL = 'https://xerotact.com';
     /**
      * @param array<string,mixed> $settings
      */
-    public function save(array $settings): void
+    public function save(array $settings, bool $requireCurrent = false): bool
     {
-        $merged = array_merge($this->settings, $settings);
-        $this->settings = self::normalize($merged);
-
-        if (function_exists('update_option')) {
-            update_option(self::OPTION_NAME, $this->settings, false);
+        global $wpdb;
+        $next = self::normalize(array_merge($this->settings, $settings));
+        if (!function_exists('update_option')) {
+            return false;
         }
-
+        if ($requireCurrent && isset($wpdb->options) && function_exists('maybe_serialize')) {
+            // A validation response must never overwrite a newer activation or deactivation.
+            $raw = $wpdb->get_var($wpdb->prepare('SELECT option_value FROM %i WHERE option_name = %s', $wpdb->options, self::OPTION_NAME)); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Compare the latest serialized option bytes. A cached value may predate a license change.
+            $stored = maybe_unserialize($raw);
+            if (!is_string($raw) || !is_array($stored) || self::normalize($stored) !== $this->settings) {
+                RequestCache::forgetOption(self::OPTION_NAME);
+                return false;
+            }
+            if ($stored !== $next) {
+                $updated = $wpdb->query($wpdb->prepare( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- The conditional write prevents a stale validation response from overwriting a newer license change.
+                    'UPDATE %i SET option_value = %s WHERE option_name = %s AND BINARY option_value = %s',
+                    $wpdb->options, maybe_serialize($next), self::OPTION_NAME, $raw
+                ));
+                wp_cache_delete(self::OPTION_NAME, 'options');
+                wp_cache_delete('alloptions', 'options');
+                RequestCache::forgetOption(self::OPTION_NAME);
+                if ($updated !== 1) {
+                    return false;
+                }
+                do_action('updated_option', self::OPTION_NAME, $stored, $next); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Notify WordPress updated_option listeners after the conditional option write succeeds.
+            }
+        } else {
+            update_option(self::OPTION_NAME, $next, false);
+            if (get_option(self::OPTION_NAME) !== $next) {
+                RequestCache::forgetOption(self::OPTION_NAME);
+                return false;
+            }
+        }
+        $this->settings = $next;
         RequestCache::rememberOption(self::class, self::OPTION_NAME, $this);
+        return true;
     }
 
     public function licenseKey(): string
@@ -329,11 +357,20 @@ public const SERVER_URL = 'https://xerotact.com';
         return preg_match('/^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}:\d{2})?/', $date) === 1 ? substr($date, 0, 25) : '';
     }
 
-    private static function sanitizeMessage(string $message): string
+    public static function sanitizeMessage(string $message): string
     {
         $message = self::sanitizeText($message);
+        if (strlen($message) <= 220) {
+            return $message;
+        }
 
-        return substr($message, 0, 220);
+        $cut = substr($message, 0, 220);
+        if (preg_match('//u', $message) === 1) {
+            // Drop a character that the byte limit cut in half.
+            $cut = preg_replace('/(?:[\xC2-\xDF]|[\xE0-\xEF][\x80-\xBF]?|[\xF0-\xF4][\x80-\xBF]{0,2})$/D', '', $cut) ?? $cut;
+        }
+
+        return $cut;
     }
 
     private static function sanitizeText(string $text): string

@@ -42,22 +42,35 @@ final class DatabaseTableReporter
         }
 
         $prefix = (string) $this->wpdb->prefix;
-        $rows = $this->informationSchemaRows($prefix, max(1, min(300, $limit)));
+        $limit = max(1, min(300, $limit));
+        $totals = [];
+        $rows = $this->informationSchemaRows($prefix, $limit, $totals);
+
+        if ($rows === null || !empty($this->wpdb->last_error)) {
+            return [
+                'available' => false,
+                'database' => $this->databaseName(),
+                'prefix' => $prefix,
+                'tables' => [],
+                'totals' => self::emptyTotals(),
+                'error' => __('Database table sizes could not be read.', 'xerotact-shield-x-security'),
+            ];
+        }
 
         return [
             'available' => true,
             'database' => $this->databaseName(),
             'prefix' => $prefix,
             'tables' => $rows,
-            'totals' => $this->totals($rows),
+            'totals' => $totals ?: $this->totals($rows),
             'error' => '',
         ];
     }
 
     /**
-     * @return array<int,array<string,mixed>>
+     * @return array<int,array<string,mixed>>|null
      */
-    private function informationSchemaRows(string $prefix, int $limit): array
+    private function informationSchemaRows(string $prefix, int $limit, array &$totals): ?array
     {
         if (!method_exists($this->wpdb, 'prepare') || !method_exists($this->wpdb, 'get_results')) {
             return [];
@@ -77,22 +90,50 @@ final class DatabaseTableReporter
                 : str_replace(['%', '_'], ['\\%', '\\_'], $prefix);
             $args = [$like . '%'];
         }
-        $args[] = $limit;
         // phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- The predicate is fixed SQL with placeholders and each table name is prepared below.
         $sql = $this->wpdb->prepare(
             "SELECT table_name, engine, table_rows, data_length, index_length, data_free, update_time
              FROM information_schema.TABLES
              WHERE table_schema = DATABASE() AND {$where}
-             ORDER BY (COALESCE(data_length, 0) + COALESCE(index_length, 0)) DESC, table_name ASC
-             LIMIT %d",
-            ...$args
+             ORDER BY (COALESCE(data_length, 0) + COALESCE(index_length, 0)) DESC, table_name ASC LIMIT %d",
+            ...array_merge($args, [$limit + 1])
         );
         // phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
         $format = defined('ARRAY_A') ? ARRAY_A : 'ARRAY_A';
-        // phpcs:ignore PluginCheck.Security.DirectDB.UnescapedDBParameter -- wpdb prepared the table-name values and row limit above.
+        // phpcs:ignore PluginCheck.Security.DirectDB.UnescapedDBParameter -- wpdb prepared the table-name values above.
         $rows = $this->wpdb->get_results($sql, $format);
 
-        return $this->normalizeRows(is_array($rows) ? $rows : [], $prefix);
+        if (!is_array($rows) || !empty($this->wpdb->last_error)) {
+            return null;
+        }
+        if (count($rows) > $limit) {
+            // Aggregate on the server only when there are more tables than display slots.
+            $marker = $prefix . 'shieldx_';
+            // phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Reuse the fixed, parameterized site predicate above.
+            $summary = $this->wpdb->prepare( // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- The unpacked array binds four marker arguments followed by one value per site predicate placeholder.
+                "SELECT COUNT(*) AS tables_count, SUM(table_rows) AS row_count,
+                        SUM(data_length) AS data_bytes, SUM(index_length) AS index_bytes, SUM(data_free) AS free_bytes,
+                        SUM(LEFT(table_name, %d) = %s) AS shieldx_tables,
+                        SUM(IF(LEFT(table_name, %d) = %s, COALESCE(data_length, 0) + COALESCE(index_length, 0), 0)) AS shieldx_total_bytes
+                 FROM information_schema.TABLES WHERE table_schema = DATABASE() AND {$where}",
+                ...array_merge([strlen($marker), $marker, strlen($marker), $marker], $args)
+            );
+            // phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+            // phpcs:ignore PluginCheck.Security.DirectDB.UnescapedDBParameter -- All values are bound by wpdb above.
+            $aggregate = $this->wpdb->get_row($summary, $format);
+            if (!is_array($aggregate) || !isset($aggregate['tables_count'])) {
+                return null;
+            }
+            $totals = self::emptyTotals();
+            foreach (array_keys($totals) as $key) {
+                $totals[$key] = max(0, (int) ($aggregate[$key] ?? 0));
+            }
+            $totals['tables'] = (int) $aggregate['tables_count'];
+            $totals['rows'] = (int) ($aggregate['row_count'] ?? 0);
+            $totals['total_bytes'] = $totals['data_bytes'] + $totals['index_bytes'];
+        }
+
+        return $this->normalizeRows(array_slice($rows, 0, $limit), $prefix);
     }
 
     /**

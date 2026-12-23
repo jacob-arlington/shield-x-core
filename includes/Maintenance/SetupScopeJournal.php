@@ -675,11 +675,11 @@ final class SetupScopeJournal
     private function writeDurableFile(string $dir, string $tmp, string $stored): void
     {
         PrivateStoragePath::assertOutsideServedRoot($dir);
-        if (DIRECTORY_SEPARATOR !== '/' || !function_exists('fsync') || !($handle = @fopen($tmp, 'x+b'))) {
+        if (DIRECTORY_SEPARATOR !== '/' || !BackupSync::available() || !($handle = @fopen($tmp, 'x+b'))) {
             throw new \RuntimeException('Durable setup journal storage is unavailable.');
         }
         try {
-            if (!@chmod($tmp, 0600) || fwrite($handle, $stored) !== strlen($stored) || !fflush($handle) || !fsync($handle)) {
+            if (!@chmod($tmp, 0600) || fwrite($handle, $stored) !== strlen($stored) || !fflush($handle) || !BackupSync::sync($handle)) {
                 throw new \RuntimeException('The setup journal could not be synchronized.');
             }
         } catch (\Throwable $error) {
@@ -699,7 +699,7 @@ final class SetupScopeJournal
                 throw new \RuntimeException('The setup journal directory cannot be synchronized.');
             }
             try {
-                if (!fsync($parent)) {
+                if (!BackupSync::sync($parent)) {
                     throw new \RuntimeException('The setup journal directory cannot be synchronized.');
                 }
             } finally {
@@ -713,13 +713,21 @@ final class SetupScopeJournal
         return is_string($name) && preg_match('/^[a-z][a-z0-9_.-]{0,63}$/', $name) === 1;
     }
 
-    private function directory(string $restoreId): string
+    public function assertSealedDownload(string $restoreId): void
+    {
+        $dir = $this->directory($restoreId, true);
+        if ($this->required($dir, $restoreId)['status'] !== 'sealed') {
+            throw new \RuntimeException('The downloaded setup receipt is not sealed.');
+        }
+    }
+
+    private function directory(string $restoreId, bool $download = false): string
     {
         if (preg_match('/^restore-[0-9]{8}-[0-9]{6}-[a-f0-9]{32}$/', $restoreId) !== 1) {
             throw new \InvalidArgumentException('Invalid restore point.');
         }
         $root = $this->storage->baseDir() . '/restore-points';
-        $dir = $root . '/' . $restoreId;
+        $dir = $root . '/' . ($download ? '.scope-download-' : '') . $restoreId;
         if (is_link($root) || is_link($dir) || !is_dir($dir)) {
             throw new \RuntimeException('The restore point directory is unavailable.');
         }

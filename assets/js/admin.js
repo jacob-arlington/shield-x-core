@@ -2432,14 +2432,14 @@
 
   initProfilers(root);
 
-  function uniqueTokenLines(value) {
+  function uniqueTokenLines(value, exact) {
     var seen = {};
     var lines = String(value || '').split(/\r?\n/);
     var tokens = [];
 
     lines.forEach(function (line) {
-      var token = line.trim();
-      var key = token.toLowerCase();
+      var token = exact ? line : line.trim();
+      var key = exact ? token : token.toLowerCase();
 
       if (token && !seen[key]) {
         seen[key] = true;
@@ -2450,7 +2450,7 @@
     return tokens;
   }
 
-  function normalizeSuggestions(raw) {
+  function normalizeSuggestions(raw, exact) {
     if (!Array.isArray(raw)) {
       return [];
     }
@@ -2467,7 +2467,7 @@
       item = item || {};
 
       return {
-        value: String(item.value || '').trim(),
+        value: exact ? String(item.value || '') : String(item.value || '').trim(),
         label: String(item.label || item.value || '').trim(),
         meta: String(item.meta || '').trim()
       };
@@ -2476,17 +2476,18 @@
     });
   }
 
-  function parseSuggestions(textarea) {
+  function parseSuggestions(textarea, exact) {
     try {
-      return normalizeSuggestions(JSON.parse(textarea.getAttribute('data-shieldx-suggestions') || '[]'));
+      return normalizeSuggestions(JSON.parse(textarea.getAttribute('data-shieldx-suggestions') || '[]'), exact);
     } catch (error) {
       return [];
     }
   }
 
   function initTokenField(textarea) {
-    var suggestions = parseSuggestions(textarea);
-    var tokens = uniqueTokenLines(textarea.value);
+    var exact = textarea.name === 'log_excluded_file_logs';
+    var suggestions = parseSuggestions(textarea, exact);
+    var tokens = uniqueTokenLines(textarea.value, exact);
     var labelMap = {};
     var allowCustom = textarea.getAttribute('data-shieldx-allow-custom') !== '0';
     var suggestionLimit = parseInt(textarea.getAttribute('data-shieldx-suggestion-limit') || '12', 10);
@@ -2512,7 +2513,7 @@
     textarea.dataset.shieldxTokenReady = 'true';
 
     suggestions.forEach(function (suggestion) {
-      labelMap[suggestion.value.toLowerCase()] = suggestion;
+      labelMap[exact ? suggestion.value : suggestion.value.toLowerCase()] = suggestion;
     });
 
     control.className = 'shieldx-token-control';
@@ -2560,21 +2561,21 @@
     }
 
     function displayLabel(value) {
-      var suggestion = labelMap[value.toLowerCase()];
+      var suggestion = labelMap[exact ? value : value.toLowerCase()];
 
       return suggestion ? suggestion.label : value;
     }
 
     function hasToken(value) {
-      var key = value.toLowerCase();
+      var key = exact ? value : value.toLowerCase();
 
       return tokens.some(function (token) {
-        return token.toLowerCase() === key;
+        return (exact ? token : token.toLowerCase()) === key;
       });
     }
 
     function addToken(value) {
-      value = String(value || '').trim();
+      value = exact ? String(value || '') : String(value || '').trim();
 
       if (!value || hasToken(value)) {
         input.value = '';
@@ -2584,14 +2585,15 @@
 
       tokens.push(value);
       input.value = '';
+      input.setCustomValidity('');
       render();
     }
 
     function removeToken(value) {
-      var key = value.toLowerCase();
+      var key = exact ? value : value.toLowerCase();
 
       tokens = tokens.filter(function (token) {
-        return token.toLowerCase() !== key;
+        return (exact ? token : token.toLowerCase()) !== key;
       });
 
       render();
@@ -2772,6 +2774,7 @@
 
     input.addEventListener('focus', openMenu);
     input.addEventListener('input', function () {
+      input.setCustomValidity('');
       activeIndex = -1;
       openMenu();
     });
@@ -2838,7 +2841,7 @@
       }
 
       event.preventDefault();
-      uniqueTokenLines(text).forEach(addToken);
+      uniqueTokenLines(text, exact).forEach(addToken);
     });
 
     toggle.addEventListener('click', function () {
@@ -2857,8 +2860,37 @@
       }
     });
 
+    // Text still in the search box is on screen when the form is saved. Add it, or stop and say why not.
+    function commitPending(event) {
+      var pending = exact ? input.value : input.value.trim();
+      var key = pending.toLowerCase();
+      var matches;
+
+      if (pending.trim() !== '' && !hasToken(pending)) {
+        matches = suggestions.filter(function (suggestion) {
+          return exact
+            ? suggestion.value === pending || suggestion.label === pending.trim()
+            : suggestion.value.toLowerCase() === key || suggestion.label.toLowerCase() === key;
+        });
+
+        if (!allowCustom && matches.length !== 1) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          input.setCustomValidity(sprintf(__('"%s" is not in the list. Choose an item from the list or clear this field, then save again.'), pending.trim()));
+          input.reportValidity();
+          return;
+        }
+
+        addToken(allowCustom ? pending : matches[0].value);
+      } else if (pending !== '') {
+        addToken(pending.trim() === '' ? '' : pending);
+      }
+
+      syncTextarea();
+    }
+
     if (textarea.form) {
-      textarea.form.addEventListener('submit', syncTextarea);
+      textarea.form.addEventListener('submit', commitPending, true);
     }
 
     render();
@@ -2872,6 +2904,17 @@
 
   initTokenFields(root);
 
+  // Send a long checkbox list as one field, so the server's form field limit cannot cut it.
+  root.addEventListener('formdata', function (event) {
+    var name = event.target.getAttribute('data-shieldx-compact-selection');
+    var values = name ? event.formData.getAll(name + '[]') : [];
+
+    if (values.length) {
+      event.formData.delete(name + '[]');
+      event.formData.set(name + '_json', JSON.stringify(values));
+    }
+  });
+
   var scanModal = root.querySelector('[data-shieldx-scan-modal]');
   var activeScanForm = null;
   var activeScanNextUrl = '';
@@ -2879,6 +2922,12 @@
   var activeScanPolls = 0;
   var activeScanToken = 0;
   var activeScanPollDelay = 750;
+  var activeScanFailures = 0;
+  var activeScanSeen = '';
+  // A lost answer can leave the server working on that step, and archiving can
+  // take longer than any wait here. The server's lock on the job prevents two
+  // steps at once. It answers "running" meanwhile, which is polled as usual.
+  var scanRetryDelays = [20000, 30000, 60000];
   // Progress polling is continuation control only. A large authenticated
   // operation may legitimately require more requests than any fixed count;
   // the server-side lease and job state decide when it is complete.
@@ -3284,15 +3333,28 @@
     }
   }
 
+  function connectionError(message) {
+    var error = new Error(message);
+    error.shieldxConnection = true;
+    return error;
+  }
+
+  // Errors marked shieldxConnection did not come from SHIELD-X: no answer, or a page from a proxy or the server.
   function fetchJson(url, options) {
-    return fetch(url, options).then(function (response) {
+    return fetch(url, options).catch(function (error) {
+      throw connectionError(error && error.message ? error.message : scanModalText('data-request-error', __('Scan request failed.')));
+    }).then(function (response) {
       return response.text().then(function (text) {
         var payload = null;
 
         try {
           payload = JSON.parse(text);
         } catch (error) {
-          throw new Error(scanModalText('data-json-error', __('SHIELD-X expected a JSON scan response.')));
+          throw connectionError(scanModalText('data-json-error', __('SHIELD-X expected a JSON scan response.')));
+        }
+
+        if (!payload || typeof payload !== 'object' || (!response.ok && payload.ok === undefined && !payload.status)) {
+          throw connectionError(scanModalText('data-request-error', __('Scan request failed.')));
         }
 
         if (!response.ok && !payload.error) {
@@ -3317,6 +3379,7 @@
     activeScanForm = null;
     activeScanNextUrl = '';
     activeScanPolls = 0;
+    activeScanFailures = 0;
     activeScanProgress = null;
     activeProgressRefreshSelector = '';
     activeProgressRefreshUrl = '';
@@ -3428,6 +3491,43 @@
     }
   }
 
+  // Only a plain scan or backup step is repeated by itself. A new job, a resume and an upload never are.
+  function canRetryScanStep(url) {
+    return /[?&]action=shieldx_(recovery_)?continue_(scan|backup|restore_point)(&|$)/.test(url) && !/[?&](drive_destination|resume)=/.test(url);
+  }
+
+  function handleScanConnectionError(message, scanToken) {
+    var errorNode = scanModal ? scanModal.querySelector('[data-shieldx-scan-modal-error]') : null;
+    var continueButton = scanModal ? scanModal.querySelector('[data-shieldx-scan-modal-continue]') : null;
+    var delay = canRetryScanStep(activeScanNextUrl) ? scanRetryDelays[activeScanFailures] : 0;
+    var notice;
+
+    if (delay) {
+      activeScanFailures += 1;
+      notice = sprintf(__('The connection was interrupted. SHIELD-X will try again in %d seconds.'), delay / 1000);
+      activeScanTimer = window.setTimeout(function () {
+        continueModalScan(scanToken);
+      }, delay);
+    } else {
+      activeScanFailures = 0;
+      setScanModalState('failed', message);
+      notice = message + ' ' + __('Finished work is saved. Select Continue to go on from here.');
+      if (activeScanForm) {
+        setScanFormRunning(activeScanForm, false);
+      }
+      if (continueButton) {
+        continueButton.textContent = __('Continue');
+        continueButton.href = activeProgressLabels.autoOnly ? '#' : (htmlScanUrl(activeScanNextUrl) || '#');
+        continueButton.hidden = false;
+      }
+    }
+
+    if (errorNode) {
+      errorNode.textContent = notice;
+      errorNode.hidden = false;
+    }
+  }
+
   function handleScanPayload(payload, scanToken) {
     if (scanToken !== activeScanToken) {
       return;
@@ -3435,6 +3535,15 @@
 
     var responseProgress = payload && payload.progress ? payload.progress : {};
     var status = payload && payload.status ? payload.status : responseProgress.status;
+    var seen = JSON.stringify([status, responseProgress]);
+
+    // Only an answer that shows progress clears the retry count. A step that is
+    // lost each time must not repeat without end.
+    if (seen !== activeScanSeen) {
+      activeScanSeen = seen;
+      activeScanFailures = 0;
+    }
+
     var progress = resolvedScanProgress(responseProgress, status);
     var resultButton = scanModal ? scanModal.querySelector('[data-shieldx-scan-modal-result]') : null;
     var continueButton = scanModal ? scanModal.querySelector('[data-shieldx-scan-modal-continue]') : null;
@@ -3487,6 +3596,10 @@
       finishScanForm();
       if (status === 'completed') {
         setScanModalState('completed', '');
+        if (errorNode) {
+          errorNode.hidden = true;
+          errorNode.textContent = '';
+        }
       }
 
       if (continueButton) {
@@ -3516,6 +3629,7 @@
     activeScanNextUrl = payload && payload.next_url ? payload.next_url : '';
 
     if (continueButton) {
+      continueButton.textContent = activeProgressLabels.continueLabel || scanModalText('data-continue-label', __('Continue scan now'));
       continueButton.hidden = !!activeProgressLabels.autoOnly || !activeScanNextUrl;
       continueButton.href = activeProgressLabels.autoOnly ? '#' : (htmlScanUrl(activeScanNextUrl) || '#');
     }
@@ -3554,6 +3668,11 @@
       handleScanPayload(payload, scanToken);
     }).catch(function (error) {
       if (scanToken !== activeScanToken) {
+        return;
+      }
+
+      if (error && error.shieldxConnection) {
+        handleScanConnectionError(error.message, scanToken);
         return;
       }
 
@@ -3618,6 +3737,7 @@
     formData.set('shieldx_ajax_progress', '1');
     activeScanToken += 1;
     var scanToken = activeScanToken;
+    activeScanFailures = 0;
     activeScanForm = form;
     activeScanNextUrl = '';
     activeScanPolls = 0;
@@ -4258,6 +4378,14 @@
           activeScanTimer = 0;
         }
 
+        if (scanModal.classList.contains('is-failed')) {
+          if (activeScanForm) {
+            setScanFormRunning(activeScanForm, true);
+          }
+          setScanModalState('running', '');
+          manualContinue.hidden = true;
+        }
+
         continueModalScan(activeScanToken);
       });
     }
@@ -4648,6 +4776,10 @@
       return;
     }
 
+    var interval = custom.querySelector('input');
+    if (interval) {
+      interval.disabled = !showCustom;
+    }
     custom.hidden = !showCustom;
     custom.style.display = showCustom ? '' : 'none';
     custom.setAttribute('aria-hidden', showCustom ? 'false' : 'true');

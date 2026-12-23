@@ -42,7 +42,7 @@ final class DurableJobStore
         }
 
         $chunks = str_split($json, self::CHUNK_BYTES);
-        if (empty($chunks) || count($chunks) > self::MAX_CHUNKS) {
+        if (count($chunks) > self::MAX_CHUNKS) {
             return false;
         }
 

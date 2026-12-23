@@ -22,9 +22,6 @@ final class ScanResultStore
     /** @var string */
     private $scanId;
 
-    /** @var array<string,int> */
-    private $counts = [];
-
     public function __construct(FileStorage $storage, string $scanId)
     {
         if (preg_match('/^[a-f0-9]{32}$/', $scanId) !== 1) {
@@ -67,13 +64,54 @@ final class ScanResultStore
             if (file_put_contents($temporary, $bytes, LOCK_EX) !== strlen($bytes) || !chmod($temporary, 0600) || !rename($temporary, $path)) {
                 throw new \RuntimeException('Scan result could not be committed completely.');
             }
-            if (!$existing && isset($this->counts[$collection])) {
-                $this->counts[$collection]++;
-            }
         } finally {
             if (is_file($temporary)) {
                 unlink($temporary);
             }
+        }
+    }
+
+    /** Delete only this scan's private records. Never follow a link outside storage. */
+    public function purge(float $deadline, callable $removeEmptyDirectory): bool
+    {
+        // A partial purge can remove records even when it returns false.
+        if (is_link(dirname($this->directory)) || is_link($this->directory)) {
+            return false;
+        }
+        if (!is_dir($this->directory)) {
+            return !file_exists($this->directory);
+        }
+        try {
+            foreach (new \FilesystemIterator($this->directory) as $collection) {
+                if ($collection->isLink() || !$collection->isDir()
+                    || !preg_match('/^[a-z][a-z0-9_-]{0,63}$/D', $collection->getFilename())) {
+                    return false;
+                }
+                foreach (new \FilesystemIterator($collection->getPathname()) as $entry) {
+                    $name = FileStorage::logicalFilename($entry->getFilename());
+                    if (microtime(true) >= $deadline || $entry->isLink() || !$entry->isFile()
+                        || !preg_match('/^[a-f0-9]{64}\.json$/D', $name)) {
+                        return false;
+                    }
+                    if (function_exists('wp_delete_file')) {
+                        wp_delete_file($entry->getPathname());
+                    } else {
+                        unlink($entry->getPathname());
+                    }
+                    if (is_file($entry->getPathname())) {
+                        return false;
+                    }
+                    if ($name !== $entry->getFilename()) {
+                        delete_option('shieldx_private_name_' . hash('sha256', $collection->getPathname() . '/' . $name));
+                    }
+                }
+                if (!$removeEmptyDirectory($collection->getPathname())) {
+                    return false;
+                }
+            }
+            return $removeEmptyDirectory($this->directory);
+        } catch (\RuntimeException $error) {
+            return false;
         }
     }
 
@@ -113,9 +151,6 @@ final class ScanResultStore
 
     public function count(string $collection): int
     {
-        if (isset($this->counts[$collection])) {
-            return $this->counts[$collection];
-        }
         $directory = dirname($this->path($collection, ''));
         $count = 0;
         if (is_dir($directory)) {
@@ -125,8 +160,6 @@ final class ScanResultStore
                 }
             }
         }
-
-        $this->counts[$collection] = $count;
 
         return $count;
     }

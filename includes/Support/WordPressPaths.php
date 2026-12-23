@@ -23,6 +23,45 @@ final class WordPressPaths
         return self::normalizeDirectory($root);
     }
 
+    /**
+     * The folder that serves the site's home address, the same in every request type.
+     * get_home_path() exists only in admin requests, so its answer cannot be compared with one from a cron request.
+     */
+    public static function siteRoot(): string
+    {
+        $core = defined('ABSPATH') ? self::normalizeDirectory((string) ABSPATH) : '';
+        if ($core === '' || !function_exists('get_option')) {
+            return $core;
+        }
+        $inner = self::innerFolder();
+        if ($inner === '') {
+            return $core;
+        }
+        $suffix = '/' . $inner;
+        if (strcasecmp(substr($core, -strlen($suffix)), $suffix) === 0) {
+            return substr($core, 0, -strlen($suffix));
+        }
+        // The address does not match the folder name. Fall back to the running script, as WordPress does.
+        // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- Server path, only compared with the installation folder.
+        $script = $_SERVER['SCRIPT_FILENAME'] ?? '';
+        $script = str_replace('\\', '/', (string) (function_exists('wp_unslash') ? wp_unslash($script) : $script));
+        $position = strripos($script, $suffix . '/');
+
+        return $position ? substr($script, 0, $position) : $core;
+    }
+
+    /** The folder of WordPress below the home address, for example wp, or an empty string when both are the same. */
+    public static function innerFolder(): string
+    {
+        if (!function_exists('get_option')) {
+            return '';
+        }
+        $home = trim((string) wp_parse_url((string) get_option('home'), PHP_URL_PATH), '/');
+        $site = trim((string) wp_parse_url((string) get_option('siteurl'), PHP_URL_PATH), '/');
+
+        return $home === '' ? $site : (strpos($site, $home . '/') === 0 ? substr($site, strlen($home) + 1) : '');
+    }
+
     public static function contentDir(): string
     {
         if (defined('WP_CONTENT_DIR')) {

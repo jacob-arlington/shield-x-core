@@ -191,10 +191,17 @@ final class StatusCommand
      */
     private static function formatVulnerabilityScanner(array $vulnerability): string
     {
+        $status = (string) ($vulnerability['status'] ?? 'unknown');
+        $last = (string) ($vulnerability['last_scan_at'] ?? '');
+        if (in_array($status, ['failed', 'not_run'], true)) {
+            return sprintf('%s, status=%s, last=%s, issues=unknown', (string) ($vulnerability['engine_version'] ?? 'unknown'), $status, $last ?: 'never');
+        }
+
         return sprintf(
-            '%s, last=%s, issues=%s, updates=%s, stale=%s, abandoned=%s, risky=%s, advisories=%s, software=%s/%s detected, software_advisories=%s, virtual_patches=%s, feed=%s/%s',
+            '%s, status=%s, last=%s, issues=%s, updates=%s, stale=%s, abandoned=%s, risky=%s, advisories=%s, software=%s/%s detected, software_advisories=%s, virtual_patches=%s, feed=%s/%s',
             (string) ($vulnerability['engine_version'] ?? 'unknown'),
-            (string) ($vulnerability['last_scan_at'] ?? 'never'),
+            $status,
+            $last ?: 'never',
             (string) ($vulnerability['issues_found'] ?? 0),
             (string) ($vulnerability['updates_found'] ?? 0),
             (string) ($vulnerability['stale_plugins'] ?? 0),

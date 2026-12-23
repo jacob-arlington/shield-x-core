@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace ShieldX\Maintenance;
 
 use ShieldX\Storage\FileStorage;
+use ShieldX\Support\Json;
 use ShieldX\Support\PortableDigest;
 
 defined('ABSPATH') || exit;
@@ -86,11 +87,15 @@ final class SetupScopeDownload
                 if (count($plan) === 2 && $manager->completedSetupManifest($restoreId) !== []) {
                     return ['status' => 'completed', 'cursor' => $cursor];
                 }
-                if ($stream !== '' && !is_link($final . '/' . $stream) && is_file($final . '/' . $stream)
-                    && $manager->completedSetupManifest($restoreId) !== []) {
+                if ($stream !== '') {
+                    self::checkStreamDescriptor($manager->completedSetupManifest($restoreId), $plan[2]);
                     $this->finishStreamLink($staging, $final, $stream);
-                    // The scope restore authenticates every frame before touching the site.
-                    return ['status' => 'completed', 'cursor' => $cursor];
+                    // Recover an interrupted publication without touching an unrelated local file.
+                    if (($cursor['index'] ?? 0) === 3 && is_file($final . '/' . $stream)
+                        && !is_file($this->storage->requiredSensitiveFile($staging . '/' . $stream))) {
+                        self::verifyFile($final . '/' . $stream, $plan[2]);
+                        return ['status' => 'completed', 'cursor' => $cursor];
+                    }
                 }
                 $recoverCompanionOnly = count($plan) === 3;
             }
@@ -104,9 +109,16 @@ final class SetupScopeDownload
         }
         $planHash = hash('sha256', $encoded);
         $newCursor = $cursor === [];
-        if ($newCursor) {
+        $upgrade = !$newCursor && is_string($cursor['plan_hash'] ?? null)
+            && $cursor['plan_hash'] !== $planHash && self::matchesLegacyPlan($plan, $cursor['plan_hash']);
+        if ($newCursor || $upgrade) {
+            // An MD5 digest cannot be resumed as SHA-256. Retain the existing pin obligation.
+            $pin = $cursor['download_pinned_database_id'] ?? null;
             $cursor = ['plan_hash' => $planHash, 'index' => $recoverCompanionOnly ? 2 : 0, 'offset' => 0, 'digest' => []];
-            if ($recoverCompanionOnly && $stream === '') {
+            if ($pin !== null) {
+                $cursor['download_pinned_database_id'] = $pin;
+            }
+            if ($recoverCompanionOnly) {
                 $cursor['phase'] = 'verify_existing';
             }
         }
@@ -134,7 +146,27 @@ final class SetupScopeDownload
             $cursor['download_pinned_database_id'] = $databaseId;
         }
         if (($cursor['phase'] ?? '') === 'verify_existing') {
-            return $this->verifyExistingArchive($restoreId, $plan[2], $cursor);
+            $local = $stream !== '' ? $final . '/' . $stream
+                : $this->storage->requiredSensitiveFile($this->storage->baseDir() . '/db-backups/' . FileStorage::logicalFilename($plan[2]['name']));
+            $result = $this->verifyExistingArchive($local, $plan[2], $cursor);
+            // Without matching local metadata we can reuse a byte-identical archive, never replace a different one.
+            if (!$recoverCompanionOnly && !empty($result['cursor']['replace_existing'])) {
+                throw new \RuntimeException('An existing visitor backup requires review before replacement.');
+            }
+            if ($result['status'] !== 'verified') {
+                return $result;
+            }
+            if ($recoverCompanionOnly) {
+                // A same-size edit within one timestamp tick can evade the per-range stat check.
+                self::verifyFile($local, $plan[2]);
+                if ($manager->completedSetupManifest($restoreId) === []) {
+                    throw new \RuntimeException('The local setup restore point failed authentication.');
+                }
+                return ['status' => 'completed', 'cursor' => $result['cursor']];
+            }
+            $cursor = $result['cursor'];
+            $cursor['index'] = count($plan);
+            $cursor['reuse_existing'] = true;
         }
         if (!is_dir($staging) && !wp_mkdir_p($staging)) {
             throw new \RuntimeException('Could not create the private restore download directory.');
@@ -172,6 +204,10 @@ final class SetupScopeDownload
                 || !ftruncate($handle, $cursor['offset']) || fseek($handle, $cursor['offset']) !== 0) {
                 throw new \RuntimeException('The restore download checkpoint does not match its file.');
             }
+            if (PHP_VERSION_ID >= 70400 && PHP_VERSION_ID < 80000) {
+                // PHP 7.4 can retain the pre-truncation size if the range request pauses.
+                clearstatcache(true, $target);
+            }
             $result = $this->rangeFetcher !== null
                 ? call_user_func($this->rangeFetcher, (string) $item['id'], $cursor['offset'], (int) $item['size'])
                 : $this->drive->downloadFileRange((string) $item['id'], $cursor['offset'], (int) $item['size']);
@@ -199,14 +235,29 @@ final class SetupScopeDownload
             $cursor['index']++;
             $cursor['offset'] = 0;
             $cursor['digest'] = [];
+            if ($cursor['index'] === 2 && count($plan) === 3 && $stream === '') {
+                $cursor['phase'] = 'verify_existing';
+            }
         }
         return ['status' => 'running', 'cursor' => $cursor];
     }
 
-    /** @param array<string,mixed> $item @param array<string,mixed> $cursor @return array<string,mixed> */
-    private function verifyExistingArchive(string $restoreId, array $item, array $cursor): array
+    /** Only the former database ZIP digest selection may differ. */
+    public static function matchesLegacyPlan(array $plan, string $prior): bool
     {
-        $path = $this->storage->requiredSensitiveFile($this->storage->baseDir() . '/db-backups/' . FileStorage::logicalFilename((string) $item['name']));
+        if (($plan[2]['algorithm'] ?? '') !== 'sha256' || substr($plan[2]['name'], -4) !== '.zip'
+            || !isset($plan[2]['md5']) || preg_match('/^[a-f0-9]{32}$/D', $plan[2]['md5']) !== 1) {
+            return false;
+        }
+        $plan[2]['algorithm'] = 'md5';
+        $plan[2]['hash'] = $plan[2]['md5'];
+        $old = wp_json_encode($plan);
+        return is_string($old) && hash_equals($prior, hash('sha256', $old));
+    }
+
+    /** @param array<string,mixed> $item @param array<string,mixed> $cursor @return array<string,mixed> */
+    private function verifyExistingArchive(string $path, array $item, array $cursor): array
+    {
         if (is_link($path)) {
             throw new \RuntimeException('The local visitor backup path is unsafe.');
         }
@@ -226,25 +277,18 @@ final class SetupScopeDownload
             if (!is_array($stat)) {
                 throw new \RuntimeException('The local visitor backup cannot be checked.');
             }
-            $identity = hash('sha256', implode(':', [(string) ($stat['dev'] ?? ''), (string) ($stat['ino'] ?? ''), (string) ($stat['size'] ?? ''), (string) ($stat['mtime'] ?? ''), (string) ($stat['ctime'] ?? '')]));
+            $identity = self::fileIdentity($stat);
             if (isset($cursor['local_identity']) && (!is_string($cursor['local_identity']) || !hash_equals($cursor['local_identity'], $identity))) {
                 throw new \RuntimeException('The local visitor backup changed while it was being checked.');
             }
             $cursor['local_identity'] = $identity;
-            if ((int) $stat['size'] !== (int) $item['size']) {
-                $cursor['phase'] = 'download';
-                $cursor['replace_existing'] = true;
-                $cursor['offset'] = 0;
-                $cursor['digest'] = [];
-                return ['status' => 'running', 'cursor' => $cursor];
-            }
             if ($cursor['digest'] === []) {
                 if ($cursor['offset'] !== 0) {
                     throw new \RuntimeException('The local visitor backup checkpoint is invalid.');
                 }
-                $cursor['digest'] = PortableDigest::create('md5');
+                $cursor['digest'] = PortableDigest::create($item['algorithm']);
             }
-            if (($cursor['digest']['algorithm'] ?? '') !== 'md5' || (int) ($cursor['digest']['bytes'] ?? -1) !== $cursor['offset']
+            if (($cursor['digest']['algorithm'] ?? '') !== $item['algorithm'] || (int) ($cursor['digest']['bytes'] ?? -1) !== $cursor['offset']
                 || $cursor['offset'] > (int) $stat['size'] || fseek($handle, $cursor['offset']) !== 0) {
                 throw new \RuntimeException('The local visitor backup checkpoint is invalid.');
             }
@@ -260,15 +304,12 @@ final class SetupScopeDownload
             // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closes the bounded local archive read.
             fclose($handle);
         }
-        if ($cursor['offset'] < (int) $item['size']) {
+        if ($cursor['offset'] < (int) $stat['size']) {
             return ['status' => 'running', 'cursor' => $cursor];
         }
-        if (hash_equals((string) $item['hash'], PortableDigest::finish($cursor['digest']))) {
-            $manager = new RestorePointManager($this->storage, new DatabaseBackupManager(null, $this->storage));
-            if ($manager->completedLocalManifest($restoreId, true) === []) {
-                throw new \RuntimeException('The local setup restore point failed authentication.');
-            }
-            return ['status' => 'completed', 'cursor' => $cursor];
+        $cursor['local_hash'] = PortableDigest::finish($cursor['digest']);
+        if ($cursor['offset'] === (int) $item['size'] && hash_equals((string) $item['hash'], $cursor['local_hash'])) {
+            return ['status' => 'verified', 'cursor' => $cursor];
         }
         $cursor['phase'] = 'download';
         $cursor['replace_existing'] = true;
@@ -277,14 +318,96 @@ final class SetupScopeDownload
         return ['status' => 'running', 'cursor' => $cursor];
     }
 
+    private static function fileIdentity(array $stat): string
+    {
+        return hash('sha256', implode(':', [$stat['dev'], $stat['ino'], $stat['size'], $stat['mtime'], $stat['ctime']]));
+    }
+
+    /** The range digest covers provider responses. Check the actual bytes again at publication. */
+    private static function verifyFile(string $path, array $item): void
+    {
+        clearstatcache(true, $path);
+        if (is_link($path) || !is_file($path) || filesize($path) !== $item['size']
+            || hash_file($item['algorithm'], $path) !== $item['hash']) {
+            throw new \RuntimeException('A downloaded restore file failed its integrity check.');
+        }
+    }
+
+    /** Verify the companion before auto mode commits to restoring from local storage. */
+    public static function verifyLocalStream(string $directory, array $manifest): void
+    {
+        [$name, $archive] = BackupStorageManager::scopedStream($manifest, (string) ($manifest['setup_mode'] ?? ''));
+        if ($name !== '') {
+            self::verifyFile($directory . '/' . $name, [
+                'size' => $archive['size'] ?? -1, 'algorithm' => 'sha256', 'hash' => $archive['sha256'] ?? '',
+            ]);
+        }
+    }
+
+    private static function checkStreamDescriptor(array $manifest, array $item): void
+    {
+        [$name, $archive] = BackupStorageManager::scopedStream($manifest, (string) ($manifest['setup_mode'] ?? ''));
+        if ($name !== $item['name'] || ($archive['size'] ?? null) !== $item['size']
+            || ($archive['sha256'] ?? null) !== $item['hash'] || $item['algorithm'] !== 'sha256') {
+            throw new \RuntimeException('The encrypted archive does not match the signed restore point.');
+        }
+    }
+
+    private function verifyStagedPoint(string $restoreId, string $staging, array $plan, RestorePointManager $manager): void
+    {
+        $path = $this->storage->requiredSensitiveFile($staging . '/manifest.json');
+        self::verifyFile($path, $plan[0]);
+        self::verifyFile($this->storage->requiredSensitiveFile($staging . '/setup-scope.receipt'), $plan[1]);
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Size checked against the bounded, authenticated catalog.
+        $manifest = Json::decodeArrayRaw(file_get_contents($path), $plan[0]['size']);
+        $events = $manifest['scope_events']['status'] ?? '';
+        $database = $manifest['database_backup'] ?? [];
+        $zip = isset($plan[2]) && self::streamName($plan) === '';
+        if (!is_array($manifest) || !$manager->verifyDownloadedManifest($manifest, $restoreId)
+            || !empty($manifest['truncated']) || ($manifest['snapshot_scope'] ?? '') !== 'setup_changes'
+            || ($manifest['scope_status'] ?? '') !== 'sealed'
+            || ($manifest['scope_receipt']['size'] ?? null) !== $plan[1]['size']
+            || ($manifest['scope_receipt']['sha256'] ?? null) !== $plan[1]['hash']
+            || !in_array($events, ['captured', 'captured_empty', 'unchanged'], true)
+            || ($events === 'captured') !== $zip
+            || ($zip && (empty($database['ok']) || ($database['backup_id'] ?? '') . '.zip' !== FileStorage::logicalFilename($plan[2]['name'])))
+            || (empty($manifest['include_database']) && ($events !== 'unchanged' || !empty($database)
+                || !RestorePointManager::isRuntimeScopedMode((string) ($manifest['setup_mode'] ?? ''))))) {
+            throw new \RuntimeException('The downloaded setup restore point failed authentication.');
+        }
+        if (self::streamName($plan) !== '') {
+            self::checkStreamDescriptor($manifest, $plan[2]);
+        }
+        (new SetupScopeJournal($this->storage, (string) wp_salt('auth')))->assertSealedDownload($restoreId);
+    }
+
     /** @param array<int,array<string,mixed>> $plan @param array<string,mixed> $cursor @return array<string,mixed> */
     private function publish(string $restoreId, string $staging, string $final, array $plan, array $cursor): array
     {
         $stream = self::streamName($plan);
+        $manager = new RestorePointManager($this->storage, new DatabaseBackupManager(null, $this->storage));
+        if (!is_dir($final)) {
+            $this->verifyStagedPoint($restoreId, $staging, $plan, $manager);
+        }
+        if ($stream !== '') {
+            self::verifyFile($this->storage->requiredSensitiveFile($staging . '/' . $stream), $plan[2]);
+        }
         if ($stream !== '' && is_dir($final)) {
-            $from = $staging . '/' . $stream;
+            $from = $this->storage->requiredSensitiveFile($staging . '/' . $stream);
             $to = $final . '/' . $stream;
-            if (is_link($from) || !is_file($from) || is_link($to) || !@link($from, $to)) {
+            $previous = $this->storage->requiredSensitiveFile($staging . '/' . $stream . '.previous', true);
+            clearstatcache(true, $to);
+            if (is_link($from) || !is_file($from) || is_link($to)) {
+                throw new \RuntimeException('The encrypted archive path is unsafe.');
+            }
+            $preserved = is_file($to);
+            if ($preserved) {
+                self::preserveArchive($to, $previous, $plan[2], $cursor);
+            }
+            if (!@link($from, $to)) {
+                if ($preserved && !file_exists($to) && !is_link($to)) {
+                    @rename($previous, $to);
+                }
                 throw new \RuntimeException('The encrypted archive could not be published without replacing local data.');
             }
             $this->finishStreamLink($staging, $final, $stream);
@@ -297,23 +420,21 @@ final class SetupScopeDownload
             $source = $this->storage->requiredSensitiveFile($staging . '/' . $name);
             $target = $this->storage->requiredSensitiveFile($this->storage->baseDir() . '/db-backups/' . FileStorage::logicalFilename($name), true);
             $experimental = defined('SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS') && constant('SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS') === true;
-            $install = function () use ($source, $target, $staging, $name, $cursor, $experimental): void {
+            $install = function () use ($source, $target, $staging, $name, $cursor, $experimental, $item): void {
+                clearstatcache();
                 if (is_link($source) || is_link($target)) {
                     throw new \RuntimeException('The visitor backup path is unsafe.');
                 }
-                $previous = $this->storage->requiredSensitiveFile($staging . '/' . $name . '.previous', true);
-                if (!empty($cursor['replace_existing']) && !is_file($source) && !is_file($previous)) {
-                    throw new \RuntimeException('The verified visitor backup is missing from its checkpoint.');
+                if (!empty($cursor['reuse_existing']) || !is_file($source)) {
+                    // Also covers a retry after installing the ZIP but before publishing the directory.
+                    self::verifyFile($target, $item);
+                    return;
                 }
-                if (is_file($source) && is_file($target)) {
-                    if (empty($cursor['replace_existing']) || file_exists($previous) || is_link($previous)) {
-                        throw new \RuntimeException('An existing visitor backup requires review before replacement.');
-                    }
-                    // Preserve the old file if a verified remote archive replaces it.
-                    // phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename -- Moves only the existing private archive into its private download checkpoint.
-                    if (!rename($target, $previous)) {
-                        throw new \RuntimeException('The existing visitor backup could not be preserved.');
-                    }
+                self::verifyFile($source, $item);
+                $previous = $this->storage->requiredSensitiveFile($staging . '/' . $name . '.previous', true);
+                clearstatcache(true, $target);
+                if (is_file($target)) {
+                    self::preserveArchive($target, $previous, $item, $cursor);
                 }
                 if (!is_file($target)) {
                     // Linking in experimental mode refuses to overwrite a destination created concurrently.
@@ -329,9 +450,9 @@ final class SetupScopeDownload
                 if (FileStorage::logicalFilename($name) !== $databaseId . '.zip') { throw new \RuntimeException('The downloaded archive does not match its pin.'); }
                 $operation = SetupDownloadPin::operationId($restoreId);
                 $pins = new ArchivePinRegistry($this->storage, (string) wp_salt('auth'));
-                $pins->withExclusiveLock(static function (ArchivePinRegistry $registry) use ($databaseId, $operation, $source, $target, $install): void {
+                $pins->withExclusiveLock(static function (ArchivePinRegistry $registry) use ($databaseId, $operation, $restoreId, $source, $target, $install): void {
                     if (!$registry->hasPin($databaseId, $operation)) { throw new \RuntimeException('The setup download pin is unavailable.'); }
-                    if (is_file($source) && is_file($target) && $registry->hasOtherPins($databaseId, $operation)) {
+                    if (is_file($source) && is_file($target) && $registry->setupDownloadBlocked($databaseId, $restoreId)) {
                         throw new \RuntimeException('The existing archive is in use and cannot be replaced.');
                     }
                     $install();
@@ -346,11 +467,29 @@ final class SetupScopeDownload
                 throw new \RuntimeException('The downloaded restore point could not be installed.');
             }
         }
-        $manager = new RestorePointManager($this->storage, new DatabaseBackupManager(null, $this->storage));
         if ($manager->completedSetupManifest($restoreId) === []) {
             throw new \RuntimeException('The downloaded setup restore point failed authentication.');
         }
         return ['status' => 'completed', 'cursor' => $cursor];
+    }
+
+    private static function preserveArchive(string $target, string $previous, array $item, array $cursor): void
+    {
+        if (empty($cursor['replace_existing']) || file_exists($previous) || is_link($previous)) {
+            throw new \RuntimeException('An existing backup requires review before replacement.');
+        }
+        if (is_link($target) || !is_string($cursor['local_hash'] ?? null)
+            || $cursor['local_hash'] !== hash_file($item['algorithm'], $target)) {
+            throw new \RuntimeException('The local backup changed before replacement.');
+        }
+        clearstatcache(true, $target);
+        $stat = lstat($target);
+        if (!is_array($stat) || ($cursor['local_identity'] ?? '') !== self::fileIdentity($stat)) {
+            throw new \RuntimeException('The local backup changed before replacement.');
+        }
+        if (!rename($target, $previous)) {
+            throw new \RuntimeException('The existing backup could not be preserved.');
+        }
     }
 
     private static function streamName(array $plan): string

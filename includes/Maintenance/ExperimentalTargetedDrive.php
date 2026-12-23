@@ -221,6 +221,7 @@ final class ExperimentalTargetedDrive
     {
         $result = $this->drive->listExperimentalTargetedManifests($this->folder, '', $pageToken);
         if (empty($result['ok']) || !is_array($result['files'] ?? null) || count($result['files']) > 100
+            || ($pageToken !== '' && ($result['next_page_token'] ?? '') === $pageToken)
             || !is_string($result['next_page_token'] ?? null) || strlen($result['next_page_token']) > 2048
             || preg_match('/[\x00-\x1f\x7f]/', $result['next_page_token'])) {
             throw new \RuntimeException('The remote receipt discovery page is unavailable.');

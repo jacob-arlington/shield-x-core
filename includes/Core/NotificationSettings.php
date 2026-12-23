@@ -26,12 +26,101 @@ final class NotificationSettings
     /** @var array<string,mixed> */
     private $settings;
 
+    /** @var array<string,bool> */
+    private $unreadable = [];
+
     /**
      * @param array<string,mixed> $settings
      */
     public function __construct(array $settings = [])
     {
+        if (array_key_exists('digest_cadence', $settings) && !is_string($settings['digest_cadence'])) {
+            $this->unreadable['digest_cadence'] = true;
+        }
+        if (array_key_exists('profile', $settings) && (!is_string($settings['profile']) || !isset(self::profiles()[$settings['profile']]))) {
+            $this->unreadable['profile'] = true;
+            $settings['profile'] = self::PROFILE_NORMAL;
+            if (!array_key_exists('enabled_events', $settings)) {
+                $settings['enabled_events'] = [];
+            }
+        }
+        if (array_key_exists('enabled_events', $settings) && !is_array($settings['enabled_events'])) {
+            $this->unreadable['enabled_events'] = true;
+        }
         $this->settings = $this->normalize($settings);
+        $raw = array_key_exists('recipients', $settings) ? $settings['recipients'] : [];
+        if (!self::validRecipientList($raw)) {
+            $this->unreadable['recipients'] = true;
+        }
+        if ($this->settings['recipients'] === [] && $raw !== [] && $raw !== '') {
+            $this->unreadable['recipients'] = true;
+            // An empty array requests admin delivery. Keep an invalid list distinct on export and reload.
+            $this->settings['recipients'] = [null];
+        }
+    }
+
+    /** Bypass both option and request caches at delivery and destructive write boundaries. */
+    public static function stored(string $option = self::OPTION_NAME): ?array
+    {
+        global $wpdb;
+        if (!isset($wpdb->options) || !is_callable([$wpdb, 'get_var'])) {
+            $value = get_option($option, []);
+            return is_array($value) ? $value : null;
+        }
+        try {
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Other workers cannot invalidate this request's cached settings.
+            $raw = $wpdb->get_var($wpdb->prepare('SELECT option_value FROM %i WHERE option_name = %s', $wpdb->options, $option));
+            $value = $raw === null ? [] : maybe_unserialize($raw);
+            return $wpdb->last_error === '' && is_array($value) ? $value : null;
+        } catch (\Throwable $failure) {
+            return null;
+        }
+    }
+
+    public function isCurrent(): bool
+    {
+        $stored = self::stored();
+        return $stored !== null && (new self($stored))->all() === $this->all();
+    }
+
+    public function deliveryRecipients(): array
+    {
+        if (isset($this->unreadable['recipients']) && !$this->recipients()) {
+            return [];
+        }
+        return self::canonicalRecipients(self::resolveRecipients($this->recipients()));
+    }
+
+    /** Preserve the local part, which can be case sensitive. */
+    public static function canonicalRecipients(array $recipients): array
+    {
+        $unique = [];
+        foreach ($recipients as $address) {
+            $at = strrpos($address, '@');
+            if ($at !== false) {
+                $address = substr($address, 0, $at) . strtolower(substr($address, $at));
+            }
+            $unique[$address] = true;
+        }
+        return array_keys($unique);
+    }
+
+    public static function resolveRecipients(array $recipients): array
+    {
+        if ($recipients) {
+            return $recipients;
+        }
+        global $wpdb;
+        try {
+            if (!isset($wpdb->options) || !is_callable([$wpdb, 'get_var'])) {
+                return self::sanitizeEmails([get_option('admin_email', '')]);
+            }
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- The admin address can change independently of the notification settings.
+            $address = $wpdb->get_var($wpdb->prepare('SELECT option_value FROM %i WHERE option_name = %s', $wpdb->options, 'admin_email'));
+            return $wpdb->last_error === '' ? self::sanitizeEmails([$address]) : [];
+        } catch (\Throwable $failure) {
+            return [];
+        }
     }
 
     public static function fromWordPress(): self
@@ -43,7 +132,7 @@ final class NotificationSettings
 
         $stored = function_exists('get_option') ? get_option(self::OPTION_NAME, []) : [];
 
-        $instance = new self(is_array($stored) ? $stored : []);
+        $instance = new self(is_array($stored) ? $stored : ['profile' => null, 'enabled_events' => null, 'recipients' => null]);
         RequestCache::rememberOption(self::class, self::OPTION_NAME, $instance);
 
         return $instance;
@@ -56,7 +145,11 @@ final class NotificationSettings
     {
         $instance = new self($settings);
         if (function_exists('update_option')) {
+            NotificationDigestQueue::migrateStoredAudience();
             update_option(self::OPTION_NAME, $instance->all(), false);
+            // A rejected write must never populate the request cache with the proposed settings.
+            RequestCache::forgetOption(self::OPTION_NAME);
+            return self::fromWordPress();
         }
 
         RequestCache::rememberOption(self::class, self::OPTION_NAME, $instance);
@@ -89,12 +182,14 @@ final class NotificationSettings
     public function summary(): array
     {
         return [
-            'profile' => $this->profile(),
+            'profile' => isset($this->unreadable['profile']) ? 'unavailable' : $this->profile(),
             'enabled_events' => count($this->enabledEvents()),
+            'events_unreadable' => isset($this->unreadable['enabled_events']),
             'available_events' => count(self::eventCatalog()),
             'recipients_configured' => count($this->recipients()),
             'delivery_mode' => $this->deliveryMode(),
-            'digest_cadence' => $this->digestCadence(),
+            'digest_cadence' => isset($this->unreadable['digest_cadence'])
+                || ($this->digestCadence() === self::DIGEST_EVERY && !$this->digestCustomIntervalMinutes()) ? 'unavailable' : $this->digestCadence(),
             'digest_custom_interval_minutes' => $this->digestCustomIntervalMinutes(),
             'last_saved_at' => (string) ($this->settings['last_saved_at'] ?? ''),
             'last_saved_by' => (int) ($this->settings['last_saved_by'] ?? 0),
@@ -111,7 +206,23 @@ final class NotificationSettings
      */
     public function enabledEvents(): array
     {
-        return array_values(array_filter((array) ($this->settings['enabled_events'] ?? []), 'is_string'));
+        return array_values(array_intersect((array) $this->settings['enabled_events'], array_keys(self::eventCatalog())));
+    }
+
+    /**
+     * Saved choices of add-ons that are turned off. They are kept but never sent.
+     * @return array<int,string>
+     */
+    public function unavailableEvents(): array
+    {
+        return array_values(array_diff((array) $this->settings['enabled_events'], array_keys(self::eventCatalog())));
+    }
+
+    /** A well-formed event name of an add-on that may be turned off. Names in Core's own groups are never unknown. */
+    public static function isAddonEventName(string $event): bool
+    {
+        return preg_match('/^[a-z0-9][a-z0-9_-]{0,49}(?:\.[a-z0-9_-]{1,50}){1,3}$/D', $event) === 1
+            && !in_array(strtok($event, '.'), ['firewall', 'login', 'scanner', 'hardening', 'backup', 'system'], true);
     }
 
     /**
@@ -122,9 +233,14 @@ final class NotificationSettings
         return array_values(array_filter((array) ($this->settings['recipients'] ?? []), 'is_string'));
     }
 
+    public function recipientsUnreadable(): bool
+    {
+        return isset($this->unreadable['recipients']);
+    }
+
     public function deliveryMode(): string
     {
-        return self::sanitizeDeliveryMode((string) ($this->settings['delivery_mode'] ?? self::DELIVERY_IMMEDIATE));
+        return $this->settings['delivery_mode'];
     }
 
     public function digestEnabled(): bool
@@ -134,12 +250,12 @@ final class NotificationSettings
 
     public function digestCadence(): string
     {
-        return self::sanitizeDigestCadence((string) ($this->settings['digest_cadence'] ?? self::DIGEST_HOURLY));
+        return $this->settings['digest_cadence'];
     }
 
     public function digestCustomIntervalMinutes(): int
     {
-        return self::sanitizeDigestCustomIntervalMinutes($this->settings['digest_custom_interval_minutes'] ?? 60);
+        return $this->settings['digest_custom_interval_minutes'];
     }
 
     public function digestRecurrence(): string
@@ -301,6 +417,7 @@ final class NotificationSettings
             'backup.restore_point_created' => self::event(__('Restore point created', 'xerotact-shield-x-security'), __('Backup/Restore', 'xerotact-shield-x-security'), __('A restore point was created.', 'xerotact-shield-x-security'), true, false),
             'backup.restore_failed' => self::event(__('Restore failed', 'xerotact-shield-x-security'), __('Backup/Restore', 'xerotact-shield-x-security'), __('A restore operation failed.', 'xerotact-shield-x-security'), false, true),
             'backup.restore_restored' => self::event(__('Restore point restored', 'xerotact-shield-x-security'), __('Backup/Restore', 'xerotact-shield-x-security'), __('A restore point was applied.', 'xerotact-shield-x-security'), false, false),
+            'backup.restore_handoff_downloaded' => self::event(__('Hosting handoff downloaded', 'xerotact-shield-x-security'), __('Backup/Restore', 'xerotact-shield-x-security'), __('An administrator downloaded a restore handoff for hosting support.', 'xerotact-shield-x-security'), false, false),
             'cleanup.report' => self::event(__('Database cleanup report', 'xerotact-shield-x-security'), __('Backup/Restore', 'xerotact-shield-x-security'), __('Read-only database analysis is ready in SHIELD-X Cleanup.', 'xerotact-shield-x-security'), true, false),
             'backup.backup_completed' => self::event(__('Backup completed', 'xerotact-shield-x-security'), __('Backup/Restore', 'xerotact-shield-x-security'), __('A scheduled database backup completed.', 'xerotact-shield-x-security'), true, false),
             'backup.backup_failed' => self::event(__('Backup failed', 'xerotact-shield-x-security'), __('Backup/Restore', 'xerotact-shield-x-security'), __('A database or file backup failed.', 'xerotact-shield-x-security'), false, false),
@@ -346,11 +463,75 @@ final class NotificationSettings
     }
 
     /**
+     * @param mixed $value
+     * @return array<int,string>|null Null marks an unreadable explicit list across settings reloads.
+     */
+    public static function scheduledRecipients($value): ?array
+    {
+        $specified = is_array($value) ? $value !== [] : is_string($value) && trim($value) !== '';
+        if (is_string($value)) {
+            $value = preg_split('~[\r\n,;]+~', $value) ?: [];
+        }
+
+        if (!is_array($value)) {
+            return null;
+        }
+
+        $clean = [];
+
+        foreach ($value as $email) {
+            if (!is_string($email)) {
+                continue;
+            }
+            $email = trim($email);
+            $sanitized = function_exists('sanitize_email') ? sanitize_email($email) : $email;
+
+            if ($sanitized !== '' && filter_var($sanitized, FILTER_VALIDATE_EMAIL)) {
+                $clean[$sanitized] = $sanitized;
+            }
+        }
+
+        ksort($clean);
+
+        return !$clean && $specified ? null : array_values($clean);
+    }
+
+    /**
+     * @param mixed $emails
+     */
+    public static function validRecipientList($emails, bool $scheduled = false): bool
+    {
+        if (!is_string($emails) && !is_array($emails)) {
+            return false;
+        }
+        $lines = is_array($emails) ? $emails : preg_split($scheduled ? '/[\r\n,;]+/' : '/[\r\n,]+/', $emails);
+        $blank = is_array($emails) ? !$emails : trim($emails) === '';
+        $found = false;
+        foreach ($lines as $line) {
+            if (!is_string($line)) {
+                return false;
+            }
+            $email = trim($line);
+            if ($email === '') {
+                continue;
+            }
+            if (self::sanitizeEmail($email) === '' || ($scheduled && !filter_var($email, FILTER_VALIDATE_EMAIL))) {
+                return false;
+            }
+            $found = true;
+        }
+        return $blank || $found;
+    }
+
+    /**
      * @param mixed $emails
      * @return array<int,string>
      */
     public static function sanitizeEmails($emails): array
     {
+        if (!is_array($emails) && !is_string($emails)) {
+            return [];
+        }
         $lines = is_array($emails) ? $emails : preg_split('/[\r\n,]+/', (string) $emails);
         $valid = [];
 
@@ -374,20 +555,33 @@ final class NotificationSettings
      */
     private function normalize(array $settings): array
     {
-        $profile = self::sanitizeProfile((string) ($settings['profile'] ?? self::PROFILE_NORMAL));
-        $events = isset($settings['enabled_events'])
-            ? $this->sanitizeEventKeys((array) $settings['enabled_events'])
+        $profile = self::sanitizeProfile(is_string($settings['profile'] ?? null) ? $settings['profile'] : self::PROFILE_NORMAL);
+        $events = array_key_exists('enabled_events', $settings)
+            ? $this->sanitizeEventKeys(is_array($settings['enabled_events']) ? $settings['enabled_events'] : [])
             : self::profiles()[$profile]['events'];
+
+        $minutes = array_key_exists('digest_custom_interval_minutes', $settings) ? $settings['digest_custom_interval_minutes'] : 60;
+        $valid = (is_int($minutes) || is_string($minutes)) && ctype_digit(trim((string) $minutes));
+        $interval = $valid ? self::sanitizeDigestCustomIntervalMinutes($minutes) : 0;
+        if ($valid && ($settings['digest_cadence'] ?? '') === self::DIGEST_EVERY && $interval !== (int) $minutes) {
+            $interval = 0;
+        }
 
         return [
             'profile' => $profile,
             'enabled_events' => $events,
             'recipients' => self::sanitizeEmails($settings['recipients'] ?? []),
-            'delivery_mode' => self::sanitizeDeliveryMode((string) ($settings['delivery_mode'] ?? self::DELIVERY_IMMEDIATE)),
-            'digest_cadence' => self::sanitizeDigestCadence((string) ($settings['digest_cadence'] ?? self::DIGEST_HOURLY)),
-            'digest_custom_interval_minutes' => self::sanitizeDigestCustomIntervalMinutes($settings['digest_custom_interval_minutes'] ?? 60),
+            'delivery_mode' => !array_key_exists('delivery_mode', $settings) ? self::DELIVERY_IMMEDIATE
+                : (is_string($settings['delivery_mode']) && self::sanitizeDeliveryMode($settings['delivery_mode']) === $settings['delivery_mode']
+                    ? $settings['delivery_mode'] : 'unavailable'),
+            'digest_cadence' => !array_key_exists('digest_cadence', $settings) ? self::DIGEST_HOURLY
+                : (is_string($settings['digest_cadence']) && isset(self::digestCadenceOptions()[$settings['digest_cadence']])
+                    ? $settings['digest_cadence'] : 'unavailable'),
+            'digest_custom_interval_minutes' => $interval,
             'last_saved_at' => is_scalar($settings['last_saved_at'] ?? null) ? (string) $settings['last_saved_at'] : '',
-            'last_saved_by' => max(0, (int) ($settings['last_saved_by'] ?? 0)),
+            'last_saved_by' => (is_int($settings['last_saved_by'] ?? null) || is_string($settings['last_saved_by'] ?? null))
+                && ctype_digit((string) $settings['last_saved_by']) && filter_var($settings['last_saved_by'], FILTER_VALIDATE_INT) !== false
+                ? (int) $settings['last_saved_by'] : 0,
         ];
     }
 
@@ -402,11 +596,14 @@ final class NotificationSettings
 
         foreach ($events as $event) {
             if (!is_scalar($event)) {
+                $this->unreadable['enabled_events'] = true;
                 continue;
             }
 
             $key = (string) $event;
-            if (isset($allowed[$key]) && !in_array($key, $sanitized, true)) {
+            if (!isset($allowed[$key]) && (!self::isAddonEventName($key) || count($sanitized) >= 500)) {
+                $this->unreadable['enabled_events'] = true;
+            } elseif (!in_array($key, $sanitized, true)) {
                 $sanitized[] = $key;
             }
         }
@@ -433,7 +630,7 @@ final class NotificationSettings
         $email = trim($email);
         $sanitized = function_exists('sanitize_email') ? sanitize_email($email) : filter_var($email, FILTER_SANITIZE_EMAIL);
         $sanitized = is_string($sanitized) ? $sanitized : '';
-        if ($sanitized === '') {
+        if ($sanitized === '' || $sanitized !== $email) {
             return '';
         }
 

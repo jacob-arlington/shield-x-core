@@ -23,6 +23,11 @@ final class CleanupReports
             throw new \RuntimeException('session');
         }
         $previous = self::settings();
+        $next = ['cadence'=>$cadence, 'notify'=>$notify, 'due'=>$cadence === 'off' ? 0 : self::next($cadence)];
+        if (!\ShieldX\Core\RequestCache::confirmOptionWrite(self::OPTION, $next, update_option(self::OPTION, $next, false))) {
+            throw new \RuntimeException('database');
+        }
+        wp_clear_scheduled_hook(self::HOOK);
         if ($previous['job']) {
             $job = new DatabaseCleanup();
             $row = DatabaseCleanup::history()[$previous['job']] ?? [];
@@ -30,8 +35,6 @@ final class CleanupReports
                 $job->run($previous['job'], 'cancel');
             }
         }
-        wp_clear_scheduled_hook(self::HOOK);
-        update_option(self::OPTION, ['cadence'=>$cadence,'notify'=>$notify,'due'=>$cadence === 'off' ? 0 : self::next($cadence)], false);
     }
 
     private static function next(string $cadence): int
@@ -55,6 +58,13 @@ final class CleanupReports
             }
             $job = new DatabaseCleanup();
             $job->purge();
+            // Release lost read-only reports, including interrupted multi-batch scans.
+            foreach (DatabaseCleanup::history() as $id => $row) {
+                if ($id !== $config['job'] && !empty($row['scheduled'])
+                    && ($row['phase'] ?? '') === 'scan') {
+                    $job->run((string) $id, 'cancel', [], true);
+                }
+            }
             if (!$enabled) {
                 return;
             }
@@ -62,9 +72,21 @@ final class CleanupReports
                 $s = $job->start(DatabaseCleanup::policy(), true);
                 $config['job'] = $s['job_id'];
                 update_option(self::OPTION, $config, false);
+                if (self::settings()['job'] !== $config['job']) {
+                    $job->run($config['job'], 'cancel', [], true);
+                    throw new \RuntimeException('database');
+                }
             }
             $row = DatabaseCleanup::history()[$config['job']] ?? [];
-            if (!empty($row['scheduled']) && $row['phase'] === 'scan' && !$row['paused']) {
+            if (empty($row['scheduled']) || !empty($row['paused'])) {
+                // No report was produced. Leave interrupted scans for the orphan
+                // cleanup above and allow the next hourly tick to start afresh.
+                $config['job'] = '';
+                $config['due'] = time() + 1800;
+                update_option(self::OPTION, $config, false);
+                return;
+            }
+            if ($row['phase'] === 'scan') {
                 $s = $job->run($config['job'], 'step', [], true);
                 if ($s['phase'] === 'scan') {
                     if (!wp_next_scheduled(self::HOOK)) {

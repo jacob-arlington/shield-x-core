@@ -44,6 +44,9 @@ final class Deactivator
 
         if (!defined('SHIELDX_KEEP_HARDENING_ON_DEACTIVATE') || SHIELDX_KEEP_HARDENING_ON_DEACTIVATE !== true) {
             try {
+                if (!function_exists('is_multisite') || !is_multisite() || is_network_admin()) {
+                    PluginUpdateProtection::remove();
+                }
                 if (\ShieldX\Security\Hardening::removeOwnedMarkers()) {
                     (new \ShieldX\Security\AuditLogger(\ShieldX\Storage\FileStorage::fromWordPress()))->info('hardening.markers_removed');
                 } else {

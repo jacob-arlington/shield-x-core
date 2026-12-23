@@ -11,6 +11,12 @@ use ShieldX\Support\RequestPath;
 
 // phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_fopen,WordPress.WP.AlternativeFunctions.file_system_operations_fwrite,WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Request-time rate limiter uses APCu when available and locked local state files as a shared-hosting fallback.
 
+/**
+ * @phpstan-type RateLimitState array{
+ *     version:int, last_pruned_at:int,
+ *     requests:array<string,array<string,mixed>>, logins:array<string,array<string,mixed>>
+ * }
+ */
 final class RateLimiter
 {
     private const STATE_DIRECTORY = 'cache/rate-limit-state';
@@ -18,6 +24,9 @@ final class RateLimiter
     private const MAX_TRACKED_REQUEST_CLIENTS_PER_SHARD = 256;
     private const MAX_TRACKED_LOGIN_IDENTITIES_PER_SHARD = 256;
     private const MAX_REQUEST_EVENTS_PER_CLIENT = 64;
+    // Keep a full shard of overflowing clients below MAX_STATE_BYTES.
+    private const MAX_REQUEST_OVERFLOW_BUCKETS = 40;
+    private const MAX_BURST_OVERFLOW_BUCKETS = 20;
     private const PRUNE_INTERVAL_SECONDS = 300;
     private const APCU_TTL_SECONDS = 3600;
     private const APCU_MUTEX_TTL_SECONDS = 2;
@@ -147,12 +156,17 @@ final class RateLimiter
             return $base;
         }
 
+        $refresh = $profile === 'global' && self::isWooCommerceRefresh($request);
+        if ($refresh) {
+            $base['profile'] = 'woocommerce_refresh';
+        }
+
         $now = time();
         $key = $profile === 'global'
             ? hash('sha256', $ip)
             : hash('sha256', $ip . '|' . $profile);
 
-        return $this->withState(function (array &$state, bool $writable) use ($base, $ip, $key, $now, $mode, $limit, $windowSeconds, $burstLimit, $burstWindowSeconds, $profile): array {
+        return $this->withState(function (array &$state, bool $writable) use ($base, $ip, $key, $now, $mode, $limit, $windowSeconds, $burstLimit, $burstWindowSeconds, $profile, $refresh): array {
             $this->maybePruneState($state, $now);
             $this->pruneRequestClient($state, $key, $now);
 
@@ -160,20 +174,29 @@ final class RateLimiter
                 ? $state['requests'][$key]
                 : [];
 
-            $currentEventState = $this->requestEventState($client, $now, false);
+            // Keep both histories under one IP lock. Only the short burst is separate.
+            // No session identifiers or user-supplied keys are used for accounting.
+            $refreshState = is_array($client['wc_refresh'] ?? null) ? $client['wc_refresh'] : [];
+            $active = $refresh ? $refreshState : $client;
+            $other = $refresh ? $client : $refreshState;
+            $otherEvents = empty($other['events']) ? [] : self::pruneTimestamps(self::timestampsFrom($other['events']), $now - $windowSeconds);
+            $otherOverflow = self::requestOverflowState($other, 'request', $windowSeconds, $now);
+            $otherCount = count($otherEvents) + $otherOverflow['count'];
+
+            $currentEventState = $this->requestEventState($active, $now, false);
             $currentEvents = $currentEventState['events'];
             $currentWindowEvents = self::pruneTimestamps($currentEvents, $now - $windowSeconds);
             $currentBurstEvents = self::pruneTimestamps($currentEvents, $now - $burstWindowSeconds);
-            $alreadyWindowLimited = count($currentWindowEvents) + (int) $currentEventState['request_overflow_count'] >= $limit;
+            $alreadyWindowLimited = $otherCount + count($currentWindowEvents) + (int) $currentEventState['request_overflow_count'] >= $limit;
             $alreadyBurstLimited = count($currentBurstEvents) + (int) $currentEventState['burst_overflow_count'] >= $burstLimit;
             $eventState = ($alreadyWindowLimited || $alreadyBurstLimited)
                 ? $currentEventState
-                : $this->requestEventState($client, $now, true);
+                : $this->requestEventState($active, $now, true);
             $events = $eventState['events'];
 
             $windowEvents = self::pruneTimestamps($events, $now - $windowSeconds);
             $burstEvents = self::pruneTimestamps($events, $now - $burstWindowSeconds);
-            $count = count($windowEvents) + (int) $eventState['request_overflow_count'] + ($alreadyWindowLimited ? 1 : 0);
+            $count = $otherCount + count($windowEvents) + (int) $eventState['request_overflow_count'] + ($alreadyWindowLimited ? 1 : 0);
             $burstCount = count($burstEvents) + (int) $eventState['burst_overflow_count'] + ($alreadyBurstLimited ? 1 : 0);
             $limited = $alreadyWindowLimited || $alreadyBurstLimited || $count > $limit || $burstCount > $burstLimit;
             $reason = '';
@@ -188,22 +211,23 @@ final class RateLimiter
                     $burstWindowSeconds,
                     $now
                 );
-            } elseif ($count > $limit) {
-                $reason = 'sustained';
-                $retryAfter = self::retryAfterWithOverflow(
-                    $windowEvents,
-                    (int) $eventState['request_overflow_count'],
-                    (int) $eventState['request_overflow_until'],
+            }
+            if ($count > $limit) {
+                $reason = $reason ?: 'sustained';
+                $retryAfter = max($retryAfter, self::retryAfterWithOverflow(
+                    array_merge($windowEvents, $otherEvents),
+                    (int) $eventState['request_overflow_count'] + $otherOverflow['count'],
+                    max((int) $eventState['request_overflow_until'], $otherOverflow['until']),
                     $windowSeconds,
                     $now
-                );
+                ));
             }
 
             $lastLimitedAt = (int) ($client['last_limited_at'] ?? 0);
             $lastReason = (string) ($client['last_reason'] ?? '');
             $logEvent = $limited && ($lastLimitedAt <= $now - 60 || $lastReason !== $reason);
 
-            $updatedClient = array_merge($client, $eventState, [
+            $updatedClient = array_merge($client, $refresh ? ['wc_refresh' => $eventState] : $eventState, [
                 'ip' => $ip,
                 'profile' => $profile,
                 'last_seen' => $now,
@@ -330,7 +354,7 @@ final class RateLimiter
                 unset($state['logins'][$identity['key']]);
 
                 return [];
-            }, 'logins', $identity['key']);
+            }, 'logins', $this->loginShardKey($identity));
         }
     }
 
@@ -364,29 +388,20 @@ final class RateLimiter
             }, 'requests', $key);
         }
 
-        $loginLockoutsRemoved = 0;
-        $ipIdentity = [
-            'key' => hash('sha256', 'ip|' . $ip),
-        ];
-        $loginLockoutsRemoved += (int) $this->withState(function (array &$state) use ($ipIdentity): int {
-            $removed = isset($state['logins'][$ipIdentity['key']]) ? 1 : 0;
-            unset($state['logins'][$ipIdentity['key']]);
+        $clearLogins = static function (array &$state) use ($ip): int {
+            $removed = 0;
+            foreach ($state['logins'] as $identityKey => $identity) {
+                if (is_array($identity) && ($identity['ip'] ?? '') === $ip) {
+                    unset($state['logins'][$identityKey]);
+                    $removed++;
+                }
+            }
 
             return $removed;
-        }, 'logins', $ipIdentity['key']);
-
+        };
+        $loginLockoutsRemoved = (int) $this->withState($clearLogins, 'logins', hash('sha256', 'ip|' . $ip));
         foreach ($this->stateFiles('logins') as $file) {
-            $loginLockoutsRemoved += (int) $this->withStateFile($file, function (array &$state) use ($ip): int {
-                $removed = 0;
-                foreach ($state['logins'] as $identityKey => $identity) {
-                    if (is_array($identity) && (string) ($identity['ip'] ?? '') === $ip) {
-                        unset($state['logins'][$identityKey]);
-                        $removed++;
-                    }
-                }
-
-                return $removed;
-            });
+            $loginLockoutsRemoved += (int) $this->withStateFile($file, $clearLogins);
         }
 
         return [
@@ -396,17 +411,26 @@ final class RateLimiter
         ];
     }
 
+    public function storageDriver(): string
+    {
+        if ($this->apcuAvailable()) {
+            return 'apcu';
+        }
+
+        return $this->directoryWritable($this->stateDirectory()) ? 'file' : 'wordpress_options_fallback';
+    }
+
     /**
      * @return array<string,mixed>
      */
     public function summary(): array
     {
         $now = time();
-        $apcuReady = $this->apcuAvailable();
-        $fileReady = is_dir($this->stateDirectory()) && $this->directoryWritable($this->stateDirectory());
+        $storageDriver = $this->storageDriver();
+        $apcuReady = $storageDriver === 'apcu';
+        $fileReady = $storageDriver === 'file';
         $fallbackReady = function_exists('get_option') && function_exists('update_option') && function_exists('add_option') && function_exists('delete_option');
-        $storageDriver = $apcuReady ? 'apcu' : ($fileReady ? 'file' : 'wordpress_options_fallback');
-        $countersPrecise = !$apcuReady && $fileReady;
+        $countersPrecise = $fileReady;
         $requestTrackedClients = 0;
         $recentLimitedClients = 0;
         $loginTrackedIdentities = 0;
@@ -417,7 +441,7 @@ final class RateLimiter
                 $state = $this->readStateFile($file);
                 $requestTrackedClients += count($state['requests']);
                 foreach ($state['requests'] as $client) {
-                    if (is_array($client) && (int) ($client['last_limited_at'] ?? 0) >= $now - $this->settings->requestWindowSeconds()) {
+                    if (is_array($client) && (int) ($client['last_limited_at'] ?? 0) >= $now - $this->requestWindows($client)[0]) {
                         $recentLimitedClients++;
                     }
                 }
@@ -462,6 +486,31 @@ final class RateLimiter
                 'locked_identities' => $lockedIdentities,
             ],
         ];
+    }
+
+    /**
+     * @param array<string,mixed> $request
+     */
+    private static function isWooCommerceRefresh(array $request): bool
+    {
+        if (($request['method'] ?? '') !== 'POST') {
+            return false;
+        }
+
+        $query = $request['query_string'] ?? '';
+        if (!in_array($query, ['wc-ajax=get_refreshed_fragments', 'wc-ajax=update_order_review'], true)) {
+            return false;
+        }
+
+        // WooCommerce registers these handlers before init. Require its exact
+        // home endpoint and a single action, never an arbitrary URL with a marker.
+        $action = substr($query, strlen('wc-ajax='));
+        if (!function_exists('has_action') || !has_action('wc_ajax_' . $action)) {
+            return false;
+        }
+        $path = wp_parse_url(home_url('/'), PHP_URL_PATH);
+
+        return is_string($path) && ($request['uri'] ?? '') === $path . '?' . $query;
     }
 
     /**
@@ -626,6 +675,9 @@ final class RateLimiter
             return 'unknown';
         }
 
+        if (strlen($packed) === 16 && substr($packed, 0, 12) === str_repeat("\0", 10) . "\xff\xff") {
+            return self::normalizeIp((string) inet_ntop(substr($packed, 12)));
+        }
         if (strlen($packed) === 16) {
             $packed = self::bucketIpv6Address($packed, self::ipv6PrefixBits());
         }
@@ -772,7 +824,10 @@ final class RateLimiter
         $scope = in_array($scope, ['requests', 'logins'], true) ? $scope : 'global';
         $hash = preg_match('/^[a-f0-9]{64}$/', $shardKey) === 1 ? $shardKey : hash('sha256', $shardKey);
 
-        return 'shieldx_rate_limit_' . $scope . '_' . substr($hash, 0, 16);
+        $site = function_exists('get_current_blog_id') ? get_current_blog_id() : 0;
+        $namespace = hash('sha256', ABSPATH . '|' . $this->storage->baseDir() . '|' . $site);
+
+        return 'shieldx_rate_limit_' . $namespace . '_' . $scope . '_' . $hash;
     }
 
     /**
@@ -892,7 +947,7 @@ final class RateLimiter
     }
 
     /**
-     * @return array{version:int,requests:array<string,array<string,mixed>>,logins:array<string,array<string,mixed>>}
+     * @return RateLimitState
      */
     private function fallbackState(string $key): array
     {
@@ -1006,7 +1061,7 @@ final class RateLimiter
     }
 
     /**
-     * @return array{version:int,requests:array<string,array<string,mixed>>,logins:array<string,array<string,mixed>>}
+     * @return RateLimitState
      */
     private function readStateFile(string $file): array
     {
@@ -1034,7 +1089,7 @@ final class RateLimiter
     }
 
     /**
-     * @return array{version:int,requests:array<string,array<string,mixed>>,logins:array<string,array<string,mixed>>}
+     * @return RateLimitState
      */
     private static function emptyState(): array
     {
@@ -1047,7 +1102,7 @@ final class RateLimiter
     }
 
     /**
-     * @return array{version:int,requests:array<string,array<string,mixed>>,logins:array<string,array<string,mixed>>}
+     * @return RateLimitState
      */
     private static function stateFromJson(string $contents): array
     {
@@ -1058,7 +1113,7 @@ final class RateLimiter
 
     /**
      * @param mixed $state
-     * @return array{version:int,requests:array<string,array<string,mixed>>,logins:array<string,array<string,mixed>>}
+     * @return RateLimitState
      */
     private static function stateFromValue($state): array
     {
@@ -1075,17 +1130,25 @@ final class RateLimiter
     }
 
     /**
-     * @param array{version:int,requests:array<string,array<string,mixed>>,logins:array<string,array<string,mixed>>} $state
+     * @param RateLimitState $state
      */
     private function pruneState(array &$state, int $now): void
     {
-        $requestCutoff = $now - max($this->settings->requestWindowSeconds(), $this->settings->burstWindowSeconds());
         foreach ($state['requests'] as $key => $client) {
             if (!is_array($client)) {
                 unset($state['requests'][$key]);
                 continue;
             }
 
+            $requestCutoff = $now - max($this->requestWindows($client));
+            if (isset($client['wc_refresh'])) {
+                $refresh = $this->requestEventState((array) $client['wc_refresh'], $now, false);
+                if ($refresh['events'] || $refresh['request_overflow_count'] || $refresh['burst_overflow_count']) {
+                    $client['wc_refresh'] = $refresh;
+                } else {
+                    unset($client['wc_refresh']);
+                }
+            }
             $eventState = $this->requestEventState($client, $now, false);
             $events = $eventState['events'];
             $lastSeen = (int) ($client['last_seen'] ?? 0);
@@ -1093,6 +1156,7 @@ final class RateLimiter
 
             if (
                 empty($events)
+                && empty($client['wc_refresh'])
                 && (int) $eventState['request_overflow_count'] === 0
                 && (int) $eventState['burst_overflow_count'] === 0
                 && $lastSeen < $requestCutoff
@@ -1134,7 +1198,7 @@ final class RateLimiter
      * Keep pruning off the hot path for most requests. Each shard prunes at most
      * once per interval, so traffic for one client no longer scans every client.
      *
-     * @param array{version:int,requests:array<string,array<string,mixed>>,logins:array<string,array<string,mixed>>} $state
+     * @param RateLimitState $state
      */
     private function maybePruneState(array &$state, int $now): void
     {
@@ -1148,7 +1212,7 @@ final class RateLimiter
     }
 
     /**
-     * @param array{version:int,requests:array<string,array<string,mixed>>,logins:array<string,array<string,mixed>>} $state
+     * @param RateLimitState $state
      */
     private function pruneRequestClient(array &$state, string $key, int $now): void
     {
@@ -1162,25 +1226,39 @@ final class RateLimiter
         );
     }
 
+    /** @return array{int,int} */
+    private function requestWindows(array $client): array
+    {
+        $profile = $client['profile'] ?? 'global';
+        if (is_string($profile) && $profile !== 'global') {
+            $settings = $this->settings->endpointProfile($profile);
+            if ($settings['enabled']) {
+                return [$settings['window_seconds'], $settings['burst_window_seconds']];
+            }
+        }
+
+        return [$this->settings->requestWindowSeconds(), $this->settings->burstWindowSeconds()];
+    }
+
     /**
      * Keep raw request timestamps bounded without under-counting a configured
-     * limit above the in-memory timestamp budget. Overflowed timestamps are
-     * counted conservatively until the newest discarded timestamp has expired.
+     * limit above the in-memory timestamp budget. Overflowed timestamps move to
+     * short time buckets which expire one by one, so a steady client below the
+     * limit is not charged for requests that already left the window.
      *
      * @param array<string,mixed> $client
-     * @return array{events:array<int,int>,request_overflow_count:int,request_overflow_until:int,burst_overflow_count:int,burst_overflow_until:int}
+     * @return array{events:array<int,int>,request_overflow_count:int,request_overflow_until:int,request_overflow_buckets:array<int,int>,burst_overflow_count:int,burst_overflow_until:int,burst_overflow_buckets:array<int,int>}
      */
     private function requestEventState(array $client, int $now, bool $append): array
     {
-        $requestWindow = $this->settings->requestWindowSeconds();
-        $burstWindow = $this->settings->burstWindowSeconds();
+        [$requestWindow, $burstWindow] = $this->requestWindows($client);
         $retentionWindow = max($requestWindow, $burstWindow);
         $events = self::pruneTimestamps(
             self::timestampsFrom($client['events'] ?? []),
             $now - $retentionWindow
         );
-        $requestOverflow = self::requestOverflowState($client, 'request', $now);
-        $burstOverflow = self::requestOverflowState($client, 'burst', $now);
+        $requestOverflow = self::requestOverflowState($client, 'request', $requestWindow, $now);
+        $burstOverflow = self::requestOverflowState($client, 'burst', $burstWindow, $now);
 
         if ($append) {
             $events[] = $now;
@@ -1193,8 +1271,8 @@ final class RateLimiter
             $events = array_slice($events, -self::MAX_REQUEST_EVENTS_PER_CLIENT);
 
             foreach ($discarded as $timestamp) {
-                $requestOverflow = self::addRequestOverflow($requestOverflow, $timestamp, $requestWindow, $now);
-                $burstOverflow = self::addRequestOverflow($burstOverflow, $timestamp, $burstWindow, $now);
+                $requestOverflow = self::addRequestOverflow($requestOverflow, $timestamp, $requestWindow, $now, self::MAX_REQUEST_OVERFLOW_BUCKETS);
+                $burstOverflow = self::addRequestOverflow($burstOverflow, $timestamp, $burstWindow, $now, self::MAX_BURST_OVERFLOW_BUCKETS);
             }
         }
 
@@ -1202,60 +1280,70 @@ final class RateLimiter
             'events' => $events,
             'request_overflow_count' => (int) $requestOverflow['count'],
             'request_overflow_until' => (int) $requestOverflow['until'],
+            'request_overflow_buckets' => $requestOverflow['buckets'],
             'burst_overflow_count' => (int) $burstOverflow['count'],
             'burst_overflow_until' => (int) $burstOverflow['until'],
+            'burst_overflow_buckets' => $burstOverflow['buckets'],
         ];
     }
 
     /**
      * @param array<string,mixed> $client
-     * @return array{count:int,until:int}
+     * @return array{count:int,until:int,buckets:array<int,int>}
      */
-    private static function requestOverflowState(array $client, string $prefix, int $now): array
+    private static function requestOverflowState(array $client, string $prefix, int $windowSeconds, int $now): array
     {
-        $count = max(0, (int) ($client[$prefix . '_overflow_count'] ?? 0));
-        $until = max(0, (int) ($client[$prefix . '_overflow_until'] ?? 0));
-
-        if ($count === 0 || $until < $now) {
-            return [
-                'count' => 0,
-                'until' => 0,
-            ];
+        $stored = $client[$prefix . '_overflow_buckets'] ?? null;
+        if (!is_array($stored)) {
+            // State written before buckets existed keeps its original expiry.
+            $count = max(0, (int) ($client[$prefix . '_overflow_count'] ?? 0));
+            $until = max(0, (int) ($client[$prefix . '_overflow_until'] ?? 0));
+            $stored = $count > 0 ? [$until - $windowSeconds => $count] : [];
         }
 
-        return [
-            'count' => $count,
-            'until' => $until,
-        ];
+        $overflow = ['count' => 0, 'until' => 0, 'buckets' => []];
+        foreach ($stored as $newest => $count) {
+            $newest = (int) $newest;
+            $count = is_numeric($count) ? (int) $count : 0;
+            if ($count < 1 || $newest < $now - $windowSeconds) {
+                continue;
+            }
+            $overflow['buckets'][$newest] = $count;
+            $overflow['count'] = $count > PHP_INT_MAX - $overflow['count'] ? PHP_INT_MAX : $overflow['count'] + $count;
+            $overflow['until'] = max($overflow['until'], $newest > PHP_INT_MAX - $windowSeconds ? PHP_INT_MAX : $newest + $windowSeconds);
+        }
+
+        return $overflow;
     }
 
     /**
-     * @param array{count:int,until:int} $overflow
-     * @return array{count:int,until:int}
+     * Buckets are keyed by the last second they cover, so a request is never
+     * forgotten early and is kept at most one bucket length too long.
+     *
+     * @param array{count:int,until:int,buckets:array<int,int>} $overflow
+     * @return array{count:int,until:int,buckets:array<int,int>}
      */
-    private static function addRequestOverflow(array $overflow, int $timestamp, int $windowSeconds, int $now): array
+    private static function addRequestOverflow(array $overflow, int $timestamp, int $windowSeconds, int $now, int $maxBuckets): array
     {
         if ($timestamp < $now - $windowSeconds) {
             return $overflow;
         }
 
-        $count = (int) $overflow['count'];
-        if ($count < PHP_INT_MAX) {
-            $count++;
-        }
-
-        $expires = $timestamp > PHP_INT_MAX - $windowSeconds
-            ? PHP_INT_MAX
-            : $timestamp + $windowSeconds;
+        $length = max(1, (int) ceil($windowSeconds / $maxBuckets));
+        $newest = $timestamp > PHP_INT_MAX - $length - $windowSeconds
+            ? PHP_INT_MAX - $windowSeconds
+            : intdiv($timestamp, $length) * $length + $length - 1;
+        $overflow['buckets'][$newest] = min(PHP_INT_MAX - 1, $overflow['buckets'][$newest] ?? 0) + 1;
 
         return [
-            'count' => $count,
-            'until' => max((int) $overflow['until'], $expires),
+            'count' => min(PHP_INT_MAX - 1, $overflow['count']) + 1,
+            'until' => max($overflow['until'], $newest + $windowSeconds),
+            'buckets' => $overflow['buckets'],
         ];
     }
 
     /**
-     * @param array{version:int,requests:array<string,array<string,mixed>>,logins:array<string,array<string,mixed>>} $state
+     * @param RateLimitState $state
      */
     private function pruneLoginIdentity(array &$state, string $key, int $now): void
     {
@@ -1304,7 +1392,7 @@ final class RateLimiter
                     'retry_after' => $locked ? max(1, $lockoutUntil - $now) : 0,
                     'failures' => count($failures),
                 ];
-            }, 'logins', $identity['key']);
+            }, 'logins', $this->loginShardKey($identity));
 
             $isHardLockBucket = ($identity['bucket'] ?? '') !== 'username';
             if (!$isHardLockBucket && $status['failures'] > 3 * $this->settings->loginFailureLimit()) {
@@ -1384,7 +1472,7 @@ final class RateLimiter
                     'failures' => $reportedFailures,
                     'report_pressure' => $report,
                 ];
-            }, 'logins', $identity['key']);
+            }, 'logins', $this->loginShardKey($identity));
 
             $isHardLockBucket = ($identity['bucket'] ?? '') !== 'username';
             if (!empty($record['report_pressure']) && $this->logger) {
@@ -1401,7 +1489,7 @@ final class RateLimiter
     }
 
     /**
-     * @param array{version:int,requests:array<string,array<string,mixed>>,logins:array<string,array<string,mixed>>} $state
+     * @param RateLimitState $state
      */
     private function capState(array &$state, string $protectedScope = '', string $protectedKey = '', int $now = 0): void
     {
@@ -1485,14 +1573,19 @@ final class RateLimiter
      */
     private function requestEntryPriority(array $entry, int $now): array
     {
-        $window = max($this->settings->requestWindowSeconds(), $this->settings->burstWindowSeconds());
+        [$requestWindow, $burstWindow] = $this->requestWindows($entry);
+        $window = max($requestWindow, $burstWindow);
         $events = self::pruneTimestamps(self::timestampsFrom($entry['events'] ?? []), $now - $window);
-        $requestOverflow = self::requestOverflowState($entry, 'request', $now);
-        $burstOverflow = self::requestOverflowState($entry, 'burst', $now);
+        $requestOverflow = self::requestOverflowState($entry, 'request', $requestWindow, $now);
+        $burstOverflow = self::requestOverflowState($entry, 'burst', $burstWindow, $now);
         $activeEvents = count($events) + max(
             (int) $requestOverflow['count'],
             (int) $burstOverflow['count']
         );
+        if (isset($entry['wc_refresh'])) {
+            $refresh = $this->requestEventState((array) $entry['wc_refresh'], $now, false);
+            $activeEvents += count($refresh['events']) + max($refresh['request_overflow_count'], $refresh['burst_overflow_count']);
+        }
         $lastLimited = (int) ($entry['last_limited_at'] ?? 0);
         $limited = $lastLimited >= $now - $window;
 
@@ -1571,7 +1664,7 @@ final class RateLimiter
 
         $oldest = min($events);
 
-        return max(1, ($oldest + $windowSeconds) - $now);
+        return max(1, ($oldest + $windowSeconds) - $now + 1);
     }
 
     /**
@@ -1582,10 +1675,20 @@ final class RateLimiter
         $retryAfter = self::retryAfter($events, $windowSeconds, $now);
 
         if ($overflowCount > 0 && $overflowUntil >= $now) {
-            $retryAfter = max($retryAfter, max(1, $overflowUntil - $now));
+            $retryAfter = max($retryAfter, max(1, $overflowUntil - $now + 1));
         }
 
         return $retryAfter;
+    }
+
+    private function loginShardKey(array $identity): string
+    {
+        // APCu cannot enumerate a site's shards. Keep paired lockouts with the IP for clearIp().
+        if ($identity['bucket'] === 'combined' && $identity['ip'] !== 'unknown' && $this->apcuAvailable()) {
+            return hash('sha256', 'ip|' . $identity['ip']);
+        }
+
+        return $identity['key'];
     }
 
     /**

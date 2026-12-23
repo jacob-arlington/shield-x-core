@@ -61,6 +61,7 @@ final class HardeningSettings
             'response_headers' => $this->responseHeaders(),
             'generic_login_errors' => $this->genericLoginErrors(),
             'block_xmlrpc' => $this->blockXmlRpc(),
+            'allow_jetpack_xmlrpc' => $this->xmlRpcMode() === 'trusted',
             'disable_pingbacks' => $this->disablePingbacks(),
             'disable_admin_scripts_concatenation' => $this->disableAdminScriptsConcatenation(),
             'block_author_scans' => $this->blockAuthorScans(),
@@ -175,6 +176,15 @@ final class HardeningSettings
         return $this->settings['block_xmlrpc'];
     }
 
+    public function xmlRpcMode(): string
+    {
+        if (!$this->blockXmlRpc()) {
+            return 'allow';
+        }
+
+        return $this->settings['allow_jetpack_xmlrpc'] ? 'trusted' : 'block';
+    }
+
     public function disablePingbacks(): bool
     {
         return $this->settings['disable_pingbacks'];
@@ -245,15 +255,14 @@ final class HardeningSettings
     /**
      * @param array<string,mixed>|null $advancedSettings
      */
-    public function save(bool $hideSignature, bool $adminGateEnabled, string $adminGateKey, bool $forceSslEnabled, bool $disableFileEdit, array $responseHeaders, ?array $advancedSettings = null): void
+    public function save(bool $hideSignature, bool $adminGateEnabled, string $adminGateKey, bool $forceSslEnabled, bool $disableFileEdit, array $responseHeaders, ?array $advancedSettings = null): bool
     {
         $advancedSettings = $advancedSettings === null ? $this->advancedSettings() : $advancedSettings;
-        $adminGateKey = self::sanitizeAdminGateKey($adminGateKey);
-        if ($adminGateKey === '' || ($adminGateEnabled && self::isReservedAdminGateKey($adminGateKey))) {
+        if (!self::isValidAdminGateKey($adminGateKey) || ($adminGateEnabled && self::isReservedAdminGateKey($adminGateKey))) {
             throw new \InvalidArgumentException('A valid unique SHIELD-X admin gate keyword is required.');
         }
 
-        $this->settings = self::normalize(array_merge([
+        $next = self::normalize(array_merge([
             'hide_wordpress_signature' => $hideSignature,
             'force_ssl_enabled' => $forceSslEnabled,
             'disable_file_edit' => $disableFileEdit,
@@ -263,10 +272,15 @@ final class HardeningSettings
         ], $advancedSettings));
 
         if (function_exists('update_option')) {
-            update_option(self::OPTION_NAME, $this->settings, false);
+            $updated = update_option(self::OPTION_NAME, $next, false);
+            if (!RequestCache::confirmOptionWrite(self::OPTION_NAME, $next, $updated)) {
+                return false;
+            }
         }
 
+        $this->settings = $next;
         RequestCache::rememberOption(self::class, self::OPTION_NAME, $this);
+        return true;
     }
 
     /**
@@ -292,6 +306,8 @@ final class HardeningSettings
             'block_xmlrpc' => array_key_exists('block_xmlrpc', $settings)
                 ? self::toBool($settings['block_xmlrpc'])
                 : false,
+            'allow_jetpack_xmlrpc' => self::toBool($settings['block_xmlrpc'] ?? false)
+                && self::toBool($settings['allow_jetpack_xmlrpc'] ?? false),
             'disable_pingbacks' => array_key_exists('disable_pingbacks', $settings)
                 ? self::toBool($settings['disable_pingbacks'])
                 : false,
@@ -350,7 +366,7 @@ final class HardeningSettings
 
     public static function isValidAdminGateKey(string $key): bool
     {
-        return self::sanitizeAdminGateKey($key) !== '';
+        return preg_match('/^[a-z0-9_-]{3,48}$/D', $key) === 1;
     }
 
     private static function sanitizeAdminGateKey(string $key): string
@@ -395,6 +411,7 @@ final class HardeningSettings
     {
         return [
             'block_xmlrpc' => $this->blockXmlRpc(),
+            'allow_jetpack_xmlrpc' => $this->xmlRpcMode() === 'trusted',
             'generic_login_errors' => $this->genericLoginErrors(),
             'disable_pingbacks' => $this->disablePingbacks(),
             'disable_admin_scripts_concatenation' => $this->disableAdminScriptsConcatenation(),

@@ -6,6 +6,7 @@ namespace ShieldX\Core;
 
 defined('ABSPATH') || exit;
 
+use ShieldX\Scanner\ScheduledScanRunner;
 use ShieldX\Scanner\ScheduledScanSettings;
 use ShieldX\Maintenance\BackupStorageSettings;
 use ShieldX\Maintenance\ScopedChangeBackup;
@@ -18,6 +19,8 @@ use ShieldX\Maintenance\RestorePointSettings;
 use ShieldX\Maintenance\RestorePointManager;
 use ShieldX\Maintenance\ExperimentalGuardedRateReadiness;
 use ShieldX\Maintenance\TargetedOptionBackup;
+use ShieldX\Maintenance\ScheduledBackupRunner;
+use ShieldX\Maintenance\ScheduledRestorePointRunner;
 use ShieldX\Maintenance\ScheduledBackupSettings;
 use ShieldX\Maintenance\ScheduledRestorePointSettings;
 use ShieldX\Security\Hardening;
@@ -58,7 +61,7 @@ final class SettingsPortability
             'backup_storage' => self::backupStorageExport(BackupStorageSettings::fromWordPress()->all()),
             'login_security' => self::loginSecurityExport(LoginSecuritySettings::fromWordPress()->all(), $includeSiteSecrets),
             'human_challenge' => self::humanChallengeExport(HumanChallengeSettings::fromWordPress(), $includeSiteSecrets),
-            'restore_policy' => RestorePointSettings::fromWordPress()->all(),
+            'restore_policy' => array_diff_key(RestorePointSettings::fromWordPress()->all(), ['allow_full_site_snapshots' => true]),
             'file_types' => FileTypeSettings::fromWordPress()->all(),
             'notifications' => NotificationSettings::fromWordPress()->export(),
         ];
@@ -141,6 +144,9 @@ final class SettingsPortability
             ];
         }
 
+        if (!self::validModuleShapes($settings)) {
+            return ['ok' => false, 'message' => 'A settings module has an invalid format. No settings were changed.', 'modules' => []];
+        }
         $replace = $mode === 'replace';
         $modules = [];
 
@@ -224,7 +230,7 @@ final class SettingsPortability
         if (self::wouldDisableRequiredTwoFactor($settings) && !self::currentAdminHasTwoFactor()) {
             return [
                 'ok' => false,
-                'message' => 'Settings import cannot disable required admin 2FA until the current administrator is enrolled.',
+                'message' => 'This import lists no roles that require 2FA. Enroll your administrator account in 2FA before importing these settings, even if the role list is unchanged.',
                 'modules' => [],
             ];
         }
@@ -351,7 +357,7 @@ final class SettingsPortability
 
         $result = [
             'ok' => true,
-            'message' => 'Imported settings for: ' . implode(', ', $modules) . '.',
+            'message' => 'Imported settings for: ' . implode(', ', $modules) . '.' . self::snapshotConsentNotice($settings),
             'modules' => $modules,
         ];
         if ($hardening !== null && $hardening['backup'] === null) {
@@ -364,8 +370,30 @@ final class SettingsPortability
         return $result;
     }
 
+    private static function snapshotConsentNotice(array $settings): string
+    {
+        return is_array($settings['restore_policy'] ?? null) && array_key_exists('allow_full_site_snapshots', $settings['restore_policy'])
+            ? ' Full-site snapshot permission is site-specific. The local choice was preserved.'
+            : '';
+    }
+
+    private static function validModuleShapes(array $settings): bool
+    {
+        foreach ($settings as $module => $incoming) {
+            if (is_string($module) && !is_array($incoming)
+                && (in_array($module, ['hardening', 'waf', 'lockdown', 'rate_limit'], true)
+                    || self::importOptionDefinition($module) !== null)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static function importRuntimeSettings(array $settings, bool $replace, string $nonceAction, string $nonce): array
     {
+        if (!self::validModuleShapes($settings)) {
+            return ['ok' => false, 'message' => 'A settings module has an invalid format. No settings were changed.', 'modules' => []];
+        }
         $policy = RestorePointSettings::fromWordPress();
         $protect = $policy->enabled();
         $modules = [];
@@ -407,13 +435,15 @@ final class SettingsPortability
             if ($modules === []) {
                 return ['ok' => false, 'message' => 'No supported settings modules were found in the import file.', 'modules' => []];
             }
+            $consent = self::snapshotConsentNotice($settings);
             if ($scopes === [] && $files['files'] === []) {
-                return ['ok' => true, 'message' => 'Settings already match the import.', 'modules' => $modules];
+                $message = $consent === '' ? 'Settings already match the import.' : 'Portable settings already match.' . $consent;
+                return ['ok' => true, 'message' => $message . self::importScheduleNotice($modules), 'modules' => $modules];
             }
             $userId = (int) get_current_user_id();
             if ($protect && BackupStorageSettings::fromWordPress()->usesGoogle()) {
                 $id = RemoteSettingsSave::queueImport($files, $scopes, $modules, $userId);
-                return ['ok' => true, 'message' => 'The import is waiting for its Google Drive backup.', 'modules' => [], 'rate_save_id' => $id];
+                return ['ok' => true, 'message' => 'The import is waiting for its Google Drive backup.' . $consent, 'modules' => [], 'rate_save_id' => $id];
             }
             if ($protect) {
                 $point = ScopedChangeBackup::prepare($files['files'], $userId, null, [], RestorePointManager::SETTINGS_IMPORT, null, null, $scopes);
@@ -436,14 +466,100 @@ final class SettingsPortability
                 fclose($point['lock']);
             }
         }
-        $message = 'Imported settings for: ' . implode(', ', $modules) . '.';
+        $message = 'Imported settings for: ' . implode(', ', $modules) . '.' . $consent . self::importScheduleNotice($modules);
         return $protect
             ? ['ok' => true, 'message' => $message, 'modules' => $modules]
             : ['ok' => true, 'message' => $message . ' Automatic restore points were disabled.', 'modules' => $modules, 'targeted_status' => 'unprotected'];
     }
 
+    public static function importScheduleNotice(array $modules, string $scanType = ''): string
+    {
+        if (!function_exists('wp_get_scheduled_event')) {
+            return '';
+        }
+        $notices = [];
+        $tasks = [];
+        if (in_array('scheduled_backups', $modules, true)) {
+            $settings = ScheduledBackupSettings::fromWordPress();
+            $events = SchedulerBridge::recurringEvents(ScheduledBackupRunner::HOOK);
+            if (count($events) > 1) {
+                $notices[] = 'Database backups have multiple recurring WordPress timers.';
+            }
+            $tasks['Database backups'] = [$settings->enabled(), $settings->recurrence(), reset($events)];
+        }
+        if (in_array('scheduled_restore_points', $modules, true)) {
+            $settings = ScheduledRestorePointSettings::fromWordPress();
+            $events = SchedulerBridge::recurringEvents(ScheduledRestorePointRunner::HOOK);
+            if (count($events) > 1) {
+                $notices[] = 'Restore points have multiple recurring WordPress timers.';
+            }
+            $tasks['Restore points'] = [$settings->enabled(), $settings->recurrence(), reset($events)];
+        }
+        if (in_array('scheduled_scans', $modules, true)) {
+            $settings = ScheduledScanSettings::fromWordPress();
+            foreach (ScheduledScanSettings::types() as $type) {
+                if ($scanType !== '' && $type !== $scanType) {
+                    continue;
+                }
+                $events = ScheduledScanRunner::recurringEvents($type);
+                $label = ucfirst($type) . ' scans';
+                if (count($events) > 1) {
+                    $notices[] = $label . ' have multiple recurring WordPress timers.';
+                }
+                $tasks[$label] = [$settings->enabled($type), $settings->recurrence($type), reset($events)];
+            }
+        }
+        $intervals = ['hourly' => 3600, 'twicedaily' => 43200, 'daily' => 86400, 'weekly' => 604800];
+        foreach ($tasks as $label => [$enabled, $recurrence, $event]) {
+            $interval = $intervals[$recurrence] ?? 0;
+            if (!$enabled) {
+                if ($event) {
+                    $notices[] = $label . ' still have a WordPress timer.';
+                }
+            } elseif (!$event || empty($event->schedule)) {
+                $notices[] = $label . ' have no recurring WordPress timer.';
+            } elseif (!self::validTimerInterval($event->interval ?? null)) {
+                $notices[] = $label . ' have an invalid timer interval.';
+            } elseif ($event->schedule !== $recurrence || !$interval || (int) $event->interval !== $interval) {
+                $minutes = (int) ($event->interval ?? 0) / 60;
+                $notices[] = $label . ' still run every ' . $minutes . ' minutes instead of ' . $recurrence . '.';
+            } elseif ((int) ($event->timestamp ?? 0) < time() - 60 || (int) $event->timestamp > time() + $interval + 60) {
+                $notices[] = $label . ' have a missing or delayed next run.';
+            }
+        }
+        $message = $notices === [] ? '' : ' ' . implode(' ', $notices) . ' Review these tasks in Scheduler.';
+        if (in_array('notifications', $modules, true)) {
+            $settings = NotificationSettings::fromWordPress();
+            $event = wp_get_scheduled_event(NotificationManager::DIGEST_CRON_HOOK);
+            if (NotificationDigestQueue::resetPending()) {
+                $message .= ' Pending email alerts could not be cleared. Review Notifications and database access.';
+            }
+            $recurrence = $settings->digestRecurrence();
+            $interval = $recurrence === NotificationSettings::DIGEST_CUSTOM_RECURRENCE
+                ? $settings->digestCustomIntervalMinutes() * 60 : ($intervals[$recurrence] ?? 0);
+            $matches = $event && $event->schedule === $recurrence
+                && $interval > 0 && self::validTimerInterval($event->interval ?? null) && (int) $event->interval === $interval
+                && (int) ($event->timestamp ?? 0) > 0 && (int) $event->timestamp <= time() + $interval + 60;
+            $timers = NotificationManager::digestTimerTimestamps();
+            if ($settings->digestEnabled() ? (!$matches || count($timers) !== 1) : (bool) $timers) {
+                $message .= ' The WordPress digest timer differs from the imported settings. Review Notifications and cron.';
+            }
+        }
+        return $message;
+    }
+
+    private static function validTimerInterval($value): bool
+    {
+        return (is_int($value) || is_string($value)) && ctype_digit((string) $value)
+            && (string) (int) $value === (string) $value && (int) $value > 0;
+    }
+
     public static function finishRuntimeImport(array $modules): void
     {
+        // A suspended add-on has no import listener. Its saved queue still belongs to Core.
+        if (in_array('notifications', $modules, true)) {
+            NotificationManager::fromWordPress()->reconcileDigestQueue();
+        }
         if ($modules !== ['waf']) {
             SchedulerBridge::refresh();
         }
@@ -477,6 +593,73 @@ final class SettingsPortability
         ][$module] ?? null;
     }
 
+    private static function validateChallenge(array &$values, array $base): void
+    {
+        self::validateSwitches($values, ['login_enabled', 'login_fullscreen_enabled', 'password_reset_enabled', 'waf_enabled']);
+        $fields = ['provider', 'fail_behavior', 'endpoint_url', 'site_key'];
+        foreach ($fields as $field) {
+            if (array_key_exists($field, $values) && !is_string($values[$field])) {
+                throw new \InvalidArgumentException('Invalid Human Challenge setting.');
+            }
+        }
+        $normalized = HumanChallengeSettings::normalize(array_replace($base, $values));
+        foreach ($fields as $field) {
+            if (isset($values[$field]) && $normalized[$field] !== trim($values[$field])) {
+                throw new \InvalidArgumentException('Invalid Human Challenge setting.');
+            }
+        }
+    }
+
+    private static function validateSwitches(array &$values, array $fields): void
+    {
+        foreach ($fields as $field) {
+            if (!array_key_exists($field, $values)) {
+                continue;
+            }
+            $value = $values[$field];
+            if (!is_bool($value)) {
+                $value = is_string($value) || is_int($value) ? trim((string) $value) : '';
+                $value = $value === '' ? null : filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+            }
+            if ($value === null) {
+                throw new \InvalidArgumentException('Invalid settings switch.');
+            }
+            $values[$field] = $value;
+        }
+    }
+
+    private static function validateLoginSettings(array &$values): void
+    {
+        self::validateSwitches($values, ['enabled', 'session_policy_enabled', 'magic_login_enabled']);
+        foreach (['two_factor_required_roles', 'session_protected_roles'] as $field) {
+            if (array_key_exists($field, $values) && !LoginSecuritySettings::validRoleList($values[$field])) {
+                throw new \InvalidArgumentException('Invalid login security role list.');
+            }
+        }
+        if (!array_key_exists('recovery_email', $values) || $values['recovery_email'] === '') {
+            return;
+        }
+        $email = $values['recovery_email'];
+        if (!is_string($email) || LoginSecuritySettings::isAdminEmail($email) || !filter_var(trim($email), FILTER_VALIDATE_EMAIL)
+            || (function_exists('sanitize_email') && sanitize_email(trim($email)) !== trim($email))) {
+            throw new \InvalidArgumentException('Invalid recovery email address.');
+        }
+    }
+
+    private static function validateDurations(array $values): void
+    {
+        foreach (['session_maximum_age' => [3600, 2592000], 'session_idle_timeout' => [900, 604800], 'timeout_seconds' => [2, 20]] as $field => [$min, $max]) {
+            if (!array_key_exists($field, $values)) {
+                continue;
+            }
+            $seconds = $values[$field];
+            if ((!is_int($seconds) && !is_string($seconds)) || !ctype_digit((string) $seconds)
+                || (int) $seconds < $min || (int) $seconds > $max) {
+                throw new \InvalidArgumentException('Invalid timeout in seconds.');
+            }
+        }
+    }
+
     private static function planImportOption(array $definition, array $incoming, bool $replace): ?array
     {
         [$class, $fields] = $definition;
@@ -496,21 +679,82 @@ final class SettingsPortability
         };
         $raw = get_option($name, []);
         $before = $normalize(is_array($raw) ? $raw : []);
-        $base = ($replace || $class === BackupStorageSettings::class) ? [] : $before;
+        $base = $replace ? [] : $before;
         $update = self::allowKeys($incoming, $fields);
+        if ($class === LoginSecuritySettings::class) {
+            self::validateLoginSettings($update);
+        }
+        self::validateDurations($update);
+        if ($class === HumanChallengeSettings::class) {
+            self::validateChallenge($update, $base);
+        }
+        if ($class === BackupStorageSettings::class && array_key_exists('mode', $update)
+            && (!is_string($update['mode']) || BackupStorageSettings::sanitizeMode($update['mode']) !== strtolower(trim($update['mode'])))) {
+            throw new \InvalidArgumentException('Invalid backup destination.');
+        }
+        if ($class === FileTypeSettings::class && !FileTypeSettings::validSelections($update)) {
+            throw new \InvalidArgumentException('Invalid file type selection.');
+        }
+        if ($class === NotificationSettings::class) {
+            self::validateNotificationEvents($update, $base);
+        }
+        if (array_key_exists('recipients', $update)
+            && !NotificationSettings::validRecipientList($update['recipients'], $class !== NotificationSettings::class)) {
+            throw new \InvalidArgumentException('Invalid notification recipient list.');
+        }
+        if (($class === ScheduledBackupSettings::class || $class === ScheduledRestorePointSettings::class)
+            && !$class::validUpdate($update)) {
+            throw new \InvalidArgumentException('Invalid maintenance schedule.');
+        }
         if (isset($definition[2])) {
-            foreach ((array) ($incoming['sections'] ?? []) as $type => $section) {
-                if (in_array($type, ScheduledScanSettings::types(), true) && is_array($section)) {
-                    $update['sections'][$type] = self::allowKeys($section, $definition[2]);
+            if (!array_key_exists('sections', $incoming)) {
+                $incoming['sections'] = [ScheduledScanSettings::TYPE_FILE => $update];
+            }
+            if (!is_array($incoming['sections'])) {
+                throw new \InvalidArgumentException('Invalid scan schedule.');
+            }
+            foreach ($incoming['sections'] as $type => $section) {
+                if (!in_array($type, ScheduledScanSettings::types(), true) || !is_array($section)
+                    || !ScheduledScanSettings::validSection($type, $section)) {
+                    throw new \InvalidArgumentException('Invalid scan schedule.');
                 }
+                $update['sections'][$type] = self::allowKeys($section, $definition[2]);
             }
             foreach ((array) ($update['sections'] ?? []) as $type => $section) {
+                if (array_key_exists('recipients', $section) && !NotificationSettings::validRecipientList($section['recipients'], true)) {
+                    throw new \InvalidArgumentException('Invalid scan report recipient list.');
+                }
                 $base['sections'][$type] = array_replace((array) ($base['sections'][$type] ?? []), $section);
             }
             unset($update['sections']);
         }
-        $desired = $normalize(array_replace($base, $update));
-        return ScopedOptionChange::plan($name, $before, $desired, $normalize);
+        $merged = array_replace($base, $update);
+        if ($class === RestorePointSettings::class && !RestorePointSettings::validPathTypes($update)) {
+            throw new \InvalidArgumentException('Invalid restore point paths.');
+        }
+        if ($class === RestorePointSettings::class && $replace && !array_key_exists('retention_mode', $merged)
+            && array_key_exists('retention_count', $merged)) {
+            // Count-only replacement imports follow the direct policy writer, unlike legacy stored rows.
+            $merged['retention_mode'] = 'count';
+        }
+        if ($class === RestorePointSettings::class && !RestorePointSettings::validSwitches($update)) {
+            throw new \InvalidArgumentException('Invalid restore point switch.');
+        }
+        if ($class === RestorePointSettings::class && !RestorePointSettings::validRetention($merged)) {
+            throw new \InvalidArgumentException('Invalid restore point retention policy.');
+        }
+        $desired = $normalize($merged);
+        if ($class === RestorePointSettings::class && array_key_exists('default_paths', $update)
+            && $update['default_paths'] !== [] && !$desired['default_paths']) {
+            throw new \InvalidArgumentException('Invalid restore point paths.');
+        }
+        $required = [];
+        if ($class === NotificationSettings::class && $before['profile'] !== $desired['profile']
+            && !array_key_exists('enabled_events', (array) $raw)) {
+            // A profile change alters inherited subscriptions even if the portable list did not change.
+            $required['enabled_events'] = $desired['enabled_events'];
+        }
+        return ScopedOptionChange::plan($name, $before, $desired, $normalize, $required);
     }
 
     /**
@@ -551,6 +795,9 @@ final class SettingsPortability
                     continue;
                 }
 
+                if ($type === ScheduledScanSettings::TYPE_FILE && !ScheduledScanSettings::validSection($type, ['scopes' => $section['scopes'] ?? null])) {
+                    throw new \InvalidArgumentException('Invalid file scan scope. Review the scan schedule before exporting settings.');
+                }
                 $section = self::withoutRuntimeKeys($section, [
                     'external_url',
                     'next_run',
@@ -653,25 +900,11 @@ final class SettingsPortability
      */
     private static function loginSecurityExport(array $settings, bool $includeSiteSecrets): array
     {
-        $settings = self::withoutRuntimeKeys($settings, [
-            'activation_email_sent_at',
-            'last_recovery_email_sent_at',
-            'recovery_email_status',
-            'recovery_email_error',
-            'emergency_recovery_used_at',
-        ]);
-
-        unset($settings['owner_recovery_token_hash'], $settings['owner_recovery_token_created_at']);
-
-        if (!$includeSiteSecrets) {
-            unset(
-                $settings['emergency_recovery_token'],
-                $settings['emergency_recovery_token_hash'],
-                $settings['emergency_recovery_token_created_at']
-            );
+        $fields = self::importOptionDefinition('login_security')[1];
+        if ($includeSiteSecrets) {
+            $fields = array_merge($fields, ['emergency_recovery_token', 'emergency_recovery_token_hash', 'emergency_recovery_token_created_at']);
         }
-
-        return $settings;
+        return self::allowKeys($settings, $fields);
     }
 
     /**
@@ -744,6 +977,11 @@ final class SettingsPortability
             'plugin_whitelist',
             'ip_allowlist',
             'ip_blocklist',
+            'hostname_blocklist',
+            'hostname_resolution_enabled',
+            'reputation_enabled',
+            'reputation_feed_url',
+            'reputation_allowlist',
             'country_blocklist',
             'user_agent_blocklist',
             'referrer_blocklist',
@@ -765,8 +1003,11 @@ final class SettingsPortability
             'disable_file_edit',
             'response_headers',
             'block_xmlrpc',
+            'allow_jetpack_xmlrpc',
             'disable_pingbacks',
             'disable_admin_scripts_concatenation',
+            'generic_login_errors',
+            'block_user_enumeration',
             'block_author_scans',
             'bot_protection_enabled',
             'direct_core_access_protection',
@@ -777,6 +1018,10 @@ final class SettingsPortability
             'admin_gate_key',
             'admin_gate_strict_cookie',
         ]);
+        if (isset($incoming['block_xmlrpc']) && !isset($incoming['allow_jetpack_xmlrpc'])) {
+            // A legacy export with XML-RPC blocking enabled meant block all.
+            $incoming['allow_jetpack_xmlrpc'] = false;
+        }
         $current = HardeningSettings::fromWordPress();
         $settings = new HardeningSettings(array_replace_recursive($replace ? [] : $current->all(), $incoming));
         $proposed = $settings->all();
@@ -874,6 +1119,9 @@ final class SettingsPortability
         $current = ScheduledScanSettings::fromWordPress();
         $base = $replace ? self::scheduledScanExport((new ScheduledScanSettings())->all(), false) : [];
         unset($base['external_url'], $incoming['external_url']);
+        if (!array_key_exists('sections', $incoming)) {
+            $incoming = ['sections' => [ScheduledScanSettings::TYPE_FILE => $incoming]];
+        }
         if (isset($incoming['sections']) && is_array($incoming['sections'])) {
             foreach ($incoming['sections'] as $type => $section) {
                 if (is_array($section)) {
@@ -899,7 +1147,9 @@ final class SettingsPortability
                 }
             }
         }
-        $current->save(array_replace_recursive($base, $incoming));
+        if (!$current->save(array_replace_recursive($base, $incoming))) {
+            throw new \RuntimeException('The scan schedule could not be saved.');
+        }
     }
 
     /**
@@ -927,7 +1177,9 @@ final class SettingsPortability
             $incoming['wp_schedule'],
             $incoming['locked']
         );
-        $current->save(array_merge($base, $incoming));
+        if (!$current->save(array_merge($base, $incoming))) {
+            throw new \RuntimeException('The database backup schedule could not be saved.');
+        }
     }
 
     /**
@@ -964,7 +1216,9 @@ final class SettingsPortability
             $incoming['last_database_backup_id'],
             $incoming['last_warning_count']
         );
-        $current->save(array_merge($base, $incoming));
+        if (!$current->save(array_merge($base, $incoming))) {
+            throw new \RuntimeException('The restore point schedule could not be saved.');
+        }
     }
 
     /**
@@ -974,7 +1228,9 @@ final class SettingsPortability
     {
         unset($replace);
         $incoming = self::allowKeys($incoming, ['mode']);
-        (new BackupStorageSettings())->save($incoming);
+        if (!(new BackupStorageSettings())->save($incoming)) {
+            throw new \RuntimeException('The backup destination could not be saved.');
+        }
     }
 
     /**
@@ -992,6 +1248,8 @@ final class SettingsPortability
             'magic_login_enabled',
             'recovery_email',
         ]);
+        self::validateLoginSettings($incoming);
+        self::validateDurations($incoming);
         $base = $replace ? [] : LoginSecuritySettings::fromWordPress()->all();
         (new LoginSecuritySettings())->save(array_merge($base, $incoming));
     }
@@ -1012,13 +1270,17 @@ final class SettingsPortability
             'password_reset_enabled',
             'waf_enabled',
         ]);
+        self::validateDurations($incoming);
         $base = $replace ? [] : HumanChallengeSettings::fromWordPress()->all(true);
         if (isset($base['secret_key_plain'])) {
             $base['secret_key'] = (string) $base['secret_key_plain'];
         }
         unset($incoming['secret_key']);
         unset($base['configured'], $base['secret_key_configured'], $base['secret_key_plain']);
-        (new HumanChallengeSettings())->save(array_merge($base, $incoming));
+        self::validateChallenge($incoming, $base);
+        if (!(new HumanChallengeSettings())->save(array_merge($base, $incoming))) {
+            throw new \RuntimeException('Human Challenge settings could not be saved.');
+        }
     }
 
     /**
@@ -1099,8 +1361,11 @@ final class SettingsPortability
             'retention_days',
             'default_paths',
         ]);
-        $base = $replace ? [] : RestorePointSettings::fromWordPress()->all();
-        (new RestorePointSettings())->save(array_merge($base, $incoming));
+        $current = RestorePointSettings::fromWordPress();
+        $base = $replace ? ['allow_full_site_snapshots' => $current->allowFullSiteSnapshots()] : $current->all();
+        if (!RestorePointManager::fromWordPress()->saveRetentionPolicy(array_merge($base, $incoming))) {
+            throw new \RuntimeException('The restore point policy could not be saved. Check the current limit and retry when backups are idle.');
+        }
     }
 
     /**
@@ -1113,7 +1378,9 @@ final class SettingsPortability
             FileTypeSettings::CONTEXT_BACKUP,
         ]);
         $base = $replace ? [] : FileTypeSettings::fromWordPress()->all();
-        (new FileTypeSettings(array_merge($base, $incoming)))->save(array_merge($base, $incoming));
+        if (!(new FileTypeSettings())->save(array_merge($base, $incoming))) {
+            throw new \RuntimeException('The file types could not be saved.');
+        }
     }
 
     /**
@@ -1123,8 +1390,43 @@ final class SettingsPortability
     {
         $incoming = self::allowKeys($incoming, self::importOptionDefinition('notifications')[1]);
         $base = $replace ? [] : NotificationSettings::fromWordPress()->all();
+        self::validateNotificationEvents($incoming, $base);
         unset($incoming['last_saved_at'], $incoming['last_saved_by']);
         NotificationSettings::save(array_merge($base, $incoming));
+    }
+
+    private static function validateNotificationEvents(array $settings, array $base): void
+    {
+        if (array_key_exists('profile', $settings) && (!is_string($settings['profile'])
+            || !isset(NotificationSettings::profiles()[$settings['profile']]))) {
+            throw new \InvalidArgumentException('Invalid notification profile.');
+        }
+        if (array_key_exists('delivery_mode', $settings) && (!is_string($settings['delivery_mode'])
+            || NotificationSettings::sanitizeDeliveryMode($settings['delivery_mode']) !== $settings['delivery_mode'])) {
+            throw new \InvalidArgumentException('Invalid notification delivery mode.');
+        }
+        if (array_key_exists('digest_cadence', $settings) && (!is_string($settings['digest_cadence'])
+            || NotificationSettings::sanitizeDigestCadence($settings['digest_cadence']) !== $settings['digest_cadence'])) {
+            throw new \InvalidArgumentException('Invalid notification digest cadence.');
+        }
+        $merged = new NotificationSettings(array_replace($base, $settings));
+        if ($merged->digestEnabled() && $merged->digestCadence() === NotificationSettings::DIGEST_EVERY
+            && $merged->digestCustomIntervalMinutes() <= 0) {
+            throw new \InvalidArgumentException('Invalid notification digest interval.');
+        }
+        if (!array_key_exists('enabled_events', $settings)) {
+            return;
+        }
+        if (!is_array($settings['enabled_events'])) {
+            throw new \InvalidArgumentException('Invalid notification event list.');
+        }
+        $catalog = NotificationSettings::eventCatalog();
+        foreach ($settings['enabled_events'] as $event) {
+            // The add-on that owns an event may be turned off on this site.
+            if (!is_string($event) || (!isset($catalog[$event]) && !NotificationSettings::isAddonEventName($event))) {
+                throw new \InvalidArgumentException('Unknown notification event.');
+            }
+        }
     }
 
     /**

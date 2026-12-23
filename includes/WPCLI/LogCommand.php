@@ -67,6 +67,10 @@ final class LogCommand
     {
         \WP_CLI::confirm('Rotate/delete selected SHIELD-X logs now?', $assocArgs);
         $result = LogRotator::fromWordPress()->rotate(true);
+        $failed = !empty($result['failed_files']);
+        foreach ($result['target_results'] as $target) {
+            $failed = $failed || in_array($target['status'] ?? '', ['failed', 'skipped'], true);
+        }
 
         if ($json) {
             CommandOutput::writeJson([
@@ -74,6 +78,9 @@ final class LogCommand
                 'subcommand' => 'rotate',
                 'result' => $result,
             ]);
+            if ($failed) {
+                \WP_CLI::halt(1);
+            }
             return;
         }
 
@@ -83,6 +90,14 @@ final class LogCommand
         \WP_CLI::line('Trimmed files: ' . (string) ($result['trimmed_files'] ?? 0));
         \WP_CLI::line('Trimmed bytes: ' . (string) ($result['trimmed_bytes'] ?? 0));
         \WP_CLI::line('Deleted DB rows: ' . (string) ($result['deleted_rows'] ?? 0));
+        if ($failed) {
+            \WP_CLI::error('One or more rotation targets failed or could not run.');
+            return;
+        }
+        if ($result['status'] === 'completed_with_warnings') {
+            \WP_CLI::warning((string) $result['message']);
+            return;
+        }
         \WP_CLI::success((string) ($result['message'] ?? 'SHIELD-X log rotation completed.'));
     }
 }

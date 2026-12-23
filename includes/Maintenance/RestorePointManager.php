@@ -45,6 +45,10 @@ final class RestorePointManager
     public const UPDATE_FILES_EXPORT = 'installed_update_files';
     public const CLEANUP_ISSUE_OPTION = 'shieldx_restore_point_cleanup_issue';
     private const PREVIEW_MAX_BYTES = 262144;
+    private const SNAPSHOT_COPY_ERROR = 'A file changed during backup or its copy failed verification. Start a new restore point.';
+    private const ROOT_CHANGED_ERROR = 'The WordPress folder changed while the restore point was being created. Start a new restore point.';
+    private const SKIPPED_LINKS_LISTED = 50;
+    private const DIRECTORY_READ_ERROR = 'A backup directory could not be read. Check directory permissions and start a new restore point.';
     private const MANIFEST_PART_ITEMS = 1000;
     /**
      * Inline queue entries are kept only for compatibility with small jobs.
@@ -66,6 +70,7 @@ final class RestorePointManager
     private const BASE_INDEX_MAX_LOOKUP_PARTS = 64;
     private const BASE_INDEX_MAX_LOOKUP_BYTES = 16777216;
     private const RESTORE_CHAIN_INDEX_BUCKETS = 256;
+    private const RESTORE_CHAIN_OPEN_FILES = 16;
     private const SNAPSHOT_SUFFIX = '.shieldx-snapshot';
 
     /** @var FileStorage */
@@ -337,7 +342,8 @@ final class RestorePointManager
     {
         $runtimeScoped = self::isRuntimeScopedMode($mode);
         $this->storage->ensure();
-        $restoreId = $reservedId !== '' ? $reservedId : $this->newRestoreId();
+        $created = new \DateTimeImmutable('now', new \DateTimeZone('UTC'));
+        $restoreId = $reservedId !== '' ? $reservedId : $this->newRestoreId($created);
         $directory = $this->restoreDirectory() . '/' . $restoreId;
         if ($reservedId !== '' && !@mkdir($directory, 0700)) {
             throw new \RuntimeException('The reserved restore point could not be created.');
@@ -397,7 +403,8 @@ final class RestorePointManager
         $manifest = [
             'format' => 'shieldx-restore-point-v2',
             'restore_id' => $restoreId,
-            'created_at' => gmdate('c'),
+            'created_at' => $created->format('c'),
+            'created_us' => $created->format('Uu'),
             'created_by' => $userId,
             'reason' => $reason,
             'setup_mode' => $mode,
@@ -861,7 +868,8 @@ final class RestorePointManager
             // Progressive UI workers upload explicitly after completion. The
             // synchronous compatibility method preserves its historical
             // storage behavior by finalizing the local result here.
-            return BackupStorageManager::fromWordPress()->handleRestorePointCreated($state);
+            // A local baseline that never reached Drive is sent before this point.
+            return BackupStorageManager::fromWordPress()->handleRestorePointCreated($state, true);
         }
 
         return $state;
@@ -896,12 +904,18 @@ final class RestorePointManager
 
     private function initializeProgressiveCreate(string $reason, array $paths, int $userId, bool $includeDatabase, bool $forceFullSiteSnapshot, bool $updateFileScope): array
     {
-        $restoreId = $this->newRestoreId();
+        $created = new \DateTimeImmutable('now', new \DateTimeZone('UTC'));
+        $restoreId = $this->newRestoreId($created);
         $directory = $this->restoreDirectory() . '/' . $restoreId;
         $filesDirectory = $directory . '/files';
 
         $includeDatabase = $includeDatabase && $this->settings->includeDatabase();
         $selectedPaths = $this->expandBackupTargets($paths, $forceFullSiteSnapshot);
+        // Only reuse a baseline captured from the same roots with the same configuration opt-in.
+        $roots = array_map([$this, 'normalizePath'], $selectedPaths);
+        sort($roots, SORT_STRING);
+        $scope = hash('sha256', ($forceFullSiteSnapshot || $this->settings->allowFullSiteSnapshots() ? '1' : '0')
+            . "\0" . implode("\0", array_unique($roots)));
         $baseManifest = empty($paths) && !$forceFullSiteSnapshot ? $this->latestFullSiteManifest() : null;
         if (is_array($baseManifest) && !empty($baseManifest['_baseline_too_large'])) {
             return ['ok' => false, 'status' => 'failed', 'restore_id' => '', 'message' => 'The previous restore point has an oversized legacy index manifest. Review or replace that baseline before retrying.'];
@@ -909,6 +923,17 @@ final class RestorePointManager
         $baseFileIndex = [];
         $baseFileIndexParts = [];
         $baseFileIndexPath = '';
+        if (is_array($baseManifest) && ($baseManifest['capture_scope_sha256'] ?? '') !== $scope) {
+            $baseManifest = null;
+        }
+        if (is_array($baseManifest) && BackupStorageSettings::fromWordPress()->usesGoogle()) {
+            $remote = BackupStorageManager::fromWordPress();
+            $baseId = (string) ($baseManifest['restore_id'] ?? '');
+            if (!($reason === 'scheduled_restore_point' ? $remote->scheduledBaseAvailable($baseId) : $remote->newPointCanUseBase($baseId))) {
+                // Start a fresh chain without changing the selected backup paths.
+                $baseManifest = null;
+            }
+        }
         $baseFileIndexCount = is_array($baseManifest) ? $this->manifestFileIndexCount($baseManifest) : 0;
         $incremental = empty($paths) && $baseFileIndexCount > 0;
         // Materializing a baseline can be larger than the entire request
@@ -925,17 +950,21 @@ final class RestorePointManager
             // Small collections may remain inline, while larger collections
             // are moved to authenticated JSONL parts during the worker.
             'format' => 'shieldx-restore-point-v2',
-            'created_at' => gmdate('c'),
+            'created_at' => $created->format('c'),
+            'created_us' => $created->format('Uu'),
             'created_by' => $userId,
             'reason' => $this->sanitizeReason($reason),
             'site_url' => function_exists('site_url') ? site_url() : '',
             'root' => $this->rootPath(),
+            // Every batch compares its own root with the one above.
+            'root_checked' => true,
             'include_database' => $includeDatabase,
             'database_backup' => null,
             'snapshot_scope' => empty($paths) ? 'full_site' : 'selected_paths',
             'snapshot_mode' => $incremental ? 'incremental' : 'full',
             'file_export_mode' => $updateFileScope ? self::UPDATE_FILES_EXPORT : ($forceFullSiteSnapshot ? 'full_root_policy' : 'policy'),
             'full_root_export' => $forceFullSiteSnapshot,
+            'capture_scope_sha256' => $scope,
             'base_restore_id' => $incremental ? (string) ($baseManifest['restore_id'] ?? '') : '',
             'hash_algorithm' => 'sha256',
             'files' => [],
@@ -954,6 +983,11 @@ final class RestorePointManager
                 'max_bytes' => 0,
             ],
         ];
+
+        if ($userId > 0 && empty($paths) && !$updateFileScope) {
+            // The signed manifest carries the original choice across admin requests.
+            $manifest['manual_drive_destination'] = ScheduledTransferQueue::captureDestination();
+        }
 
         // Creating a browser-visible job must not wait for a potentially slow
         // database connection or table discovery. The first progressive batch
@@ -993,6 +1027,7 @@ final class RestorePointManager
             'base_file_keys' => $baseFileIndexPath === '' ? array_keys($baseFileIndex) : [],
             'deleted_cursor' => 0,
             'deleted_done' => !$incremental,
+            'verify_base' => $incremental ? ['id' => $manifest['base_restore_id']] : [],
             'incremental' => $incremental,
             'database_backup_id' => $dbBackupId,
             'database_progress' => $dbProgress,
@@ -1026,6 +1061,56 @@ final class RestorePointManager
         return $this->publicProgressiveCreateState($job);
     }
 
+    /** Check parent snapshots in resumable pages before using their file index. */
+    private function verifyBaselineBatch(array &$job, float $deadline, int $limit): bool
+    {
+        $state = $job['verify_base'];
+        $id = $state['id'];
+        $checked = 0;
+        do {
+            $directory = $this->restoreDirectory() . '/' . $id;
+            $base = $this->manifestById($id, 'local');
+            if (!$base || !empty($base['truncated']) || isset($state['seen'][$id])
+                || ($base['snapshot_scope'] ?? '') !== 'full_site'
+                || (empty($state['cursor']) && $this->restoreRootError([$base]) !== '')) {
+                break;
+            }
+            do {
+                $page = $this->verifySnapshotPage($base, $directory, $state['cursor'] ?? []);
+                if (!$page) {
+                    break 2;
+                }
+                $state['cursor'] = $page['cursor'];
+                $checked += count($page['entries']);
+                if ($page['done']) {
+                    if (($base['snapshot_mode'] ?? 'full') !== 'incremental') {
+                        unset($job['verify_base']);
+                        return true;
+                    }
+                    $state['seen'][$id] = true;
+                    $state['id'] = $id = (string) ($base['base_restore_id'] ?? '');
+                    $state['cursor'] = [];
+                    break;
+                }
+            } while ($checked < $limit && microtime(true) < $deadline);
+            if ($checked >= $limit || microtime(true) >= $deadline) {
+                $job['verify_base'] = $state;
+                return false;
+            }
+        } while ($id !== '');
+
+        // Keep the original paths and file policy. Only discard the dependency.
+        unset($job['verify_base']);
+        $job['manifest']['snapshot_mode'] = 'full';
+        $job['manifest']['base_restore_id'] = '';
+        $job['incremental'] = false;
+        $job['deleted_done'] = true;
+        $job['base_file_index'] = $job['base_file_keys'] = $job['base_file_index_parts'] = [];
+        $job['base_file_index_count'] = 0;
+        $job['phase'] = !empty($job['manifest']['include_database']) ? 'database_prepare' : 'files';
+        return true;
+    }
+
     /**
      * @return array<string,mixed>
      */
@@ -1033,16 +1118,36 @@ final class RestorePointManager
     {
         try { ExperimentalBackupCatalog::requireRegistered($this->storage, 'restore', $restoreId); }
         catch (\Throwable $error) { return ['ok' => false, 'status' => 'failed', 'restore_id' => $restoreId, 'message' => 'The restore point job is not registered in the v3 catalog.']; }
-        $job = $this->readRestoreJob($restoreId);
-        if (!$job) {
-            return [
-                'ok' => false,
-                'status' => 'failed',
-                'restore_id' => $restoreId,
-                'message' => 'Restore point job was not found.',
-            ];
+        $lock = $this->databaseBackups->openCaptureLock($restoreId);
+        if ($lock === false) {
+            return ['ok' => false, 'status' => 'failed', 'restore_id' => $restoreId, 'message' => 'Could not lock the restore point job.'];
         }
+        if ($lock === null) {
+            // Another request is still working on this restore point. Report it, never run the same step twice.
+            $job = $this->readRestoreJob($restoreId);
+            $state = $this->publicProgressiveCreateState($job + ['restore_id' => $restoreId]);
+            return $job === [] ? ['percent' => 99] + $state : $state;
+        }
+        $finished = false;
+        try {
+            $job = $this->readRestoreJob($restoreId);
+            if ($job === []) {
+                $finished = true;
+                // The last answer can be lost after the manifest is complete and the job is removed.
+                return !is_file($this->restoreJobPath($restoreId)) && $this->completedLocalManifest($restoreId) !== []
+                    ? $this->recoverCompletedProgressiveCreate($restoreId)
+                    : ['ok' => false, 'status' => 'failed', 'restore_id' => $restoreId, 'message' => 'Restore point job was not found.'];
+            }
+            $state = $this->runProgressiveCreateBatchFromState($restoreId, $job, $batchFiles, $maxSeconds);
+            $finished = ($state['status'] ?? '') === 'completed';
+            return $state;
+        } finally {
+            $this->databaseBackups->closeCaptureLock($lock, $restoreId, $finished);
+        }
+    }
 
+    private function runProgressiveCreateBatchFromState(string $restoreId, array $job, int $batchFiles, int $maxSeconds): array
+    {
         if ((string) ($job['status'] ?? '') !== 'running') {
             return $this->publicProgressiveCreateState($job);
         }
@@ -1055,6 +1160,20 @@ final class RestorePointManager
         $manifest['limits'] = ['max_files' => 0, 'max_bytes' => 0];
 
         try {
+            if ((string) ($manifest['root'] ?? '') !== '' && $this->comparableRoot((string) $manifest['root']) !== $this->comparableRoot($this->rootPath())) {
+                throw new \RuntimeException(self::ROOT_CHANGED_ERROR);
+            }
+            if (!empty($job['verify_base'])) {
+                if (!$this->verifyBaselineBatch($job, $started + $maxSeconds, $batchFiles)) {
+                    $job['updated_at'] = gmdate('c');
+                    if (!$this->writeRestoreJob($restoreId, $job)) {
+                        throw new \RuntimeException('Could not checkpoint baseline verification.');
+                    }
+                    $this->checkpointResumableRestore($job);
+                    return $this->publicProgressiveCreateState($job);
+                }
+                $manifest = $job['manifest'];
+            }
             $existingDatabaseId = (string) ($job['database_backup_id'] ?? '');
             if ($existingDatabaseId !== '') {
                 $this->retainDatabaseArchiveForRestorePoint($existingDatabaseId, $restoreId);
@@ -1148,7 +1267,16 @@ final class RestorePointManager
                     return $this->publicProgressiveCreateState($job);
                 }
 
-                $manifest['database_backup'] = [
+                $identity = $this->databaseBackups->siteArchiveIdentity((string) ($dbProgress['path'] ?? ''), $dbBackupId);
+                if (!$identity) {
+                    throw new \RuntimeException('Could not verify the completed database archive.');
+                }
+                $manifest['database_backup'] = $identity + [
+                    'integrity_checked' => !empty($dbProgress['integrity_checked']),
+                    'table_count' => (int) ($dbProgress['table_count'] ?? 0),
+                    'rows_exported' => (int) ($dbProgress['rows_exported'] ?? 0),
+                    'row_export_mode' => (string) ($dbProgress['row_export_mode'] ?? ''),
+                    'created_at' => (string) ($job['created_at'] ?? ''),
                     'ok' => !empty($dbProgress['ok']) && (string) ($dbProgress['status'] ?? '') === 'completed',
                     'backup_id' => (string) ($dbProgress['backup_id'] ?? $dbBackupId),
                     'path' => (string) ($dbProgress['path'] ?? ''),
@@ -1193,12 +1321,13 @@ final class RestorePointManager
                     throw new \RuntimeException('An installed update path changed while preparing the backup.');
                 }
                 if ($absolute === '') {
+                    $this->noteSkippedLink($manifest, $path);
                     continue;
                 }
 
                 if (is_dir($absolute)) {
                     $job['directories_seen'] = (int) ($job['directories_seen'] ?? 0) + 1;
-                    $children = $this->directoryChildren($absolute, $updateFileScope);
+                    $children = $this->directoryChildren($absolute, $updateFileScope, $manifest);
                     if ($pendingExternal) {
                         if (!$this->appendPendingPaths($job, $children)) {
                             throw new \RuntimeException('Could not append to the restore point traversal queue.');
@@ -1288,7 +1417,11 @@ final class RestorePointManager
             $job['paused_reason'] = $pause ? $this->safeProgressMessage($error->getMessage()) : '';
             $job['message'] = $pause
                 ? 'Restore point paused and can resume after storage becomes available.'
-                : (in_array((string) ($job['phase'] ?? ''), ['base_index_prepare', 'base_index_indexing'], true) || strpos($error->getMessage(), 'The incremental baseline index bucket exceeds') === 0
+                : (in_array((string) ($job['phase'] ?? ''), ['base_index_prepare', 'base_index_indexing'], true)
+                    || $error->getMessage() === self::SNAPSHOT_COPY_ERROR
+                    || $error->getMessage() === self::DIRECTORY_READ_ERROR
+                    || $error->getMessage() === self::ROOT_CHANGED_ERROR
+                    || strpos($error->getMessage(), 'The incremental baseline index bucket exceeds') === 0
                     ? $this->safeProgressMessage($error->getMessage())
                     : 'Restore point failed during batch processing.');
             $job['updated_at'] = gmdate('c');
@@ -1314,6 +1447,22 @@ final class RestorePointManager
      * @return array<string,mixed>
      */
     public function resumeProgressiveCreate(string $restoreId): array
+    {
+        $lock = $this->databaseBackups->openCaptureLock($restoreId);
+        if ($lock === null) {
+            // The worker that holds the job already continues it.
+            return $this->publicProgressiveCreateState($this->readRestoreJob($restoreId) + ['restore_id' => $restoreId]);
+        }
+        try {
+            return $this->resumeProgressiveCreateLocked($restoreId);
+        } finally {
+            if (is_resource($lock)) {
+                $this->databaseBackups->closeCaptureLock($lock, $restoreId, false);
+            }
+        }
+    }
+
+    private function resumeProgressiveCreateLocked(string $restoreId): array
     {
         $job = $this->readRestoreJob($restoreId);
         if (!$job) {
@@ -1352,12 +1501,47 @@ final class RestorePointManager
             return BackupStorageManager::fromWordPress()->mergeRestorePoints([], $limit);
         }
 
-        usort($files, static function (string $left, string $right): int {
-            return self::restorePointPathTimestamp($right) <=> self::restorePointPathTimestamp($left);
-        });
+        $files = $this->newestManifestPaths($files);
 
-        $items = $this->summarizeManifests(array_slice($files, 0, max(1, min(50, $limit))));
+        $limit = max(1, min(50, $limit));
+        $items = [];
+        for ($offset = 0; $offset < count($files) && count($items) < $limit;) {
+            $batch = array_slice($files, $offset, $limit - count($items));
+            $offset += count($batch);
+            $items = array_merge($items, $this->summarizeManifests($batch));
+        }
         return BackupStorageManager::fromWordPress()->mergeRestorePoints($items, $limit);
+    }
+
+    /**
+     * Search retained backups without re-listing the directory on every page.
+     * Skip large partial snapshots when their headers already identify the scope.
+     *
+     * @return \Generator<int,array<int,array<string,mixed>>>
+     */
+    public function fullSiteHistoryBatches(): \Generator
+    {
+        $files = [];
+        foreach (FileStorage::restoreManifests($this->restoreDirectory()) as $path) {
+            $header = file_get_contents($path, false, null, 0, 1024);
+            if (is_string($header) && preg_match('/^    "snapshot_scope": "([a-z0-9_]+)",$/m', $header, $match) && $match[1] !== 'full_site') {
+                continue;
+            }
+            $files[basename(dirname($path))] = $path;
+        }
+        $storage = BackupStorageManager::fromWordPress();
+        $ids = $this->newestRestoreIds($files, $storage->catalogedRestorePointOrder());
+        foreach (array_chunk($ids, 50) as $batch) {
+            $selected = array_flip($batch);
+            $paths = [];
+            foreach ($batch as $id) {
+                if (isset($files[$id])) {
+                    $paths[] = $files[$id];
+                }
+            }
+            $local = $this->summarizeManifests($paths);
+            yield $storage->mergeRestorePoints($local, 50, $selected);
+        }
     }
 
     public function historyPage(int $page, bool $pluginsOnly = false): array
@@ -1378,15 +1562,29 @@ final class RestorePointManager
             $files[basename(dirname($path))] = $path;
         }
         $storage = BackupStorageManager::fromWordPress();
-        $remote = $storage->catalogedRestorePointIds($pluginsOnly);
-        $ids = array_values(array_unique(array_merge(array_keys($files), $remote)));
-        rsort($ids, SORT_STRING);
+        $ids = $this->newestRestoreIds($files, $storage->catalogedRestorePointOrder($pluginsOnly));
         $total = count($ids);
         $pages = max(1, (int) ceil($total / 8));
         $page = max(1, min($pages, $page));
         $selected = array_flip(array_slice($ids, ($page - 1) * 8, 8));
         $local = $this->summarizeManifests(array_intersect_key($files, $selected));
         return ['plugins_only' => $pluginsOnly, 'items' => $storage->mergeRestorePoints($local, 8, $selected), 'page' => $page, 'pages' => $pages, 'total' => $total];
+    }
+
+    /** Legacy manifests were written at finalization. A later rewrite delays eligibility. */
+    public function localManifestCompletionTime(string $restoreId): string
+    {
+        if (($this->restorePointInfoFromDirectory($restoreId)['restore_id'] ?? '') !== $restoreId || $restoreId === '') {
+            return '';
+        }
+        $file = $this->storage->restoreManifest($this->restoreDirectory() . '/' . $restoreId);
+        return self::manifestModifiedTime($file);
+    }
+
+    private static function manifestModifiedTime(string $file): string
+    {
+        $modified = is_file($file) && !is_link($file) ? @filemtime($file) : false;
+        return $modified === false ? '' : gmdate('c', $modified);
     }
 
     private function summarizeManifests(array $files): array
@@ -1400,14 +1598,13 @@ final class RestorePointManager
 
             $completedAt = (string) ($manifest['completed_at'] ?? '');
             if ($completedAt === '') {
-                // Older manifests were written at finalization. A later rewrite delays eligibility.
-                $modifiedAt = filemtime($file);
-                $completedAt = $modifiedAt === false ? '' : gmdate('c', $modifiedAt);
+                $completedAt = self::manifestModifiedTime($file);
             }
             $items[] = [
                 'package' => (string) ($manifest['scope_package_update']['package'] ?? ''),
                 'restore_id' => (string) ($manifest['restore_id'] ?? basename(dirname($file))),
                 'created_at' => (string) ($manifest['created_at'] ?? ''),
+                'created_us' => (string) ($manifest['created_us'] ?? ''),
                 'completed_at' => $completedAt,
                 'reason' => (string) ($manifest['reason'] ?? ''),
                 'files_count' => (int) ($manifest['files_count'] ?? count((array) ($manifest['files'] ?? []))),
@@ -1416,6 +1613,7 @@ final class RestorePointManager
                 'bytes_exported' => (int) ($manifest['bytes_exported'] ?? 0),
                 'snapshot_scope' => (string) ($manifest['snapshot_scope'] ?? ''),
                 'scope_status' => (string) ($manifest['scope_status'] ?? ''),
+                'manual_drive_destination' => (string) ($manifest['manual_drive_destination'] ?? ''),
                 'snapshot_mode' => (string) ($manifest['snapshot_mode'] ?? 'full'),
                 'file_export_mode' => (string) ($manifest['file_export_mode'] ?? 'policy'),
                 'base_restore_id' => (string) ($manifest['base_restore_id'] ?? ''),
@@ -1423,6 +1621,7 @@ final class RestorePointManager
                 'database_warning_count' => max(0, (int) ($manifest['database_backup']['warning_count'] ?? 0)),
                 'database_warning_details' => $this->sanitizeDatabaseWarningDetails((array) ($manifest['database_backup']['warning_details'] ?? [])),
                 'truncated' => !empty($manifest['truncated']),
+                'skipped_links_count' => max(0, (int) ($manifest['skipped_links_count'] ?? 0)),
                 'restored_at' => (string) ($manifest['restored_at'] ?? ''),
             ];
         }
@@ -1535,6 +1734,134 @@ final class RestorePointManager
         });
     }
 
+    /** Called with the scheduled site runner lease held. */
+    public function cancelBlockedTransfer(string $id): array
+    {
+        return $this->withRestoreInventoryLock(LOCK_EX, function () use ($id): array {
+            $inventory = $this->verifiedCleanupInventory($this->restoreDirectory());
+            if (!isset($inventory['points'])) {
+                return $inventory;
+            }
+            $point = $inventory['points'][$id] ?? [];
+            $active = $this->scheduledCheckpoint();
+            $progress = get_option(ScheduledRestorePointRunner::PROGRESS_OPTION, []);
+            // A verified inventory may no longer contain the blocked point. Cancel only its queue pin.
+            if (!empty($point['pending']) || $active === null || ($active['restore_id'] ?? '') === $id
+                || ($progress['restore_id'] ?? '') === $id) {
+                return ['ok' => false, 'message' => __('An active backup still needs this restore point.', 'xerotact-shield-x-security')];
+            }
+            $queued = ScheduledTransferQueue::pending(ScheduledRestorePointRunner::HOOK);
+            foreach ($inventory['points'] as $childId => $child) {
+                if ($child['parent'] === $id && ($child['pending'] || isset($queued[$childId])
+                    || ($active['restore_id'] ?? '') === $childId || ($progress['restore_id'] ?? '') === $childId)) {
+                    return ['ok' => false, 'message' => __('Finish or cancel the dependent child upload first.', 'xerotact-shield-x-security')];
+                }
+            }
+            if (!ScheduledTransferQueue::cancelBlockedSiteUpload($id)) {
+                return ['ok' => false, 'message' => __('The blocked transfer could not be canceled. Refresh the backup list and try again.', 'xerotact-shield-x-security')];
+            }
+            return ['ok' => true];
+        });
+    }
+
+    /** The child upload has just verified all its Drive parents. Only revisit
+     * ancestors whose own Drive-only cleanup was deferred by a local child. */
+    public function retireUploadedChain(string $id, string $destination, array $receipts, callable $removeDatabase): void
+    {
+        $this->withRestoreInventoryLock(LOCK_EX, function () use ($id, $destination, $receipts, $removeDatabase): array {
+            $root = $this->restoreDirectory();
+            $inventory = $this->verifiedCleanupInventory($root);
+            if (!isset($inventory['points'][$id])) {
+                return $inventory;
+            }
+            $points = $inventory['points'];
+            $children = array_count_values(array_column($points, 'parent'));
+            $references = array_count_values(array_column($points, 'database'));
+            $deferred = ScheduledTransferQueue::deferredParents();
+            $remaining = array_intersect_key($deferred, $points);
+            do {
+                $point = $points[$id];
+                $entry = $receipts[$id] ?? [];
+                $path = $this->storage->restoreManifest($root . '/' . $id);
+                if ($point['pending'] || $point['quarantine'] || !empty($point['scheduled'])
+                    || $this->hasActiveProgressiveRestorePointJob($root . '/' . $id, $root)
+                    || ($entry['restore_id'] ?? '') !== $id || ($entry['destination'] ?? '') !== $destination
+                    || ($entry['base_restore_id'] ?? '') !== $point['parent']
+                    || ($entry['database_backup_id'] ?? '') !== $point['database']
+                    || empty($entry['manifest_sha256']) || !is_file($path)
+                    || !hash_equals($entry['manifest_sha256'], (string) hash_file('sha256', $path))) {
+                    break;
+                }
+                if (!empty($children[$id])) {
+                    $remaining[$id] = $destination;
+                    break;
+                }
+                if (empty($this->deleteVerifiedRestorePoint($root, $id, $point)['ok'])) {
+                    break;
+                }
+                unset($remaining[$id]);
+                $database = $point['database'];
+                if ($database !== '' && --$references[$database] === 0) {
+                    $removeDatabase($entry);
+                }
+                $id = $point['parent'];
+                if ($id !== '') {
+                    --$children[$id];
+                }
+            } while ($id !== '' && ($remaining[$id] ?? '') === $destination);
+            if ($remaining !== $deferred) {
+                ScheduledTransferQueue::saveDeferredParents($remaining);
+            }
+            return ['ok' => true];
+        });
+    }
+
+    /** Retire only the setup generation whose complete Drive chain was just verified. */
+    public function retireSetupUpload(string $id, string $manifestSha, string $databaseId, string $databaseSha): bool
+    {
+        if (!preg_match('/^restore-[0-9]{8}-[0-9]{6}-[a-f0-9]{32}$/D', $id) || $manifestSha === '') {
+            return false;
+        }
+        $result = $this->withRecoveryIdle(function () use ($id, $manifestSha, $databaseId, $databaseSha): array {
+            $root = $this->restoreDirectory();
+            $directory = $root . '/' . $id;
+            $inventory = $this->verifiedCleanupInventory($root, $id);
+            $points = $inventory['points'] ?? [];
+            $point = $points[$id] ?? null;
+            $restore = get_option(SetupScopeRestore::OPTION, []);
+            $manifest = $this->storage->restoreManifest($directory);
+            if (!$point || $point['pending'] || $point['quarantine'] || !empty($point['scheduled'])
+                || $point['database'] !== $databaseId || in_array($id, array_column($points, 'parent'), true)
+                || $this->hasActiveProgressiveRestorePointJob($directory, $root)
+                || (($restore['restore_id'] ?? '') === $id && in_array($restore['status'] ?? '', ['running', 'paused', 'uncertain'], true))
+                || is_link($manifest) || !is_file($manifest) || !hash_equals($manifestSha, (string) hash_file('sha256', $manifest))) {
+                return ['ok' => false];
+            }
+            $archive = '';
+            if ($databaseId !== '') {
+                unset($points[$id]);
+                if (!preg_match('/^db-[0-9]{8}-[0-9]{6}-[a-f0-9]{32}$/D', $databaseId)
+                    || in_array($databaseId, array_column($points, 'database'), true)
+                    || isset(ScheduledTransferQueue::pending(ScheduledBackupRunner::HOOK)[$databaseId])) {
+                    return ['ok' => false];
+                }
+                $archive = $this->storage->sensitiveFile($this->databaseBackups->backupDirectory() . '/' . $databaseId . '.zip');
+                if ($databaseSha === '' || is_link($archive) || !is_file($archive)
+                    || !hash_equals($databaseSha, (string) hash_file('sha256', $archive))) {
+                    return ['ok' => false];
+                }
+            }
+            // Setup owns its event staging area until the job finishes. Remove only
+            // the uploaded snapshot, keeping its signed manifest until the last step.
+            if (self::isolatedRestoreActive() || empty($this->deleteDirectoryInsideRoot($directory, $root)['ok'])) {
+                return ['ok' => false];
+            }
+            return ['ok' => $archive === '' || (!self::isolatedRestoreActive()
+                && $this->databaseBackups->retireUnreferencedArchiveUnderInventoryLock($archive, $databaseSha, ''))];
+        });
+        return !empty($result['ok']);
+    }
+
     private function deleteUnusedRestorePoint(string $root, string $restoreId): array
     {
         $inventory = $this->verifiedCleanupInventory($root);
@@ -1544,6 +1871,9 @@ final class RestorePointManager
         $points = $inventory['points'];
         if (!isset($points[$restoreId])) {
             return ['ok' => false, 'message' => 'The local restore point was not found.'];
+        }
+        if (!empty($points[$restoreId]['scheduled'])) {
+            return ['ok' => false, 'message' => __('This restore point is still needed by a scheduled backup or upload.', 'xerotact-shield-x-security')];
         }
         if ($points[$restoreId]['pending']) {
             return ['ok' => false, 'message' => 'An unfinished restore point cannot be deleted.'];
@@ -1630,7 +1960,7 @@ final class RestorePointManager
         $manifest = $this->completedSetupManifest($id);
         if (($mode !== self::RATE_OPTIONS && !self::isStagedChangeMode($mode))
             || ($manifest['setup_mode'] ?? '') !== $mode
-            || (BackupStorageManager::fromWordPress()->scopedSetupRemoteSummary($id)['scope_mode'] ?? '') !== $mode) {
+            || (BackupStorageManager::fromWordPress()->scopedSetupRemoteSummary($id, true)['scope_mode'] ?? '') !== $mode) {
             return;
         }
         $root = realpath($this->restoreDirectory());
@@ -1908,6 +2238,8 @@ final class RestorePointManager
             'hash_checks_count' => (int) ($manifest['hash_checks_count'] ?? 0),
             'bytes_exported' => (int) ($manifest['bytes_exported'] ?? 0),
             'truncated' => !empty($manifest['truncated']),
+            'skipped_links_count' => max(0, (int) ($manifest['skipped_links_count'] ?? 0)),
+            'skipped_links' => array_values(array_filter((array) ($manifest['skipped_links'] ?? []), 'is_string')),
             'limits' => isset($manifest['limits']) && is_array($manifest['limits']) ? $manifest['limits'] : [],
             'database' => $database,
             'restored_at' => (string) ($manifest['restored_at'] ?? ''),
@@ -1949,7 +2281,7 @@ final class RestorePointManager
         }
 
         $relativePath = trim(str_replace('\\', '/', $relativePath), '/');
-        if ($relativePath === '' || strpos($relativePath, '..') !== false) {
+        if (!self::validSnapshotPath($relativePath)) {
             return [
                 'ok' => false,
                 'error' => 'The requested restore file path is not allowed.',
@@ -2017,10 +2349,23 @@ final class RestorePointManager
      */
     public function restore(string $restoreId, int $userId = 0, array $options = []): array
     {
+        // The coordinator holds the shared inventory lock until its active marker is durable.
+        // Hold the exclusive lock across both the idle check and the last live write.
+        return $this->withRecoveryIdle(function () use ($restoreId, $userId, $options): array {
+            return $this->restoreWhileIdle($restoreId, $userId, $options);
+        });
+    }
+
+    private function restoreWhileIdle(string $restoreId, int $userId, array $options): array
+    {
         $restoreSource = $this->sanitizeRestoreSource((string) ($options['restore_source'] ?? 'auto'));
         $includeDatabase = !array_key_exists('include_database', $options) || !empty($options['include_database']);
-        $storage = BackupStorageManager::fromWordPress();
-        if ($restoreSource !== 'auto') {
+        $storage = new BackupStorageManager($this->storage);
+        // Selected local files are verified below against the authenticated chain.
+        // A table-only restore has no dependency on any snapshot files.
+        $selectiveLocal = $restoreSource === 'local'
+            && (array_key_exists('file_paths', $options) || (isset($options['include_files']) && !$options['include_files']));
+        if ($restoreSource !== 'auto' && !$selectiveLocal) {
             $prepared = $storage->ensureRestorePointLocalFromSource($restoreId, $restoreSource, $includeDatabase);
             if (empty($prepared['ok'])) {
                 return [
@@ -2045,11 +2390,22 @@ final class RestorePointManager
         }
         $manifestRestoreId = (string) ($manifest['restore_id'] ?? $restoreId);
         $includeFiles = !array_key_exists('include_files', $options) || !empty($options['include_files']);
-        $fileSelection = array_key_exists('file_paths', $options)
-            ? array_fill_keys($this->cleanRelativePaths((array) $options['file_paths']), true)
-            : null;
+        $fileSelection = null;
+        if ($includeFiles && array_key_exists('file_paths', $options)) {
+            $fileSelection = [];
+            foreach ((array) $options['file_paths'] as $requested) {
+                $paths = is_string($requested) ? $this->cleanRelativePaths([$requested]) : [];
+                if ($paths === []) {
+                    return $this->invalidFileSelection($manifestRestoreId);
+                }
+                $fileSelection[$paths[0]] = true;
+            }
+            if ($fileSelection === []) {
+                return $this->invalidFileSelection($manifestRestoreId);
+            }
+        }
 
-        $manifestChain = $includeFiles ? $this->restoreManifestChain($manifest) : [$manifest];
+        $manifestChain = $includeFiles ? $this->restoreManifestChain($manifest, $restoreSource === 'auto' ? 'auto' : 'local') : [$manifest];
         if ($includeFiles && empty($manifestChain)) {
             return [
                 'ok' => false,
@@ -2065,6 +2421,18 @@ final class RestorePointManager
                     'message' => 'Database restore was not started because the file restore chain is incomplete.',
                     'skipped' => true,
                 ],
+            ];
+        }
+
+        $rootError = $includeFiles ? $this->restoreRootError($manifestChain) : '';
+        if ($rootError !== '') {
+            return [
+                'ok' => false,
+                'message' => $rootError,
+                'restore_id' => $manifestRestoreId,
+                'files_restored' => 0, 'files_removed' => 0, 'files_skipped' => 0, 'protected_files_skipped' => 0,
+                'file_errors' => ['restore_root'],
+                'database' => ['ok' => false, 'skipped' => true, 'message' => 'Database restore was not started.'],
             ];
         }
 
@@ -2103,40 +2471,95 @@ final class RestorePointManager
             ];
         }
 
+        // Exhaust the lazy overlay before any database changes. Keep only a
+        // small prefix in memory and replay this same private stream afterwards.
+        $plannedFiles = 0;
+        $plan = null;
+        $filesSkipped = 0;
+        $protectedSkipped = [];
+        try {
+            if ($includeFiles) {
+                $plan = new \SplTempFileObject();
+                $unmatched = $fileSelection;
+                foreach ($this->restoreFileEntriesFromManifestChain($manifestChain) as $file) {
+                    $relative = (string) ($file['relative_path'] ?? '');
+                    if (is_array($fileSelection) && !isset($fileSelection[$relative])) {
+                        ++$filesSkipped;
+                        continue;
+                    }
+                    if ($this->isProtectedRestorePath($relative)) {
+                        ++$filesSkipped;
+                        $protectedSkipped[] = $relative;
+                        continue;
+                    }
+                    // Policy-filtered overlays never remove live files for missing snapshots.
+                    if (empty($file['existed'])) {
+                        ++$filesSkipped;
+                        continue;
+                    }
+                    $line = wp_json_encode($file, JSON_UNESCAPED_SLASHES);
+                    if (!$this->canPrepareRestoreTarget($this->absolutePath($relative)) || !is_string($line)
+                        || $plan->fwrite($line . "\n") !== strlen($line) + 1) {
+                        throw new \RuntimeException('The restore file plan could not be written.');
+                    }
+                    unset($unmatched[$relative]);
+                    ++$plannedFiles;
+                }
+                if (!empty($unmatched)) {
+                    return $this->invalidFileSelection($manifestRestoreId);
+                }
+                if (!$plan->fflush() || $plan->fseek(0) !== 0) {
+                    throw new \RuntimeException('The restore file plan could not be rewound.');
+                }
+            }
+        } catch (\Throwable $error) {
+            return [
+                'ok' => false,
+                'message' => 'Restore aborted because the file plan could not be prepared. Check the backup, destination permissions and temporary storage.',
+                'restore_id' => $manifestRestoreId,
+                'files_restored' => 0, 'files_removed' => 0, 'files_skipped' => 0, 'protected_files_skipped' => 0,
+                'file_errors' => ['file_plan'],
+                'database' => ['ok' => false, 'skipped' => true, 'message' => 'Database restore was not started.'],
+            ];
+        }
+
         $selectedTables = array_key_exists('table_names', $options) ? $this->cleanTableNames((array) $options['table_names']) : null;
         $allowTruncatedDatabaseRestore = !empty($options['allow_truncated_database_restore']);
-        $databaseResult = ['ok' => true, 'message' => 'No database backup in restore point.', 'skipped' => false];
+        $databaseResult = ['ok' => true, 'message' => 'No database backup in restore point.', 'skipped' => true];
         $databaseBackupId = (string) ($manifest['database_backup']['backup_id'] ?? '');
+        // An implicit restore of a files-only point remains a files-only operation.
+        $databaseRequired = !$includeFiles || $selectedTables !== null || !empty($options['include_database'])
+            || !empty($manifest['include_database']);
+        if ($includeDatabase && ($selectedTables === [] || ($databaseRequired && $databaseBackupId === ''))) {
+            $message = $databaseBackupId === ''
+                ? 'This restore point has no database backup. No changes were made.'
+                : 'Select one or more valid database tables. No changes were made.';
+            return [
+                'ok' => false, 'message' => $message, 'restore_id' => $manifestRestoreId,
+                'files_restored' => 0, 'files_removed' => 0, 'files_skipped' => 0, 'protected_files_skipped' => 0,
+                'file_errors' => [],
+                'database' => ['ok' => false, 'message' => $message, 'skipped' => true, 'tables' => 0, 'rows_restored' => 0],
+            ];
+        }
         if ($databaseBackupId !== '' && $includeDatabase) {
-            if (is_array($selectedTables) && empty($selectedTables)) {
-                $databaseResult = [
-                    'ok' => true,
-                    'message' => 'Database restore skipped because no tables were selected.',
-                    'backup_id' => $databaseBackupId,
-                    'tables' => 0,
-                    'rows_restored' => 0,
-                    'skipped' => true,
+            $databaseResult = $this->databaseBackups->restore(
+                $databaseBackupId,
+                $selectedTables,
+                $allowTruncatedDatabaseRestore,
+                $restoreSource !== 'local'
+            );
+            if (empty($databaseResult['ok'])) {
+                return [
+                    'ok' => false,
+                    'message' => 'Restore point aborted because the database restore failed before file changes were applied.',
+                    'restore_id' => $manifestRestoreId,
+                    'files_restored' => 0,
+                    'files_removed' => 0,
+                    'files_skipped' => 0,
+                    'protected_files_skipped' => 0,
+                    'file_errors' => [],
+                    'database' => $databaseResult,
                 ];
-            } else {
-                $databaseResult = $this->databaseBackups->restore(
-                    $databaseBackupId,
-                    $selectedTables,
-                    $allowTruncatedDatabaseRestore,
-                    $restoreSource !== 'local'
-                );
-                if (empty($databaseResult['ok'])) {
-                    return [
-                        'ok' => false,
-                        'message' => 'Restore point aborted because the database restore failed before file changes were applied.',
-                        'restore_id' => $manifestRestoreId,
-                        'files_restored' => 0,
-                        'files_removed' => 0,
-                        'files_skipped' => 0,
-                        'protected_files_skipped' => 0,
-                        'file_errors' => [],
-                        'database' => $databaseResult,
-                    ];
-                }
             }
         } elseif ($databaseBackupId !== '' && !$includeDatabase) {
             $databaseResult = [
@@ -2151,42 +2574,19 @@ final class RestorePointManager
 
         $filesRestored = 0;
         $filesRemoved = 0;
-        $filesSkipped = 0;
         $errors = [];
-        $protectedSkipped = [];
-
-        foreach ($this->restoreFileEntriesFromManifestChain($manifestChain) as $file) {
-            if (!is_array($file)) {
-                continue;
+        for ($index = 0; $plan !== null && $index < $plannedFiles; ++$index) {
+            try {
+                $file = Json::decodeArrayRaw($plan->fgets(), 0);
+            } catch (\Throwable $error) {
+                $file = null;
             }
-
-            $relative = (string) ($file['relative_path'] ?? '');
-            if (!$includeFiles || (is_array($fileSelection) && !isset($fileSelection[$relative]))) {
-                $filesSkipped++;
-                continue;
+            if (!is_array($file) || empty($file['relative_path'])) {
+                $errors[] = 'file_plan';
+                break;
             }
-
-            if ($this->isProtectedRestorePath($relative)) {
-                $filesSkipped++;
-                $protectedSkipped[] = $relative;
-                continue;
-            }
-
+            $relative = (string) $file['relative_path'];
             $target = $this->absolutePath($relative);
-            if ($target === '') {
-                $errors[] = $relative;
-                continue;
-            }
-
-            $existed = !empty($file['existed']);
-            if (!$existed) {
-                // Restore points are policy-filtered overlays, not complete
-                // filesystem mirrors. A missing snapshot must never delete a
-                // live file that may have been excluded by backup policy.
-                $filesSkipped++;
-                continue;
-            }
-
             $filesRoot = (string) ($file['_files_root'] ?? ($this->restoreDirectory() . '/' . $manifestRestoreId . '/files'));
             $backupPath = $this->safeBackupPath((string) ($file['backup_path'] ?? ''), $filesRoot);
             if ($backupPath === '' || !is_file($backupPath)) {
@@ -2195,7 +2595,7 @@ final class RestorePointManager
             }
 
             $this->ensureDirectory(dirname($target));
-            if ($this->copyWithTemporaryWrite($backupPath, $target)) {
+            if ($this->copyWithTemporaryWrite($backupPath, $target, $file)) {
                 $filesRestored++;
             } else {
                 $errors[] = $relative;
@@ -2240,6 +2640,15 @@ final class RestorePointManager
      */
     public function manualRestoreSummary(string $restoreId, string $restoreSource = 'auto'): array
     {
+        try {
+            return $this->buildManualRestoreSummary($restoreId, $restoreSource);
+        } catch (\RuntimeException $error) {
+            return ['ok' => false, 'message' => 'The manual restore file plan could not be prepared.', 'file_errors' => ['file_plan']];
+        }
+    }
+
+    private function buildManualRestoreSummary(string $restoreId, string $restoreSource): array
+    {
         $restoreSource = strtolower(trim($restoreSource));
         if (!in_array($restoreSource, ['auto', 'local', 'google'], true)) {
             return [
@@ -2248,8 +2657,8 @@ final class RestorePointManager
             ];
         }
 
-        $storage = BackupStorageManager::fromWordPress();
-        if ($restoreSource !== 'auto') {
+        $storage = new BackupStorageManager($this->storage);
+        if ($restoreSource !== 'auto' || !empty($storage->restorePointStorageState($restoreId)['google_cataloged'])) {
             $prepared = $storage->ensureRestorePointLocalFromSource($restoreId, $restoreSource, true);
             if (empty($prepared['ok'])) {
                 return [
@@ -2272,12 +2681,16 @@ final class RestorePointManager
                 'message' => 'This restore point contains setup changes only and cannot be used for a full-site restore.',
             ];
         }
-        $chain = $this->restoreManifestChain($manifest);
+        $chain = $this->restoreManifestChain($manifest, $restoreSource === 'auto' ? 'auto' : 'local');
         if ($chain === []) {
             return [
                 'ok' => false,
                 'message' => 'Restore point cannot be restored because its incremental baseline chain is incomplete.',
             ];
+        }
+        $rootError = $this->restoreRootError($chain);
+        if ($rootError !== '') {
+            return ['ok' => false, 'message' => $rootError, 'file_errors' => ['restore_root']];
         }
 
         $integrityErrors = [];
@@ -2328,6 +2741,9 @@ final class RestorePointManager
                 continue;
             }
 
+            if (!empty($file['existed']) && !$this->canPrepareRestoreTarget($this->absolutePath($relative))) {
+                return ['ok' => false, 'message' => 'A restore destination is unavailable. Check directory and file permissions.', 'file_errors' => [$relative]];
+            }
             $filesTotal++;
         }
 
@@ -2345,20 +2761,20 @@ final class RestorePointManager
         }
 
         try {
-            $tableCount = $this->databaseBackups->withPinnedArchiveRead($databaseBackupId, $restoreSource !== 'local', static function ($backup): int {
+            $tableCount = $this->databaseBackups->withPinnedArchiveRead($databaseBackupId, $restoreSource !== 'local', function ($backup): int {
                 $path = is_array($backup) ? (string) ($backup['_path'] ?? '') : '';
                 $tables = is_array($backup) && isset($backup['tables']) && is_array($backup['tables']) ? $backup['tables'] : [];
                 if (!is_array($backup) || (string) ($backup['row_export_mode'] ?? '') !== 'complete'
                     || $tables === [] || $path === '' || !is_file($path) || !is_readable($path)) { return 0; }
                 foreach ($tables as $table) { if (is_array($table) && !empty($table['truncated'])) { return 0; } }
-                return count($tables);
+                return $this->databaseBackups->manualRestoreDatabaseReady($backup) ? count($tables) : 0;
             });
         } catch (\Throwable $error) { $tableCount = 0; }
 
         if ($tableCount < 1) {
             return [
                 'ok' => false,
-                'message' => 'The complete database backup required for manual full restore is unavailable or truncated.',
+                'message' => 'The complete database backup required for manual full restore is unavailable or truncated, failed verification, or requires non-InnoDB tables.',
             ];
         }
 
@@ -2411,8 +2827,12 @@ final class RestorePointManager
      * @param array<string,mixed> $manifest
      * @return array<int,array<string,mixed>>
      */
-    private function restoreManifestChain(array $manifest): array
+    private function restoreManifestChain(array $manifest, string $source = 'auto'): array
     {
+        if (($manifest['snapshot_mode'] ?? '') === 'incremental'
+            && $this->manifestPartIntegrityErrors($manifest, 'file_index') !== []) {
+            return [];
+        }
         $chain = [];
         $seen = [];
         $cursor = $manifest;
@@ -2439,7 +2859,7 @@ final class RestorePointManager
                 return [];
             }
 
-            $base = $this->manifestById($baseRestoreId);
+            $base = $this->manifestById($baseRestoreId, $source);
             if (empty($base)) {
                 return [];
             }
@@ -2448,6 +2868,76 @@ final class RestorePointManager
         }
 
         return [];
+    }
+
+    /** Reopen the same physical file on eviction, including randomized storage names. */
+    private function appendOverlayRecord(string $directory, array &$paths, array &$handles, string $relative, array $record): void
+    {
+        $bucket = hexdec(substr(hash('sha256', $relative), 0, 2));
+        if (!isset($handles[$bucket])) {
+            if (count($handles) >= self::RESTORE_CHAIN_OPEN_FILES) {
+                $oldest = array_key_first($handles);
+                $closed = fclose($handles[$oldest]);
+                unset($handles[$oldest]);
+                if (!$closed) {
+                    throw new \RuntimeException('The incremental restore overlay could not be saved.');
+                }
+            }
+            $new = !isset($paths[$bucket]);
+            if ($new) {
+                $paths[$bucket] = $this->storage->newSensitiveFile($directory . '/bucket-' . sprintf('%02x', $bucket) . '.jsonl');
+            }
+            $handle = fopen($paths[$bucket], $new ? 'xb' : 'ab');
+            if (!is_resource($handle)) {
+                throw new \RuntimeException('The incremental restore overlay index could not be opened.');
+            }
+            $handles[$bucket] = $handle;
+            if ($new) {
+                chmod($paths[$bucket], 0600);
+            }
+        }
+        $line = wp_json_encode($record, JSON_UNESCAPED_SLASHES);
+        if (!is_string($line) || fwrite($handles[$bucket], $line . "\n") !== strlen($line) + 1) {
+            throw new \RuntimeException('The incremental restore overlay index could not be written.');
+        }
+    }
+
+    private function buildRestoreOverlay(array $chain, string $directory): array
+    {
+        $handles = [];
+        $paths = [];
+        try {
+            foreach ($chain as $manifestIndex => $manifest) {
+                foreach ($this->manifestCollectionEntries($manifest, 'files') as $file) {
+                    $relative = trim(str_replace('\\', '/', (string) ($file['relative_path'] ?? '')), '/');
+                    if ($relative !== '') {
+                        $this->appendOverlayRecord($directory, $paths, $handles, $relative, [
+                            'relative_path' => $relative, 'manifest_index' => (int) $manifestIndex, 'file' => $file,
+                        ]);
+                    }
+                }
+            }
+            // Only paths in the selected generation belong to the restore, even for legacy chains.
+            $latest = $chain[count($chain) - 1];
+            if ($this->manifestPartIntegrityErrors($latest, 'file_index') !== []) {
+                throw new \RuntimeException('The incremental restore membership index is incomplete.');
+            }
+            foreach ($this->manifestCollectionEntries($latest, 'file_index') as $key => $entry) {
+                $relative = trim(str_replace('\\', '/', (string) ($entry['relative_path'] ?? $key)), '/');
+                $this->appendOverlayRecord($directory, $paths, $handles, $relative, [
+                    'member' => $relative, 'required' => !empty($entry['existed']),
+                ]);
+            }
+        } finally {
+            $saved = true;
+            foreach ($handles as $handle) {
+                $saved = fclose($handle) && $saved;
+            }
+        }
+        if (!$saved) {
+            throw new \RuntimeException('The incremental restore overlay could not be saved.');
+        }
+        return $paths;
     }
 
     /**
@@ -2518,76 +3008,29 @@ final class RestorePointManager
             throw new \RuntimeException('The incremental restore overlay index could not be created.');
         }
 
-        $handles = [];
-        $paths = [];
-        $ok = true;
         try {
-            foreach ($chain as $manifestIndex => $manifest) {
-                if (!is_array($manifest)) {
-                    continue;
-                }
-                foreach ($this->manifestCollectionEntries($manifest, 'files') as $file) {
-                    if (!is_array($file)) {
-                        continue;
-                    }
-                    $relative = trim(str_replace('\\', '/', (string) ($file['relative_path'] ?? '')), '/');
-                    if ($relative === '') {
-                        continue;
-                    }
-                    $bucket = hexdec(substr(hash('sha256', $relative), 0, 2));
-                    if (!isset($handles[$bucket])) {
-                        $path = $this->storage->newSensitiveFile($indexDirectory . '/bucket-' . sprintf('%02x', $bucket) . '.jsonl');
-                        $handle = fopen($path, 'ab');
-                        if (!is_resource($handle)) {
-                            $ok = false;
-                            break 2;
-                        }
-                        chmod($path, 0600);
-                        $handles[$bucket] = $handle;
-                        $paths[$bucket] = $path;
-                    }
-                    $record = [
-                        'relative_path' => $relative,
-                        'manifest_index' => (int) $manifestIndex,
-                        'file' => $file,
-                    ];
-                    $line = wp_json_encode($record, JSON_UNESCAPED_SLASHES);
-                    if (!is_string($line) || fwrite($handles[$bucket], $line . "\n") !== strlen($line . "\n")) {
-                        $ok = false;
-                        break 2;
-                    }
-                }
-            }
-        } finally {
-            foreach ($handles as $handle) {
-                if (is_resource($handle)) {
-                    fclose($handle);
-                }
-            }
-        }
-
-        if (!$ok) {
-            $this->removePath($indexDirectory);
-            throw new \RuntimeException('The incremental restore overlay index could not be written.');
-        }
-
-        try {
+            $paths = $this->buildRestoreOverlay($chain, $indexDirectory);
             for ($bucket = 0; $bucket < self::RESTORE_CHAIN_INDEX_BUCKETS; $bucket++) {
-                $path = $paths[$bucket] ?? '';
-                if (!is_string($path) || $path === '' || !is_readable($path)) {
+                if (!isset($paths[$bucket])) {
                     continue;
                 }
+                $path = $paths[$bucket];
 
                 $handle = fopen($path, 'rb');
                 if (!is_resource($handle)) {
                     throw new \RuntimeException('The incremental restore overlay index could not be read.');
                 }
+                $members = [];
                 $locations = [];
                 try {
                     while (($line = fgets($handle)) !== false) {
                         $record = Json::decodeArrayRaw(trim($line), 0);
                         if (!is_array($record)) {
                             throw new \RuntimeException('The incremental restore overlay index contains malformed data.');
+                        }
+                        if (isset($record['member'])) {
+                            $members[$record['member']] = !empty($record['required']);
+                            continue;
                         }
                         $relative = trim(str_replace('\\', '/', (string) ($record['relative_path'] ?? '')), '/');
                         $manifestIndex = (int) ($record['manifest_index'] ?? -1);
@@ -2599,11 +3042,22 @@ final class RestorePointManager
                         // final record for a path is therefore authoritative.
                         $locations[$relative] = [$manifestIndex, $file];
                     }
+                    if (!feof($handle)) {
+                        throw new \RuntimeException('The incremental restore overlay could not be read completely.');
+                    }
                 } finally {
                     fclose($handle);
                 }
 
-                foreach ($locations as $location) {
+                foreach ($members as $relative => $required) {
+                    if ($required && empty($locations[$relative][1]['existed'])) {
+                        throw new \RuntimeException('The incremental restore overlay is missing a required file.');
+                    }
+                }
+                foreach ($locations as $relative => $location) {
+                    if (!isset($members[$relative])) {
+                        continue;
+                    }
                     $manifestIndex = isset($location[0]) ? (int) $location[0] : -1;
                     $file = isset($location[1]) && is_array($location[1]) ? $location[1] : [];
                     $manifest = $manifestIndex >= 0 && isset($chain[$manifestIndex]) && is_array($chain[$manifestIndex])
@@ -2664,6 +3118,17 @@ final class RestorePointManager
         $totalFiles = 0;
         $batchEnd = $offset + $limit;
         try {
+            $rootError = $this->restoreRootError($manifestChain);
+            if ($rootError !== '') {
+                return [
+                    'ok' => false,
+                    'message' => $rootError,
+                    'file_paths' => [],
+                    'total_files' => 0,
+                    'has_database' => false,
+                    'file_errors' => ['restore_root'],
+                ];
+            }
             foreach ($this->restoreFileEntriesFromManifestChain($manifestChain) as $file) {
                 if (!is_array($file)) {
                     continue;
@@ -2747,9 +3212,63 @@ final class RestorePointManager
         return $backupId;
     }
 
+    /** The signed file index includes inherited files and deletion markers. */
+    public function hasRecoveryFiles(array $manifest): bool
+    {
+        $types = array_fill_keys(FileTypeSettings::sanitizeTypes((array) ($manifest['file_type_policy']['selected'] ?? [])), true);
+        foreach ($this->manifestCollectionEntries($manifest, 'file_index') as $key => $file) {
+            $relative = (string) ($file['relative_path'] ?? $key);
+            if (!empty($file['existed']) && $relative !== '' && !$this->isProtectedRecoveryRuntimePath($relative)
+                && isset($types[FileTypeSettings::tokenForPath($relative)])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public function recoveryReady(string $restoreId): bool
+    {
+        return $this->supportsScopedRecovery() && $this->verifiedRecoverySnapshot($restoreId);
+    }
+
+    private function supportsScopedRecovery(): bool
+    {
+        $coordinator = 'ShieldXRecovery\\IsolatedRestoreCoordinator';
+        return (!defined('SHIELDX_RECOVERY_VERSION') || version_compare((string) SHIELDX_RECOVERY_VERSION, '2.0.106', '>='))
+            && (!class_exists($coordinator, false) || defined($coordinator . '::SCOPED_DATABASE_RESTORE'));
+    }
+
+    /** Verify the local backup independently of the currently installed restore runner. */
+    private function verifiedRecoverySnapshot(string $restoreId): bool
+    {
+        try {
+            $plan = $this->buildIsolatedPlan($restoreId, '', true);
+            return !empty($plan['ok']) && !empty($plan['database']['included']);
+        } catch (\Throwable $error) {
+            return false;
+        }
+    }
+
     public function isolatedRestorePlan(string $restoreId, string $archivePinOwner = ''): array
     {
-        $manifest = $this->manifestById($restoreId);
+        try {
+            return $this->buildIsolatedPlan($restoreId, $archivePinOwner, false);
+        } catch (\RuntimeException $error) {
+            return ['ok' => false, 'message' => 'The isolated restore file plan could not be prepared.', 'file_errors' => ['file_plan']];
+        }
+    }
+
+    private function buildIsolatedPlan(string $restoreId, string $archivePinOwner, bool $readinessOnly): array
+    {
+        // Old coordinators expand the database plan to the entire schema. Gate
+        // only new plans so existing jobs can still be inspected or rolled back.
+        if (!$readinessOnly && !$this->supportsScopedRecovery()) {
+            return ['ok' => false, 'message' => __('Update SHIELD-X Recovery to 2.0.106 or later before starting a full restore.', 'xerotact-shield-x-security')];
+        }
+        $manifest = $readinessOnly ? $this->completedLocalManifest($restoreId, true) : $this->manifestById($restoreId);
+        if ($readinessOnly && ($manifest['snapshot_scope'] ?? '') !== 'full_site') {
+            return ['ok' => false];
+        }
         if (!$manifest) {
             return [
                 'ok' => false,
@@ -2769,12 +3288,16 @@ final class RestorePointManager
             ];
         }
 
-        $chain = $this->restoreManifestChain($manifest);
+        $chain = $this->restoreManifestChain($manifest, $readinessOnly ? 'local' : 'auto');
         if ($chain === []) {
             return [
                 'ok' => false,
                 'message' => 'Restore point cannot be restored because its incremental baseline chain is incomplete.',
             ];
+        }
+        $rootError = $this->restoreRootError($chain);
+        if ($rootError !== '') {
+            return ['ok' => false, 'message' => $rootError, 'file_errors' => ['restore_root']];
         }
 
         $integrityErrors = [];
@@ -2827,6 +3350,10 @@ final class RestorePointManager
         );
         $files = [];
         foreach ($this->restoreFileEntriesFromManifestChain($chain) as $file) {
+            // Drain the overlay to detect late membership errors without keeping the entire plan.
+            if ($readinessOnly && $files !== []) {
+                continue;
+            }
             if (!is_array($file)) {
                 continue;
             }
@@ -2835,6 +3362,7 @@ final class RestorePointManager
                 $relative === ''
                 || empty($file['existed'])
                 || $this->isProtectedRecoveryRuntimePath($relative)
+                || $this->isRuntimeLogPath($relative)
                 || !isset($allowedFileTypes[FileTypeSettings::tokenForPath($relative)])
             ) {
                 continue;
@@ -2847,6 +3375,7 @@ final class RestorePointManager
                 'size' => max(0, (int) ($file['size'] ?? 0)),
                 'hash' => strtolower((string) ($file['hash'] ?? '')),
                 'mode' => 0,
+                'missing_mode' => $this->missingTargetMode($file),
             ];
             if (!empty($entry['existed'])) {
                 $filesRoot = (string) ($file['_files_root'] ?? '');
@@ -2881,7 +3410,7 @@ final class RestorePointManager
         ];
         $databaseBackupId = (string) ($manifest['database_backup']['backup_id'] ?? '');
         if ($databaseBackupId !== '') {
-            $backup = $this->databaseBackups->restorePackageMetadata($databaseBackupId, true, true, $archivePinOwner);
+            $backup = $this->databaseBackups->restorePackageMetadata($databaseBackupId, false, true, $archivePinOwner, $manifest['database_backup']);
             $backupPath = is_array($backup) ? (string) ($backup['backup_path'] ?? '') : '';
             if (!is_array($backup) || $backupPath === '' || !is_file($backupPath) || !is_readable($backupPath)) {
                 return [
@@ -2899,6 +3428,7 @@ final class RestorePointManager
                 'row_export_mode' => (string) ($backup['row_export_mode'] ?? ''),
                 'table_count' => max(0, (int) ($backup['table_count'] ?? 0)),
                 'rows_exported' => max(0, (int) ($backup['rows_exported'] ?? 0)),
+                'shared_tables' => $this->databaseBackups->sharedNetworkTables(),
             ];
         }
 
@@ -2906,6 +3436,8 @@ final class RestorePointManager
             'ok' => true,
             'restore_id' => (string) ($manifest['restore_id'] ?? $restoreId),
             'site_root' => $this->rootPath(),
+            // WordPress reads .maintenance and wp-load.php here, which can be a folder below the site root.
+            'core_root' => defined('ABSPATH') ? WordPressPaths::normalizeDirectory((string) ABSPATH) : '',
             'site_url' => function_exists('site_url') ? (string) site_url('/') : '',
             'files' => $files,
             'database' => $database,
@@ -2966,7 +3498,7 @@ final class RestorePointManager
     }
 
     /**
-     * @param array<int,string> $paths
+     * @param array<string,mixed> $hookExtra
      * @return array<int,string>
      */
     public function updatePathsFromHookExtra(array $hookExtra): array
@@ -3063,8 +3595,8 @@ final class RestorePointManager
         }
 
         $directory = $this->restoreDirectory() . '/' . $restoreId;
-        $manifest = $this->readJson($this->storage->restoreManifest($directory));
-        if (empty($manifest) || !$this->manifestHmacValid($manifest)) {
+        $manifest = $this->verifiedLocalCapture($restoreId, false);
+        if ($manifest === []) {
             return [
                 'ok' => false,
                 'status' => 'failed',
@@ -3082,7 +3614,8 @@ final class RestorePointManager
             'type' => 'restore_point',
             'status' => 'completed',
             'restore_id' => $restoreId,
-            'message' => 'Restore point created.',
+            'message' => trim('Restore point created. ' . $this->completionNotice($manifest)),
+            'manual_drive_destination' => (string) ($manifest['manual_drive_destination'] ?? ''),
             'path' => $directory,
             'files' => $filesCount,
             'bytes_exported' => (int) ($manifest['bytes_exported'] ?? 0),
@@ -3095,7 +3628,7 @@ final class RestorePointManager
             'percent' => 100,
             'files_processed' => $metadataSkipped + $hashChecks,
             'files_total' => max(1, $metadataSkipped + $hashChecks),
-            /* translators: %d: number of files captured in the restore point. */
+            /* translators: %d: number of files captured in the restore point or full backup. */
             'files_label' => sprintf(__('%d files captured', 'xerotact-shield-x-security'), $filesCount),
             'batches' => 0,
             'batches_label' => __('Ready', 'xerotact-shield-x-security'),
@@ -3103,16 +3636,32 @@ final class RestorePointManager
         ];
     }
 
+    /** @return array<string,mixed> */
+    private function verifiedLocalCapture(string $restoreId, bool $requireDatabase): array
+    {
+        $manifest = $this->completedLocalManifest($restoreId, $requireDatabase);
+        if ($manifest === []) {
+            return [];
+        }
+        if (($manifest['snapshot_scope'] ?? '') === 'setup_changes') {
+            // Setup has its own sealed journal and event archive, not a site database.
+            return $this->verifyDownloadedManifest($manifest, $restoreId)
+                && $this->snapshotFilesValid($manifest, $this->restoreDirectory() . '/' . $restoreId) ? $manifest : [];
+        }
+        // Use restore preflight for the captured database and every required parent.
+        $storage = new BackupStorageManager($this->storage);
+        return $storage->localRestoreChainValid($restoreId, $manifest) ? $manifest : [];
+    }
+
     /**
      * Recover the completed state after the worker's job file has been removed.
-     * This checks the signed completion evidence without scanning backup data.
      *
      * @return array<string,mixed>
      */
     public function recoverCompletedProgressiveCreate(string $restoreId, bool $requireDatabase = false): array
     {
         $restoreId = strtolower(trim($restoreId));
-        $manifest = $this->completedLocalManifest($restoreId, $requireDatabase);
+        $manifest = $this->verifiedLocalCapture($restoreId, $requireDatabase);
         $failure = [
             'ok' => false,
             'status' => 'failed',
@@ -3126,7 +3675,7 @@ final class RestorePointManager
         return $this->publicProgressiveCreateState([
             'status' => 'completed',
             'restore_id' => $restoreId,
-            'message' => 'Restore point created.',
+            'message' => trim('Restore point created. ' . $this->completionNotice($manifest)),
             'directory' => $this->restoreDirectory() . '/' . $restoreId,
             'manifest' => $manifest,
         ]);
@@ -3239,6 +3788,43 @@ final class RestorePointManager
         if ($manifest === [] || !in_array((string) ($manifest['format'] ?? 'shieldx-restore-point-v1'), ['shieldx-restore-point-v1', 'shieldx-restore-point-v2'], true)) {
             return $failure;
         }
+        return $this->snapshotPage($manifest, $this->restoreDirectory() . '/' . $restoreId, $cursor);
+    }
+
+    /** Verify a signed generation in its original or temporary download directory. */
+    public function snapshotFilesValid(array $manifest, string $directory): bool
+    {
+        $cursor = [];
+        do {
+            $page = $this->verifySnapshotPage($manifest, $directory, $cursor);
+            if (!$page) {
+                return false;
+            }
+            $cursor = $page['cursor'];
+        } while (!$page['done']);
+        return true;
+    }
+
+    private function verifySnapshotPage(array $manifest, string $directory, array $cursor): array
+    {
+        $page = $this->snapshotPage($manifest, $directory, $cursor + ['stage' => 'index_parts']);
+        if (empty($page['ok'])) {
+            return [];
+        }
+        foreach ($page['entries'] as $entry) {
+            $path = $this->safeBackupPath($entry['relative_path'], $directory);
+            if ($path === '' || !is_readable($path) || filesize($path) !== $entry['size']
+                || !hash_equals($entry['sha256'], (string) hash_file('sha256', $path))) {
+                return [];
+            }
+        }
+        return $page;
+    }
+
+    private function snapshotPage(array $manifest, string $directory, array $cursor): array
+    {
+        $failure = ['ok' => false, 'message' => 'The local restore point manifest or one of its required files is invalid.'];
+        $restoreId = (string) ($manifest['restore_id'] ?? '');
         $stage = (string) ($cursor['stage'] ?? 'manifest');
         $partIndex = max(0, (int) ($cursor['part'] ?? 0));
         $offset = max(0, (int) ($cursor['offset'] ?? 0));
@@ -3247,6 +3833,8 @@ final class RestorePointManager
         $announced = !empty($cursor['announced']);
         $entries = [];
         if ($stage === 'manifest') {
+            $manifestPath = $this->storage->restoreManifest($directory);
+            $manifestSize = filesize($manifestPath);
             $digest = hash_file('sha256', $manifestPath);
             if (!is_string($digest)) {
                 return $failure;
@@ -3278,7 +3866,7 @@ final class RestorePointManager
                     return $failure;
                 }
                 $relative = (string) ($part['path'] ?? '');
-                $path = $this->manifestPartPath($restoreId, $relative);
+                $path = $this->manifestPartPath($restoreId, $relative, $directory);
                 $size = $path !== '' && is_file($path) ? @filesize($path) : false;
                 $expected = strtolower((string) ($part['sha256'] ?? ''));
                 if (!is_int($size) || $size < 1 || $size > self::BASE_INDEX_SOURCE_MAX_BYTES || is_link($path) || $size !== (int) ($part['bytes'] ?? -1) || preg_match('/^[a-f0-9]{64}$/', $expected) !== 1) {
@@ -3412,7 +4000,7 @@ final class RestorePointManager
 
         $job['status'] = 'completed';
         $job['manifest'] = $manifest;
-        $job['message'] = 'Restore point created.';
+        $job['message'] = trim('Restore point created. ' . $this->completionNotice($manifest));
         $job['updated_at'] = gmdate('c');
         $this->removeRestoreJob($restoreId, $job);
         $this->resumableJobs->complete('restore_point', $restoreId);
@@ -3654,6 +4242,7 @@ final class RestorePointManager
             'ok' => $status !== 'failed',
             'type' => 'restore_point',
             'status' => $status,
+            'manual_drive_destination' => $manifest['manual_drive_destination'] ?? null,
             'restore_id' => (string) ($job['restore_id'] ?? ''),
             'message' => (string) ($job['message'] ?? ''),
             'paused_reason' => (string) ($job['paused_reason'] ?? ''),
@@ -3710,7 +4299,7 @@ final class RestorePointManager
                     ? (string) ($dbProgress['files_label'] ?? __('Preparing database tables', 'xerotact-shield-x-security'))
                     : ($fullRootExport
                 ? sprintf(
-                    /* translators: %d: number of files captured in the full backup. */
+                    /* translators: %d: number of files captured in the restore point or full backup. */
                     __('%d files captured', 'xerotact-shield-x-security'),
                     $filesCount
                 )
@@ -3898,14 +4487,13 @@ final class RestorePointManager
     /**
      * @return array<int,string>
      */
-    private function directoryChildren(string $directory, bool $updateFileScope = false): array
+    private function directoryChildren(string $directory, bool $updateFileScope, array &$manifest): array
     {
-        $items = scandir($directory);
+        $searchable = DIRECTORY_SEPARATOR !== '/' || is_executable($directory);
+        $items = $searchable && is_readable($directory) ? @scandir($directory) : false;
         if (!is_array($items)) {
-            if ($updateFileScope) {
-                throw new \RuntimeException('An installed update directory could not be read.');
-            }
-            return [];
+            // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Both messages are fixed literals used for retry classification.
+            throw new \RuntimeException($updateFileScope ? 'An installed update directory could not be read.' : self::DIRECTORY_READ_ERROR);
         }
 
         $children = [];
@@ -3919,6 +4507,7 @@ final class RestorePointManager
                 if ($updateFileScope) {
                     throw new \RuntimeException('An installed update directory contains an unsafe backup path.');
                 }
+                $this->noteSkippedLink($manifest, $path);
                 continue;
             }
 
@@ -3930,6 +4519,54 @@ final class RestorePointManager
         }
 
         return array_reverse($children);
+    }
+
+    /**
+     * Linked files and folders are never followed. Record them so the administrator knows they are not in the backup.
+     *
+     * @param array<string,mixed> $manifest
+     */
+    private function noteSkippedLink(array &$manifest, string $path): void
+    {
+        $relative = $this->relativePath($this->isAbsolute(str_replace('\\', '/', $path)) ? $path : $this->rootPath() . '/' . $path);
+        if ($relative === '' || $this->isInsideStorage($path) || $this->pathHasNoSymlinks($this->rootPath() . '/' . $relative)) {
+            return;
+        }
+        $manifest['skipped_links_count'] = (int) ($manifest['skipped_links_count'] ?? 0) + 1;
+        if (count((array) ($manifest['skipped_links'] ?? [])) < self::SKIPPED_LINKS_LISTED) {
+            // The signed manifest is JSON, so names in another encoding are counted but not listed.
+            if (preg_match('//u', $relative) === 1) {
+                $manifest['skipped_links'][] = $relative;
+            }
+        }
+    }
+
+    /** @param array<string,mixed> $manifest */
+    private function completionNotice(array $manifest): string
+    {
+        $notices = [];
+        $links = max(0, (int) ($manifest['skipped_links_count'] ?? 0));
+        if ($links > 0) {
+            $notices[] = sprintf(
+                /* translators: 1: number of symbolic links, 2: example path. */
+                _n(
+                    '%1$d symbolic link was not followed, so its contents are not in this restore point: %2$s. Back up the linked location separately.',
+                    '%1$d symbolic links were not followed, so their contents are not in this restore point. First link: %2$s. Back up the linked locations separately.',
+                    $links,
+                    'xerotact-shield-x-security'
+                ),
+                $links,
+                (string) ($manifest['skipped_links'][0] ?? '-')
+            );
+        }
+        // The database backup names network tables it left out. Repeat only that part.
+        $database = (string) ($manifest['database_backup']['message'] ?? '');
+        $created = 'Database backup created. ';
+        if (strpos($database, $created) === 0) {
+            $notices[] = substr($database, strlen($created));
+        }
+
+        return implode(' ', $notices);
     }
 
     /**
@@ -4051,10 +4688,9 @@ final class RestorePointManager
     {
         $clean = [];
         foreach ($paths as $path) {
-            $path = trim(str_replace('\\', '/', (string) $path), '/');
+            $path = str_replace('\\', '/', (string) $path);
             $path = preg_replace('#/+#', '/', $path);
-            $path = is_string($path) ? str_replace("\0", '', $path) : '';
-            if ($path === '' || strpos($path, '..') !== false) {
+            if (!is_string($path) || !self::validSnapshotPath($path)) {
                 continue;
             }
 
@@ -4062,6 +4698,18 @@ final class RestorePointManager
         }
 
         return array_values(array_unique($clean));
+    }
+
+    private function invalidFileSelection(string $restoreId): array
+    {
+        return [
+            'ok' => false,
+            'message' => 'Select files available in this restore point. No files or database tables were changed.',
+            'restore_id' => $restoreId,
+            'files_restored' => 0, 'files_removed' => 0, 'files_skipped' => 0, 'protected_files_skipped' => 0,
+            'file_errors' => ['file_selection'],
+            'database' => ['ok' => false, 'skipped' => true, 'message' => 'Database restore was not started.'],
+        ];
     }
 
     /**
@@ -4072,10 +4720,11 @@ final class RestorePointManager
     {
         $clean = [];
         foreach ($tables as $table) {
-            $table = trim((string) $table);
-            if (preg_match('/^[A-Za-z0-9_]+$/', $table) === 1) {
-                $clean[] = $table;
+            $table = is_string($table) ? trim($table) : '';
+            if (preg_match('/^[A-Za-z0-9_]+$/', $table) !== 1) {
+                return [];
             }
+            $clean[] = $table;
         }
 
         return array_values(array_unique($clean));
@@ -4160,6 +4809,9 @@ final class RestorePointManager
 
         clearstatcache(true, $path);
         $exists = is_file($path);
+        if (!$exists) {
+            $this->assertMissingPathAccessible($path);
+        }
         if ($updateFileScope && !$exists) {
             throw new \RuntimeException('An installed update file disappeared during backup.');
         }
@@ -4184,14 +4836,8 @@ final class RestorePointManager
         ];
         $manifest['metadata_checked_count'] = (int) ($manifest['metadata_checked_count'] ?? 0) + 1;
 
-        if ($incremental && $this->sameFileMetadata($currentMetadata, $previousIndex) && $this->canSkipIncrementalHash($relative)) {
-            $currentMetadata['hash'] = (string) ($previousIndex['hash'] ?? '');
-            $manifest['file_index'][$relative] = $currentMetadata;
-            $manifest['metadata_skipped_count'] = (int) ($manifest['metadata_skipped_count'] ?? 0) + 1;
-            $this->maybeFlushManifestCollections($filesDirectory, $manifest);
-            return;
-        }
-
+        // Equal size and whole-second mtime do not prove equal content. Reuse
+        // the parent copy only after sameFileState confirms its digest.
         $hash = $exists ? (string) hash_file('sha256', $path) : '';
         if ($exists) {
             $manifest['hash_checks_count'] = (int) ($manifest['hash_checks_count'] ?? 0) + 1;
@@ -4225,9 +4871,14 @@ final class RestorePointManager
 
                 return;
             }
-            if ($updateFileScope && ($hash === '' || filesize($backupPath) !== $size || hash_file('sha256', $backupPath) !== $hash
-                || $this->safeSnapshotSourcePath($path) !== $path || hash_file('sha256', $path) !== $hash)) {
-                throw new \RuntimeException('An installed update file changed during backup.');
+            // A successful copy can contain different bytes if the source changed after hashing.
+            // Never publish that manifest or count it toward retention.
+            clearstatcache(true, $backupPath);
+            if ($hash === '' || !is_file($backupPath) || filesize($backupPath) !== $size
+                || hash_file('sha256', $backupPath) !== $hash
+                || ($updateFileScope && ($this->safeSnapshotSourcePath($path) !== $path || hash_file('sha256', $path) !== $hash))) {
+                // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Both messages are fixed literals used for retry classification.
+                throw new \RuntimeException($updateFileScope ? 'An installed update file changed during backup.' : self::SNAPSHOT_COPY_ERROR);
             }
         }
 
@@ -4241,24 +4892,9 @@ final class RestorePointManager
             'hash_algorithm' => 'sha256',
             'hash' => $hash,
             'change_type' => $this->changeType($currentIndex, $previousIndex),
-        ];
+        ] + $this->capturedMode($path, $exists);
         $manifest['bytes_exported'] = (int) $manifest['bytes_exported'] + $size;
         $this->maybeFlushManifestCollections($filesDirectory, $manifest);
-    }
-
-    private function canSkipIncrementalHash(string $relative): bool
-    {
-        $relative = strtolower(trim(str_replace('\\', '/', $relative), '/'));
-        if ($relative === 'wp-config.php' || $relative === '.htaccess' || $relative === 'web.config' || $relative === 'index.php') {
-            return false;
-        }
-
-        $extension = strtolower((string) pathinfo($relative, PATHINFO_EXTENSION));
-        if (in_array($extension, ['php', 'phtml', 'phar', 'js', 'htaccess'], true)) {
-            return false;
-        }
-
-        return true;
     }
 
     /**
@@ -4268,7 +4904,7 @@ final class RestorePointManager
     private function expandBackupTargets(array $paths, bool $forceFullSiteSnapshot = false): array
     {
         if ($paths !== []) {
-            return array_values(array_unique(array_filter(array_map('strval', $paths))));
+            return array_values(array_unique(array_filter(array_map('strval', $paths), 'strlen')));
         }
         if ($forceFullSiteSnapshot) {
             return $this->fullSitePaths();
@@ -4279,7 +4915,7 @@ final class RestorePointManager
             : $this->defaultCriticalPaths();
         $targets = $this->settings->defaultPaths($fallback);
 
-        return array_values(array_unique(array_filter(array_map('strval', $targets))));
+        return array_values(array_unique(array_filter(array_map('strval', $targets), 'strlen')));
     }
 
     /**
@@ -4316,6 +4952,9 @@ final class RestorePointManager
         $absolute = $this->absolutePath($relative);
         if ($absolute !== '' && file_exists($absolute)) {
             return;
+        }
+        if ($absolute !== '') {
+            $this->assertMissingPathAccessible($absolute);
         }
 
         $currentIndex = [
@@ -4373,9 +5012,7 @@ final class RestorePointManager
             return null;
         }
 
-        usort($files, static function (string $left, string $right): int {
-            return self::restorePointPathTimestamp($right) <=> self::restorePointPathTimestamp($left);
-        });
+        $files = $this->newestManifestPaths($files);
 
         foreach ($files as $file) {
             $size = @filesize($file);
@@ -5136,21 +5773,6 @@ final class RestorePointManager
      * @param array<string,mixed>|null $previous
      * @param array<string,mixed> $current
      */
-    private function sameFileMetadata(array $current, ?array $previous): bool
-    {
-        if ($previous === null || (string) ($previous['hash'] ?? '') === '') {
-            return false;
-        }
-
-        return !empty($current['existed']) === !empty($previous['existed'])
-            && (int) ($current['size'] ?? 0) === (int) ($previous['size'] ?? 0)
-            && (string) ($current['modified_at'] ?? '') === (string) ($previous['modified_at'] ?? '');
-    }
-
-    /**
-     * @param array<string,mixed>|null $previous
-     * @param array<string,mixed> $current
-     */
     private function changeType(array $current, ?array $previous): string
     {
         if ($previous === null || empty($previous['existed'])) {
@@ -5198,6 +5820,16 @@ final class RestorePointManager
         return $root !== '' ? [$root] : $this->defaultCriticalPaths();
     }
 
+    /** @param array<string,mixed> $settings */
+    public function saveRetentionPolicy(array $settings): bool
+    {
+        $this->storage->ensure();
+        $result = $this->withRestoreInventoryLock(LOCK_EX, function () use ($settings): array {
+            return ['ok' => $this->settings->save($settings)];
+        });
+        return !empty($result['ok']);
+    }
+
     private function enforceRetention(): void
     {
         if ($this->settings->retentionMode() === 'unlimited') {
@@ -5205,8 +5837,67 @@ final class RestorePointManager
         }
 
         $this->withRestoreInventoryLock(LOCK_EX, function (): array {
+            if (!$this->settings->retentionStillCurrent()) {
+                return ['ok' => false, 'message' => 'Retention deferred because the current policy could not be confirmed.'];
+            }
             return $this->pruneByRetentionPolicy();
         });
+    }
+
+    /** Keep the entire source chain available until the standalone engine publishes its active marker. */
+    public function withRestorePreparation(callable $work): array
+    {
+        $this->storage->ensure();
+        return $this->withRestoreInventoryLock(LOCK_SH, $work);
+    }
+
+    /** Exclude starts until destructive cleanup finishes. The engine removes its marker on rollback or finalization. */
+    public function withRecoveryIdle(callable $work): array
+    {
+        $this->storage->ensure();
+        return $this->withRestoreInventoryLock(LOCK_EX, static function () use ($work): array {
+            return self::isolatedRestoreActive()
+                ? ['ok' => false, 'busy' => true, 'message' => __('Finish or roll back the active Recovery job first.', 'xerotact-shield-x-security')]
+                : $work();
+        });
+    }
+
+    /** A restore can outlive WordPress, change its options or disable the Recovery add-on. */
+    public static function isolatedRestoreActive(): bool
+    {
+        $registered = function_exists('get_option') ? get_option('shieldx_recovery_settings', []) : [];
+        $vaults = [$registered['vault_dir'] ?? '', defined('SHIELDX_RECOVERY_PRIVATE_VAULT') ? SHIELDX_RECOVERY_PRIVATE_VAULT : ''];
+        if (class_exists('\ShieldXRecovery\RecoveryRepository')) {
+            $vaults[] = \ShieldXRecovery\RecoveryRepository::fromWordPress()->vaultDir();
+        }
+        clearstatcache();
+        foreach ($vaults as $vault) {
+            if (!is_string($vault) || $vault === '' || strpos($vault, "\0") !== false || strpos($vault, '://') !== false) {
+                continue;
+            }
+            $jobs = rtrim($vault, '/\\') . '/jobs';
+            if (DIRECTORY_SEPARATOR === '/' && !file_exists($vault)) {
+                // Distinguish an uncreated vault from one hidden by an unsearchable ancestor.
+                $ancestor = dirname($vault);
+                while (!file_exists($ancestor) && dirname($ancestor) !== $ancestor) {
+                    $ancestor = dirname($ancestor);
+                }
+                if (is_dir($ancestor) && !is_executable($ancestor)) {
+                    return true;
+                }
+            }
+            // Listing a POSIX directory does not imply permission to look up its active marker.
+            foreach ([$vault, $jobs] as $directory) {
+                if (is_link($directory) || (file_exists($directory) && (!is_dir($directory)
+                    || !is_readable($directory) || (DIRECTORY_SEPARATOR === '/' && !is_executable($directory))))) {
+                    return true;
+                }
+            }
+            if (file_exists($jobs . '/.active') || is_link($jobs . '/.active')) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Serialize destructive inventories against another cleanup or a new incremental capture. */
@@ -5220,7 +5911,7 @@ final class RestorePointManager
         }
         try {
             if (!flock($handle, $mode | LOCK_NB)) {
-                return ['ok' => false, 'message' => 'Restore point storage is busy. Retry after the current operation finishes.'];
+                return ['ok' => false, 'busy' => true, 'message' => 'Restore point storage is busy. Retry after the current operation finishes.'];
             }
             return $work();
         } finally {
@@ -5245,11 +5936,71 @@ final class RestorePointManager
         } else {
             $byAge = array_filter($points, static function (array $point): bool { return !$point['pending']; });
             uasort($byAge, static function (array $a, array $b): int {
-                return $b['created'] <=> $a['created'];
+                return ($b['created'] <=> $a['created']) ?: strcmp($b['created_us'], $a['created_us']);
             });
             $keep = array_slice($byAge, 0, $this->settings->retentionCount(), true);
+            $boundary = end($keep);
+            if ($boundary !== false) {
+                // A legacy point without fractional time could be anywhere in its second.
+                foreach ($byAge as $id => $point) {
+                    if ($point['created'] === $boundary['created']
+                        && ($point['created_us'] === '' || $point['created_us'] === $boundary['created_us'])) {
+                        $keep[$id] = $point;
+                    }
+                }
+            }
+        }
+        $this->retainVerifiedRecoverySnapshot($points, $keep);
+        // An empty capture can still contain a useful database. Keep the most
+        // recent file backup as well until another file capture replaces it.
+        if (in_array('empty', array_column($keep, 'capture'), true)
+            && !in_array('files', array_column($keep, 'capture'), true)) {
+            $fallback = '';
+            foreach ($points as $id => $point) {
+                if ($point['capture'] !== 'files') {
+                    continue;
+                }
+                if ($fallback === '' || [$point['created'], $point['created_us']] > [$points[$fallback]['created'], $points[$fallback]['created_us']]) {
+                    $fallback = $id;
+                }
+            }
+            if ($fallback !== '') {
+                $keep[$fallback] = $points[$fallback];
+            }
         }
         return $this->pruneRestorePoints($root, $points, $keep);
+    }
+
+    /** The inventory is child-first. Skip expensive checks when no recovery chain is at risk. */
+    private function retainVerifiedRecoverySnapshot(array $points, array &$keep): void
+    {
+        $protected = array_fill_keys(array_keys($keep), true);
+        $candidates = [];
+        $atRisk = false;
+        foreach ($points as $id => $point) {
+            if (isset($protected[$id]) && $point['parent'] !== '') {
+                $protected[$point['parent']] = true;
+            }
+            if ($point['recovery_candidate']) {
+                $candidates[$id] = $point;
+                $atRisk = $atRisk || !isset($protected[$id]);
+            }
+        }
+        if (!$atRisk) {
+            return;
+        }
+        // Signed metadata identifies candidates, but does not prove the files or database still exist.
+        uasort($candidates, static function (array $a, array $b): int {
+            return ($b['created'] <=> $a['created']) ?: strcmp($b['created_us'], $a['created_us']);
+        });
+        foreach ($candidates as $id => $point) {
+            if ($this->verifiedRecoverySnapshot($id)) {
+                $keep[$id] = $point;
+                return;
+            }
+        }
+        // Verification may be temporarily unavailable. Defer deletion of these chains.
+        $keep += $candidates;
     }
 
     public static function cleanupBlockerMessage(): string
@@ -5306,10 +6057,67 @@ final class RestorePointManager
         return sprintf(__('Cleanup paused for %1$s. %2$s', 'xerotact-shield-x-security'), $id, $detail);
     }
 
-    /** Called under the inventory lock so the last verified state also reaches the admin page. */
-    private function verifiedCleanupInventory(string $root): array
+    /** Keep the source pinned across requests, even if WordPress rejects the progress option. */
+    public function saveScheduledCheckpoint(array $state): bool
     {
-        $inventory = $this->cleanupInventory($root);
+        $state['kind'] = 'scheduled_restore_point';
+        $state['job_checksum'] = $this->jobChecksum($state);
+        $path = $this->storage->sensitiveFile($this->restoreDirectory() . '/scheduled-progress.json', true);
+        $json = wp_json_encode($state, JSON_UNESCAPED_SLASHES);
+        return $path !== '' && $state['job_checksum'] !== '' && is_string($json) && $this->writeJsonFile($path, $json);
+    }
+
+    /** An empty array means absent. Null means cleanup and scheduling must stop. */
+    public function scheduledCheckpoint(): ?array
+    {
+        clearstatcache();
+        $path = $this->storage->sensitiveFile($this->restoreDirectory() . '/scheduled-progress.json');
+        if ($path === '' || is_link($path)) {
+            return null;
+        }
+        if (!file_exists($path)) {
+            return [];
+        }
+        if (!is_file($path) || !is_readable($path) || filesize($path) > 4096) {
+            return null;
+        }
+        $state = $this->readJson($path);
+        if (($state['kind'] ?? '') !== 'scheduled_restore_point' || !$this->jobChecksumValid($state)
+            || !is_string($state['restore_id'] ?? null) || $this->restorePointInfoFromDirectory($state['restore_id']) === null) {
+            return null;
+        }
+        unset($state['kind'], $state['job_checksum']);
+        return $state;
+    }
+
+    public function clearScheduledCheckpoint(): bool
+    {
+        $path = $this->storage->sensitiveFile($this->restoreDirectory() . '/scheduled-progress.json');
+        return $path !== '' && !is_link($path) && (!file_exists($path) || (is_file($path) && $this->deletePrivateFile($path)));
+    }
+
+    /** Called under the inventory lock so the last verified state also reaches the admin page. */
+    private function verifiedCleanupInventory(string $root, string $verifiedRemoteLeaf = ''): array
+    {
+        if (self::isolatedRestoreActive()) {
+            return ['ok' => false, 'message' => __('Restore point cleanup is on hold. Finish or roll back the active Recovery job first.', 'xerotact-shield-x-security')];
+        }
+        $checkpoint = $this->scheduledCheckpoint();
+        if ($checkpoint === null) {
+            return ['ok' => false, 'message' => __('Cleanup paused because scheduled backup progress could not be verified.', 'xerotact-shield-x-security')];
+        }
+        if (ScheduledTransferQueue::unreadable(ScheduledRestorePointRunner::HOOK)) {
+            return ['ok' => false, 'message' => __('Cleanup paused because the upload queue needs repair.', 'xerotact-shield-x-security')];
+        }
+        $inventory = $this->cleanupInventory($root, $verifiedRemoteLeaf);
+        $state = $checkpoint ?: get_option(ScheduledRestorePointRunner::PROGRESS_OPTION, []);
+        $pending = array_keys(ScheduledTransferQueue::pending(ScheduledRestorePointRunner::HOOK));
+        $pending[] = $state['restore_id'] ?? '';
+        foreach ($pending as $id) {
+            if (is_string($id) && isset($inventory['points'][$id])) {
+                $inventory['points'][$id]['scheduled'] = true;
+            }
+        }
         $previous = get_option(self::CLEANUP_ISSUE_OPTION, false);
         if (isset($inventory['points'])) {
             if ($previous !== false) {
@@ -5324,7 +6132,7 @@ final class RestorePointManager
     }
 
     /** Authenticate every local dependency before removing files. Keep only bounded metadata per point. */
-    private function cleanupInventory(string $root): array
+    private function cleanupInventory(string $root, string $verifiedRemoteLeaf = ''): array
     {
         $names = @scandir($root);
         if (!is_array($names)) {
@@ -5373,8 +6181,20 @@ final class RestorePointManager
                 || ($parent !== '' && ($this->restorePointInfoFromDirectory($parent)['restore_id'] ?? '') !== $parent)) {
                 return ['reason' => 'metadata', 'restore_id' => $id];
             }
+            $stamp = $manifest['created_us'] ?? '';
+            $capture = '';
+            if (!$pending && in_array($manifest['snapshot_scope'] ?? 'full_site', ['full_site', 'selected_paths'], true)) {
+                // Incrementals with zero changed files still retain their entire parent chain.
+                $copies = (int) ($manifest['hashes_count'] ?? $manifest['files_count'] ?? count((array) ($manifest['files'] ?? [])));
+                $capture = $parent !== '' || $copies > 0 ? 'files' : 'empty';
+            }
             $points[$id] = [
+                'capture' => $capture,
+                'recovery_candidate' => $capture === 'files' && ($manifest['snapshot_scope'] ?? '') === 'full_site'
+                    && !empty($manifest['database_backup']['backup_id']) && empty($manifest['truncated']),
+                'created_us' => is_string($stamp) && preg_match('/^[0-9]{16}$/D', $stamp) ? $stamp : '',
                 'parent' => $parent, 'created' => (int) strtotime($info['created_at']), 'children' => 0,
+                'database' => (string) ($manifest['database_backup']['backup_id'] ?? ($pending ? ($job['database_backup_id'] ?? '') : '')),
                 'hmac' => $manifest['manifest_hmac'] ?? '', 'pending' => $pending, 'quarantine' => QuarantineBackup::requiresRetention($manifest),
             ];
         }
@@ -5382,6 +6202,11 @@ final class RestorePointManager
             $parent = $point['parent'];
             if ($parent !== '') {
                 if (!isset($points[$parent])) {
+                    // Only this upload may have a verified Drive-only parent.
+                    if ($id === $verifiedRemoteLeaf) {
+                        $points[$id]['parent'] = '';
+                        continue;
+                    }
                     return ['reason' => 'baseline', 'restore_id' => $id, 'base_restore_id' => $parent];
                 }
                 ++$points[$parent]['children'];
@@ -5418,7 +6243,7 @@ final class RestorePointManager
         $required = [];
         foreach ($points as $id => $point) {
             if (!isset($keep[$id])) {
-                if ($point['pending'] || $this->hasActiveProgressiveRestorePointJob($root . '/' . $id, $root)) {
+                if ($point['pending'] || !empty($point['scheduled']) || $this->hasActiveProgressiveRestorePointJob($root . '/' . $id, $root)) {
                     ++$result['skipped_active_restore_points'];
                 } elseif (isset($required[$id]) || $point['quarantine']) {
                     ++$result['skipped_required_restore_points'];
@@ -5481,14 +6306,14 @@ final class RestorePointManager
 
         $source = $this->sanitizeRestoreSource($source);
         $manifest = $this->readJson($this->storage->restoreManifest($this->restoreDirectory() . '/' . $restoreId));
-        $valid = !empty($manifest) && $this->manifestHmacValid($manifest);
+        $valid = ($manifest['restore_id'] ?? '') === $restoreId && $this->manifestHmacValid($manifest);
         if (!$valid && $source === 'auto') {
             if (!BackupStorageManager::fromWordPress()->ensureRestorePointLocal($restoreId)) {
                 return null;
             }
 
             $manifest = $this->readJson($this->storage->restoreManifest($this->restoreDirectory() . '/' . $restoreId));
-            $valid = !empty($manifest) && $this->manifestHmacValid($manifest);
+            $valid = ($manifest['restore_id'] ?? '') === $restoreId && $this->manifestHmacValid($manifest);
         }
         if (!$valid) {
             return null;
@@ -5506,29 +6331,7 @@ final class RestorePointManager
 
     private function restorePointCleanupCutoff(string $beforeDate): ?int
     {
-        $beforeDate = trim($beforeDate);
-        if (!preg_match('/^([0-9]{4})-([0-9]{2})-([0-9]{2})$/', $beforeDate, $matches)) {
-            return null;
-        }
-
-        $year = (int) $matches[1];
-        $month = (int) $matches[2];
-        $day = (int) $matches[3];
-        if (!checkdate($month, $day, $year)) {
-            return null;
-        }
-
-        $cutoff = gmmktime(0, 0, 0, $month, $day, $year);
-        if ($cutoff === false) {
-            return null;
-        }
-
-        $today = gmmktime(0, 0, 0, (int) gmdate('m'), (int) gmdate('d'), (int) gmdate('Y'));
-        if ($today === false || $cutoff > $today) {
-            return null;
-        }
-
-        return $cutoff;
+        return DatabaseBackupManager::backupCleanupCutoff($beforeDate);
     }
 
     /**
@@ -5557,16 +6360,60 @@ final class RestorePointManager
         ];
     }
 
-    private static function restorePointPathTimestamp(string $manifestPath): int
+    /**
+     * @param string[] $paths
+     * @return string[]
+     */
+    private function newestManifestPaths(array $paths): array
     {
-        $restoreId = basename(dirname($manifestPath));
-        if (!preg_match('/^restore-([0-9]{4})([0-9]{2})([0-9]{2})-([0-9]{2})([0-9]{2})([0-9]{2})-[a-f0-9]{32}$/', $restoreId, $matches)) {
-            return 0;
+        $files = [];
+        foreach ($paths as $path) {
+            $files[basename(dirname($path))] = $path;
         }
+        $ordered = [];
+        foreach ($this->newestRestoreIds($files) as $id) {
+            $ordered[] = $files[$id];
+        }
+        return $ordered;
+    }
 
-        $timestamp = gmmktime((int) $matches[4], (int) $matches[5], (int) $matches[6], (int) $matches[2], (int) $matches[3], (int) $matches[1]);
-
-        return is_int($timestamp) ? $timestamp : 0;
+    /**
+     * Read only a bounded header for local IDs that share a second.
+     * @param array<string,string> $files
+     * @param array<string,string> $remote
+     * @return string[]
+     */
+    private function newestRestoreIds(array $files, array $remote = []): array
+    {
+        $ids = array_keys($files + $remote);
+        rsort($ids, SORT_STRING);
+        for ($start = 0, $n = count($ids); $start < $n; $start = $end) {
+            $end = $start + 1;
+            while ($end < $n && strncmp($ids[$start], $ids[$end], 23) === 0) {
+                ++$end;
+            }
+            if ($end === $start + 1) {
+                continue;
+            }
+            $order = [];
+            for ($i = $start; $i < $end; ++$i) {
+                $id = $ids[$i];
+                $order[$id] = $remote[$id] ?? '';
+                if (isset($files[$id])) {
+                    $header = @file_get_contents($files[$id], false, null, 0, 512);
+                    if (is_string($header) && preg_match('/^    "created_us": "([0-9]{16})",$/m', $header, $match)) {
+                        $order[$id] = $match[1];
+                    }
+                }
+            }
+            uksort($order, static function (string $a, string $b) use ($order): int {
+                return strcmp($order[$b], $order[$a]) ?: strcmp($b, $a);
+            });
+            foreach (array_keys($order) as $i => $id) {
+                $ids[$start + $i] = $id;
+            }
+        }
+        return $ids;
     }
 
     private function hasActiveProgressiveRestorePointJob(string $directory, string $root): bool
@@ -5637,52 +6484,64 @@ final class RestorePointManager
         $failedFiles = 0;
 
         try {
+            $manifest = $this->storage->restoreManifest($real);
+            if ($manifest === '' || is_link($manifest) || !is_file($manifest)
+                || !self::canPruneDirectory($root) || !self::canPruneDirectory($real)) {
+                throw new \RuntimeException('Restore point storage is unavailable.');
+            }
+            // Preflight the whole tree before touching siblings. Stream both passes to bound memory.
             $iterator = new \RecursiveIteratorIterator(
                 new \RecursiveDirectoryIterator($real, \FilesystemIterator::SKIP_DOTS),
                 \RecursiveIteratorIterator::CHILD_FIRST
             );
-        } catch (\Throwable $error) {
-            return [
-                'ok' => false,
-                'deleted_files' => 0,
-                'deleted_bytes' => 0,
-                'failed_files' => 1,
-            ];
-        }
-
-        foreach ($iterator as $item) {
-            if (!$item instanceof \SplFileInfo) {
-                continue;
-            }
-
-            $itemPath = $item->getPathname();
-            if (!$this->pathInsideRootByString($itemPath, $real)) {
-                $failedFiles++;
-                continue;
-            }
-
-            if ($item->isDir() && !$item->isLink()) {
-                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_rmdir -- Removes private restore-point cleanup directories selected by an administrator.
-                if (!rmdir($itemPath)) {
-                    $failedFiles++;
+            foreach ($iterator as $item) {
+                if (!$this->pathInsideRootByString($item->getPathname(), $real)
+                    || (!$item->isLink() && $item->isDir() && !self::canPruneDirectory($item->getPathname()))) {
+                    throw new \RuntimeException('Restore point contents cannot be removed safely.');
                 }
-                continue;
             }
 
-            $size = $item->isFile() ? max(0, (int) $item->getSize()) : 0;
-            if ($this->deletePrivateFile($itemPath)) {
-                $deletedFiles++;
+            // Keep the signed manifest available for inventory and retry if any payload removal fails.
+            foreach ($iterator as $item) {
+                $itemPath = $item->getPathname();
+                if (!$this->pathInsideRootByString($itemPath, $real)) {
+                    ++$failedFiles;
+                    break;
+                }
+                if (str_replace('\\', '/', $itemPath) === str_replace('\\', '/', $manifest)) {
+                    continue;
+                }
+                if (!$item->isLink() && $item->isDir()) {
+                    // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_rmdir -- Private restore point subdirectory.
+                    if (!@rmdir($itemPath)) {
+                        ++$failedFiles;
+                        break;
+                    }
+                    continue;
+                }
+                $size = !$item->isLink() && $item->isFile() ? max(0, (int) $item->getSize()) : 0;
+                if (!$this->deletePrivateFile($itemPath)) {
+                    ++$failedFiles;
+                    break;
+                }
+                ++$deletedFiles;
                 $deletedBytes += $size;
-            } else {
-                $failedFiles++;
             }
-        }
-
-        if ($failedFiles === 0) {
-            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_rmdir -- Removes the private restore-point root directory after all child files are removed.
-            if (!rmdir($real)) {
-                $failedFiles++;
+            unset($iterator);
+            if ($failedFiles === 0) {
+                $size = (int) filesize($manifest);
+                $entries = @scandir($real);
+                if (!$entries || array_values(array_diff($entries, ['.', '..'])) !== [basename($manifest)]
+                    || !$this->finishDirectoryRemoval($real, $manifest, $size)) {
+                    ++$failedFiles;
+                } else {
+                    ++$deletedFiles;
+                    $deletedBytes += $size;
+                }
             }
+        } catch (\Throwable $error) {
+            // RecursiveDirectoryIterator can fail lazily when entering a nested directory.
+            ++$failedFiles;
         }
 
         return [
@@ -5691,6 +6550,47 @@ final class RestorePointManager
             'deleted_bytes' => $deletedBytes,
             'failed_files' => $failedFiles,
         ];
+    }
+
+    /** A late writer can prevent rmdir even after the final directory listing. */
+    private function finishDirectoryRemoval(string $directory, string $manifest, int $size): bool
+    {
+        $rollback = FileStorage::temporaryFile(dirname($directory), 'cleanup-manifest');
+        if ($rollback === null) {
+            return false;
+        }
+        try {
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_copy -- Private same-filesystem rollback copy.
+            if (!@copy($manifest, $rollback) || filesize($rollback) !== $size) {
+                return false;
+            }
+            try {
+                if (!$this->deletePrivateFile($manifest)) {
+                    return false;
+                }
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_rmdir -- Empty private restore point directory.
+                return @rmdir($directory);
+            } finally {
+                clearstatcache();
+                if (is_dir($directory) && !is_link($directory) && !file_exists($manifest) && !is_link($manifest)) {
+                    // phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename -- Restore the signed inventory record for a later retry.
+                    if (!@rename($rollback, $manifest)) {
+                        \ShieldX\Support\ErrorLog::write('SHIELD-X could not restore the cleanup manifest. The private rollback copy was retained.');
+                        $rollback = null;
+                    }
+                }
+            }
+        } finally {
+            if ($rollback !== null) {
+                $this->removeTemporaryFile($rollback);
+            }
+        }
+    }
+
+    private static function canPruneDirectory(string $path): bool
+    {
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_is_writable -- Require permission to remove entries in private backup storage.
+        return is_readable($path) && is_writable($path) && (DIRECTORY_SEPARATOR !== '/' || is_executable($path));
     }
 
     private function pathInsideRootByString(string $path, string $root): bool
@@ -5766,12 +6666,12 @@ final class RestorePointManager
     private function writeDatabaseReferenceIndexPage(string $restoreId, array $manifest, string $directory, string $manifestSha256): bool
     {
         $path = $this->storage->restoreManifest($directory);
-        if (!function_exists('fsync') || is_link($directory) || is_link($path)) { return false; }
+        if (!BackupSync::available() || is_link($directory) || is_link($path)) { return false; }
         $handle = @fopen($path, 'rb');
         if (!is_resource($handle)) { return false; }
         try {
             $stat = fstat($handle);
-            if (!is_array($stat) || !fsync($handle)) { return false; }
+            if (!is_array($stat) || !BackupSync::sync($handle)) { return false; }
         } finally { fclose($handle); }
         clearstatcache(true, $path);
         $current = @stat($path);
@@ -5799,14 +6699,14 @@ final class RestorePointManager
         $file = @fopen($tmp, 'xb');
         if (!is_string($json) || !is_resource($file)) { return false; }
         try {
-            if (!@chmod($tmp, 0600) || fwrite($file, $json) !== strlen($json) || !fflush($file) || !fsync($file)) {
+            if (!@chmod($tmp, 0600) || fwrite($file, $json) !== strlen($json) || !fflush($file) || !BackupSync::sync($file)) {
                 return false;
             }
         } finally { fclose($file); }
         if (!@rename($tmp, $directory . '/db-reference-v3.json')) { @unlink($tmp); return false; }
         $parent = @fopen($directory, 'r');
         if (!is_resource($parent)) { return false; }
-        try { return @fsync($parent); } finally { fclose($parent); }
+        try { return @BackupSync::sync($parent); } finally { fclose($parent); }
     }
 
     /**
@@ -6009,15 +6909,16 @@ final class RestorePointManager
         }
     }
 
-    private function manifestPartPath(string $restoreId, string $relative): string
+    private function manifestPartPath(string $restoreId, string $relative, string $directory = ''): string
     {
         if (preg_match('/^restore-[0-9]{8}-[0-9]{6}-[a-f0-9]{32}$/', $restoreId) !== 1
             || preg_match('#^parts/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.jsonl$#', $relative) !== 1) {
             return '';
         }
 
-        $root = realpath($this->restoreDirectory() . '/' . $restoreId);
-        $parent = realpath($this->restoreDirectory() . '/' . $restoreId . '/parts');
+        $directory = $directory !== '' ? $directory : $this->restoreDirectory() . '/' . $restoreId;
+        $root = realpath($directory);
+        $parent = realpath($directory . '/parts');
         if (!is_string($root) || !is_string($parent) || !$this->pathInsideRootByString($parent, $root)) {
             return '';
         }
@@ -6064,9 +6965,6 @@ final class RestorePointManager
         return array_values(array_unique($errors));
     }
 
-    /**
-     * @return array<string,mixed>
-     */
     public function migrateLegacyCheckpoints(): void
     {
         $directory = $this->restoreDirectory();
@@ -6111,7 +7009,7 @@ final class RestorePointManager
         }
         // Migrate each active checkpoint on first access. A worker must use only
         // the independently verified database copy when rebuilding the file.
-        if (isset($decoded) && is_array($decoded) && !array_key_exists('job_checksum', $decoded)) {
+        if (isset($original, $decoded) && is_string($original) && is_array($decoded) && !array_key_exists('job_checksum', $decoded)) {
             if (!$this->durableJobs->rebuildUnsignedFile($path, $original, function () use ($restoreId, $durable): bool {
                 return $this->writeRestoreJob($restoreId, $durable);
             })) {
@@ -6339,9 +7237,9 @@ final class RestorePointManager
         ];
     }
 
-    private function newRestoreId(): string
+    private function newRestoreId(\DateTimeImmutable $created): string
     {
-        return 'restore-' . gmdate('Ymd-His') . '-' . bin2hex(random_bytes(16));
+        return 'restore-' . $created->format('Ymd-His') . '-' . bin2hex(random_bytes(16));
     }
 
     private function sanitizeReason(string $reason): string
@@ -6400,10 +7298,17 @@ final class RestorePointManager
         return self::pathEqualsOrInside($path, $root) ? $path : '';
     }
 
+    /** Validate a slash-normalized relative path, allowing dots inside ordinary filenames. */
+    public static function validSnapshotPath(string $relative): bool
+    {
+        return $relative !== '' && strpos($relative, "\0") === false && strpos($relative, '\\') === false
+            && preg_match('~^(/|[A-Za-z]:)|(^|/)\.\.?(/|$)~', $relative) === 0;
+    }
+
     private function absolutePath(string $relative): string
     {
         $relative = trim(str_replace('\\', '/', $relative), '/');
-        if ($relative === '' || strpos($relative, '..') !== false) {
+        if (!self::validSnapshotPath($relative)) {
             return '';
         }
 
@@ -6433,7 +7338,7 @@ final class RestorePointManager
     private function snapshotRelativePath(string $relative): string
     {
         $relative = trim(str_replace('\\', '/', $relative), '/');
-        if ($relative === '' || strpos($relative, "\0") !== false || strpos($relative, '../') !== false || strpos($relative, '/..') !== false) {
+        if (!self::validSnapshotPath($relative)) {
             return '';
         }
 
@@ -6645,9 +7550,64 @@ final class RestorePointManager
         return preg_match('/^[A-Za-z]:\//', $path) === 1 || strpos($path, '/') === 0;
     }
 
+    private function comparableRoot(string $root): string
+    {
+        $canonical = WordPressPaths::canonicalPath($root);
+
+        return $canonical !== '' ? $canonical : WordPressPaths::normalizeDirectory($root);
+    }
+
+    /**
+     * Files are stored relative to the site root. When WordPress lives in its own folder, older scheduled points
+     * could use that folder instead, or change from one to the other halfway. Restoring them would overwrite the
+     * wrong files. A site that moved to another path keeps the same relative layout and is not refused.
+     *
+     * @param array<int,array<string,mixed>> $chain
+     */
+    private function restoreRootError(array $chain): string
+    {
+        $root = $this->comparableRoot($this->rootPath());
+        $core = defined('ABSPATH') ? $this->comparableRoot((string) ABSPATH) : '';
+        // A linked WordPress folder can give a web request and the command line two unrelated roots.
+        $folder = WordPressPaths::innerFolder();
+        $inner = $root !== '' && $core !== $root && self::pathEqualsOrInside($core, $root) ? substr($core, strlen($root)) : '';
+        foreach ($chain as $manifest) {
+            $saved = $this->comparableRoot((string) ($manifest['root'] ?? ''));
+            $wrong = $saved !== '' && $saved !== $root && (($core !== '' && ($saved === $core
+                    || ($folder !== '' && $this->comparableRoot($saved . '/' . $folder) === $core)))
+                || self::pathEqualsOrInside($saved, $root) || self::pathEqualsOrInside($root, $saved)
+                || ($inner !== '' && substr($saved, -strlen($inner)) === $inner));
+            if ($wrong || ($inner !== '' && empty($manifest['root_checked']) && $this->manifestMixesRoots($manifest, $root, $core))) {
+                return __('This restore point saved its files relative to a different WordPress folder, so restoring them would overwrite the wrong files. No files or database tables were changed. You can restore its database tables separately, or create a new restore point.', 'xerotact-shield-x-security');
+            }
+        }
+
+        return '';
+    }
+
+    /** @param array<string,mixed> $manifest */
+    private function manifestMixesRoots(array $manifest, string $root, string $core): bool
+    {
+        // A point from before WordPress moved into its own folder has another site address and a correct layout.
+        if (function_exists('site_url') && (string) wp_parse_url((string) ($manifest['site_url'] ?? ''), PHP_URL_PATH) !== (string) wp_parse_url(site_url(), PHP_URL_PATH)) {
+            return false;
+        }
+        foreach ($this->manifestCollectionEntries($manifest, 'files') as $file) {
+            $relative = trim(str_replace('\\', '/', (string) ($file['relative_path'] ?? '')), '/');
+            if (empty($file['existed']) || preg_match('~^(wp-(?:admin|includes|content)(?=/)|wp-(?:load|settings|cron|login|blog-header)\.php$)~D', $relative, $match) !== 1) {
+                continue;
+            }
+            if (!file_exists($root . '/' . $match[1]) && file_exists($core . '/' . $match[1])) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private function rootPath(): string
     {
-        $root = $this->rootDir !== '' ? $this->rootDir : WordPressPaths::root();
+        $root = $this->rootDir !== '' ? $this->rootDir : WordPressPaths::siteRoot();
         $root = $root !== '' ? $root : getcwd();
         $root = str_replace('\\', '/', (string) $root);
 
@@ -6714,7 +7674,41 @@ final class RestorePointManager
         mkdir($path, 0755, true);
     }
 
-    private function copyWithTemporaryWrite(string $source, string $target): bool
+    private function existingParent(string $target): string
+    {
+        $parent = dirname($target);
+        while (!file_exists($parent) && !is_link($parent)) {
+            $next = dirname($parent);
+            if ($next === $parent) {
+                return '';
+            }
+            $parent = $next;
+        }
+        return $parent;
+    }
+
+    /** A queued child can appear absent if its parent lost search permission between batches. */
+    private function assertMissingPathAccessible(string $path): void
+    {
+        $parent = $this->existingParent($path);
+        if (!is_dir($parent) || !is_readable($parent) || (DIRECTORY_SEPARATOR === '/' && !is_executable($parent))) {
+            // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- This constant contains only the fixed directory failure message.
+            throw new \RuntimeException(self::DIRECTORY_READ_ERROR);
+        }
+    }
+
+    /** Check the closest existing directory without creating anything during preflight. */
+    private function canPrepareRestoreTarget(string $target): bool
+    {
+        if ($target === '' || (!is_link($target) && file_exists($target) && (!is_file($target) || !is_writable($target)))) {
+            return false;
+        }
+        $parent = $this->existingParent($target);
+        return $this->pathHasNoSymlinks($parent) && $this->restoreParentPathAllowed($parent) && is_writable($parent)
+            && (DIRECTORY_SEPARATOR !== '/' || is_executable($parent));
+    }
+
+    private function copyWithTemporaryWrite(string $source, string $target, array $file): bool
     {
         $parent = dirname($target);
 
@@ -6722,18 +7716,17 @@ final class RestorePointManager
             return false;
         }
 
-        if (!$this->restoreParentPathAllowed($parent) || !is_writable($parent)) {
+        if (!$this->restoreParentPathAllowed($parent) || !is_writable($parent) || (DIRECTORY_SEPARATOR === '/' && !is_executable($parent))) {
             return false;
         }
 
-        if (is_link($target)) {
-            // phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- Replace a live restore-target symlink itself; never follow it outside the WordPress root.
-            if (!unlink($target)) {
-                return false;
-            }
-        } elseif (file_exists($target) && !is_file($target)) {
+        clearstatcache(true, $target);
+        $existing = !is_link($target) && file_exists($target);
+        if ($existing && (!is_file($target) || !is_writable($target))) {
             return false;
-        } elseif (is_file($target) && !is_writable($target)) {
+        }
+        $permissions = $existing ? @fileperms($target) : null;
+        if ($permissions === false) {
             return false;
         }
 
@@ -6743,18 +7736,57 @@ final class RestorePointManager
             return false;
         }
 
-        if (!copy($source, $temporary)) {
+        try {
+            if (!copy($source, $temporary) || !$this->snapshotHashMatchesManifest($temporary, $file)) {
+                return false;
+            }
+            if (!$this->preserveRestoreMode($temporary, is_int($permissions) ? $permissions & 0777 : $this->missingTargetMode($file))) {
+                return false;
+            }
+            // Replace the directory entry only after verification, including for a symlink.
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename -- Atomic same-directory publish.
+            return rename($temporary, $target);
+        } finally {
             $this->removeTemporaryRestoreFile($temporary);
-            return false;
+        }
+    }
+
+    /** @return array{mode?:int} */
+    private function capturedMode(string $path, bool $exists): array
+    {
+        $mode = $exists && DIRECTORY_SEPARATOR === '/' ? @fileperms($path) : false;
+
+        // Never store execute-as-owner bits or write access for everyone.
+        return is_int($mode) ? ['mode' => ($mode & 0775) | 0600] : [];
+    }
+
+    /** Permissions for a file that no longer exists. A new temporary file is readable by its owner only. */
+    private function missingTargetMode(array $file): int
+    {
+        $mode = $file['mode'] ?? null;
+        if (is_int($mode) && $mode > 0) {
+            return ($mode & 0775) | 0600;
+        }
+        // Older restore points did not record permissions. Files with passwords stay private.
+        if (preg_match('/^(?:wp-config.*|\.env.*)$/iD', basename((string) ($file['relative_path'] ?? ''))) === 1) {
+            return 0600;
         }
 
-        // phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename -- Atomic same-directory publish keeps restored PHP files from being half-written.
-        if (!rename($temporary, $target)) {
-            $this->removeTemporaryRestoreFile($temporary);
+        return defined('FS_CHMOD_FILE') ? ((int) FS_CHMOD_FILE & 0775) | 0600 : 0644;
+    }
+
+    private function preserveRestoreMode(string $temporary, int $mode): bool
+    {
+        // Only the private replacement is changed. Never relax host-managed live permissions.
+        if (DIRECTORY_SEPARATOR !== '/') {
+            return true;
+        }
+        if (!@chmod($temporary, $mode)) {
             return false;
         }
-
-        return true;
+        clearstatcache(true, $temporary);
+        $actual = @fileperms($temporary);
+        return is_int($actual) && ($actual & 0777) === $mode;
     }
 
     private function deleteWithTemporaryWrite(string $target): bool
@@ -6830,6 +7862,25 @@ final class RestorePointManager
         foreach (array_unique($protectedRoots) as $root) {
             $root = trim(str_replace('\\', '/', $root), '/');
             if ($root !== '' && ($relative === $root || strpos($relative, $root . '/') === 0)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** Logs keep growing during a restore. Putting an old copy back would lose entries and could never be verified. */
+    private function isRuntimeLogPath(string $relative): bool
+    {
+        $name = strtolower(basename($relative));
+        if (in_array($name, ['error_log', 'php_errorlog', 'debug.log', 'php_errors.log', 'php-errors.log'], true)) {
+            return true;
+        }
+        $logs = [(string) ini_get('error_log'), defined('WP_DEBUG_LOG') && is_string(WP_DEBUG_LOG) ? WP_DEBUG_LOG : ''];
+        foreach ($logs as $log) {
+            // A code file is never treated as a log, whatever the server configuration says.
+            if ($log !== '' && preg_match('/\.(?:php\d*|phtml|phar|inc|js|css|html?|htaccess|ini)$/i', $log) !== 1
+                && $this->relativePath($log) === trim($relative, '/')) {
                 return true;
             }
         }

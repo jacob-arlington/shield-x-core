@@ -221,13 +221,13 @@ final class RateLimitOptionStore
     }
 
     /** @return array{exists:bool,value:?array,raw:?string,autoload:?string} */
-    public static function read(): array
+    public static function read(string $name = RateLimitSettings::OPTION_NAME): array
     {
         global $wpdb;
         if (!is_object($wpdb) || !isset($wpdb->options) || !method_exists($wpdb, 'get_row')) {
             throw new \RuntimeException('The rate settings database is unavailable.');
         }
-        return self::readFrom($wpdb);
+        return self::readFrom($wpdb, $name);
     }
 
     /**
@@ -288,7 +288,12 @@ final class RateLimitOptionStore
     private static function writeConditional(array $expected, array $desired, string $name, bool $allowRepair): bool
     {
         global $wpdb;
-        if (!in_array($name, \ShieldX\Maintenance\SettingsImportBackup::OPTIONS, true)
+        // Connection settings support conditional writes only, never settings imports.
+        $connectionWrite = !$allowRepair
+            && in_array($name, [\ShieldX\Maintenance\GoogleDriveSettings::OPTION_NAME, 'shieldx_cloudflare_settings'], true)
+            && ($desired['exists'] ?? false) === true;
+        if (!$connectionWrite
+            && !in_array($name, \ShieldX\Maintenance\SettingsImportBackup::OPTIONS, true)
             && !in_array($name, \ShieldX\Maintenance\SetupDatabaseSnapshot::optionNames(), true)) {
             throw new \InvalidArgumentException('The option does not support a conditional write.');
         }

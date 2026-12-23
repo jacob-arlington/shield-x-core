@@ -123,16 +123,24 @@ final class ScopedLocalFile
     }
 
     /** @return resource */
-    public static function lock(string $directory, string $relative)
+    public static function lock(string $directory, string $relative, int $waitMilliseconds = 0)
     {
         $marker = $directory . '/' . hash('sha256', $relative) . '.lock';
         $handle = is_link($marker) ? null : @fopen($marker, 'c+b');
         if (!is_resource($handle)) {
             throw new \RuntimeException('The selected file could not be locked.');
         }
-        if (!flock($handle, LOCK_EX | LOCK_NB)) {
-            fclose($handle);
-            throw new \RuntimeException('Another operation is using the selected file.');
+        $deadline = microtime(true) + $waitMilliseconds / 1000;
+        while (!flock($handle, LOCK_EX | LOCK_NB, $wouldBlock)) {
+            if (!$wouldBlock || $waitMilliseconds <= 0 || microtime(true) >= $deadline || !function_exists('usleep')) {
+                fclose($handle);
+                throw new \RuntimeException($wouldBlock
+                    ? 'Another operation is using the selected file.'
+                    : 'The selected file could not be locked.');
+            }
+            $pause = min(50, $waitMilliseconds);
+            usleep($pause * 1000);
+            $waitMilliseconds -= $pause;
         }
         return $handle;
     }

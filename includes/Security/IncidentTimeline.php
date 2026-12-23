@@ -13,8 +13,11 @@ use ShieldX\Storage\FileStorage;
 
 final class IncidentTimeline
 {
+    private const VISIT_MARKER = '"event":"visit.page"';
     private const MAX_LOG_LINE_BYTES = 65536;
     private const MAX_AUDIT_BYTES_PER_FILE = 1048576;
+    // Shared by all files of one timeline, for security events behind many page visits.
+    private const MAX_EARLIER_AUDIT_BYTES = 8388608;
     private const MIN_AUDIT_LINES_PER_FILE = 200;
     private const DASHBOARD_ACTIVITY_DAYS = 365;
     private const DASHBOARD_ACTIVITY_CACHE_TTL = 300;
@@ -47,31 +50,33 @@ final class IncidentTimeline
      */
     public function summary(int $limit = 40): array
     {
+        return $this->eventSummary($limit);
+    }
+
+    private function eventSummary(int $limit, int $since = 0, int $until = 0): array
+    {
         $limit = max(5, min(500, $limit));
-        $cacheKey = $this->summaryCacheKey($limit);
+        $cacheKey = $since ? '' : $this->summaryCacheKey($limit);
         if ($cacheKey !== '' && function_exists('get_transient')) {
             $cached = get_transient($cacheKey);
             if (is_array($cached)) {
+                $cached['state'] = $this->activeBlockEvents();
                 return $cached;
             }
         }
 
-        $events = array_merge(
-            $this->auditEvents($limit * 4),
-            $this->scannerEvents($limit)
-        );
-        $state = $this->activeBlockEvents();
+        $scanner = $this->scannerEvents($limit, $since, $until);
+        $events = array_merge($this->auditEvents($limit * 4, $since, $until), $scanner ?? []);
 
-        usort($events, static function (array $left, array $right): int {
-            $timestamp = ((int) ($right['timestamp'] ?? 0)) <=> ((int) ($left['timestamp'] ?? 0));
-
-            return $timestamp !== 0 ? $timestamp : strcmp((string) ($right['id'] ?? ''), (string) ($left['id'] ?? ''));
-        });
+        usort($events, [self::class, 'newestFirst']);
 
         $totalAvailable = count($events);
         $categoryCounts = $this->counts($events, 'category');
         $severityCounts = $this->counts($events, 'severity');
-        $events = array_slice($events, 0, $limit);
+        $events = self::limitWithVisitQuota($events, $limit);
+        foreach ($events as $index => $event) {
+            unset($events[$index]['audit_order']);
+        }
 
         $summary = [
             'events' => $events,
@@ -79,14 +84,14 @@ final class IncidentTimeline
             'total_available' => $totalAvailable,
             'category_counts' => $categoryCounts,
             'severity_counts' => $severityCounts,
-            'state' => $state,
             'generated_at' => gmdate('c'),
         ];
 
-        if ($cacheKey !== '' && function_exists('set_transient')) {
+        if ($scanner !== null && $cacheKey !== '' && function_exists('set_transient')) {
             set_transient($cacheKey, $summary, 60);
         }
 
+        $summary['state'] = $this->activeBlockEvents();
         return $summary;
     }
 
@@ -103,11 +108,12 @@ final class IncidentTimeline
     {
         $days = max(1, min(self::DASHBOARD_ACTIVITY_DAYS, $days));
         if (!$this->hasDatabase()) {
-            return $allowAuditFallback ? $this->dashboardActivityFallback() : self::emptyDashboardActivitySummary();
+            return $allowAuditFallback ? $this->dashboardActivityFallback($days) : self::emptyDashboardActivitySummary();
         }
 
         $table = (string) $this->wpdb->prefix . 'shieldx_event_summaries';
-        $cacheKey = self::dashboardActivityCacheKey($days, $table);
+        // Only the standard widget window has a cache cleared by AuditLogger.
+        $cacheKey = $days === self::DASHBOARD_ACTIVITY_DAYS ? self::dashboardActivityCacheKey($days, $table) : '';
         if ($cacheKey !== '' && function_exists('get_transient')) {
             $cached = get_transient($cacheKey);
             if (is_array($cached)) {
@@ -128,12 +134,7 @@ final class IncidentTimeline
                 return self::emptyDashboardActivitySummary();
             }
 
-            $fallback = $this->dashboardActivityFallback();
-            if ($cacheKey !== '' && function_exists('set_transient')) {
-                set_transient($cacheKey, $fallback, self::DASHBOARD_ACTIVITY_CACHE_TTL);
-            }
-
-            return $fallback;
+            return $this->dashboardActivityFallback($days);
         }
 
         $summary = [
@@ -201,23 +202,27 @@ final class IncidentTimeline
             }
         }
 
-        $today = strtotime(gmdate('Y-m-d 00:00:00')) ?: time();
-        $startTimestamp = strtotime('-' . (string) ($days - 1) . ' days', $today) ?: ($today - (($days - 1) * 86400));
+        $today = (int) strtotime(gmdate('Y-m-d') . ' 00:00:00 UTC');
+        $endDate = gmdate('Y-m-d', $today);
+        $startTimestamp = $today - (($days - 1) * 86400);
         $startDate = gmdate('Y-m-d', $startTimestamp);
         $sql = $this->prepareIdentifierSql(
             'SELECT summary_date, event_type, severity, `count`, first_seen, last_seen
              FROM %i
-             WHERE summary_date >= %s
+             WHERE summary_date BETWEEN %s AND %s
              ORDER BY summary_date ASC',
             $table,
-            [$startDate]
+            [$startDate, $endDate]
         );
         $rows = $this->rows($sql);
+        if ($rows === null) {
+            return [];
+        }
         $summaries = [];
 
         foreach ($rows as $row) {
             $date = (string) ($row['summary_date'] ?? '');
-            if ($date === '' || $date < $startDate) {
+            if ($date === '' || $date < $startDate || $date > $endDate) {
                 continue;
             }
 
@@ -230,7 +235,7 @@ final class IncidentTimeline
 
             $summaries[] = [
                 'summary_date' => $date,
-                'timestamp' => strtotime($date . ' 00:00:00') ?: 0,
+                'timestamp' => strtotime($date . ' 00:00:00 UTC') ?: 0,
                 'source' => 'summary',
                 'source_event' => $eventType,
                 'category' => $category,
@@ -267,18 +272,22 @@ final class IncidentTimeline
             }
         }
 
-        $today = strtotime(gmdate('Y-m-d 00:00:00')) ?: time();
-        $startTimestamp = strtotime('-' . (string) ($days - 1) . ' days', $today) ?: ($today - (($days - 1) * 86400));
+        $today = (int) strtotime(gmdate('Y-m-d') . ' 00:00:00 UTC');
+        $endDate = gmdate('Y-m-d', $today);
+        $startTimestamp = $today - (($days - 1) * 86400);
         $startDate = gmdate('Y-m-d', $startTimestamp);
         $sql = $this->prepareIdentifierSql(
             'SELECT summary_date, event_type, severity, `count`, first_seen, last_seen
              FROM %i
-             WHERE summary_date >= %s AND event_type LIKE %s
+             WHERE summary_date BETWEEN %s AND %s AND event_type LIKE %s
              ORDER BY summary_date ASC',
             $table,
-            [$startDate, 'waf.%']
+            [$startDate, $endDate, 'waf.%']
         );
         $rows = $this->rows($sql);
+        if ($rows === null) {
+            return [];
+        }
         $summaries = [];
         $dedicatedTotals = [];
         $legacyTotals = [];
@@ -287,7 +296,7 @@ final class IncidentTimeline
             $date = (string) ($row['summary_date'] ?? '');
             $eventType = (string) ($row['event_type'] ?? '');
             $count = max(0, (int) ($row['count'] ?? 0));
-            if ($date === '' || $date < $startDate || $count <= 0) {
+            if ($date === '' || $date < $startDate || $date > $endDate || $count <= 0) {
                 continue;
             }
 
@@ -308,7 +317,7 @@ final class IncidentTimeline
 
             $summaries[] = [
                 'summary_date' => $date,
-                'timestamp' => strtotime($date . ' 00:00:00') ?: 0,
+                'timestamp' => strtotime($date . ' 00:00:00 UTC') ?: 0,
                 'source_event' => $eventType,
                 'dimension' => $dimension['dimension'],
                 'value' => $dimension['value'],
@@ -352,9 +361,11 @@ final class IncidentTimeline
         return is_string($fingerprint) ? 'shieldx_incident_daily_summary_' . sha1($fingerprint) : '';
     }
 
-    private function dashboardActivityFallback(): array
+    private function dashboardActivityFallback(int $days): array
     {
-        $summary = $this->summary(40);
+        $now = time();
+        $since = (int) strtotime(gmdate('Y-m-d', $now) . ' 00:00:00 UTC') - ($days - 1) * 86400;
+        $summary = $this->eventSummary(40, $since, $now);
         $summary['daily_summaries'] = [];
 
         return $summary;
@@ -395,7 +406,7 @@ final class IncidentTimeline
     private static function dashboardActivityCacheKey(int $days, string $table): string
     {
         $fingerprint = wp_json_encode([
-            'format' => 2,
+            'format' => 3,
             'days' => $days,
             'table' => $table,
         ]);
@@ -403,36 +414,71 @@ final class IncidentTimeline
         return is_string($fingerprint) ? 'shieldx_dashboard_activity_' . sha1($fingerprint) : '';
     }
 
+    private static function newestFirst(array $left, array $right): int
+    {
+        return ($right['timestamp'] <=> $left['timestamp'])
+            ?: (($left['audit_order'] ?? PHP_INT_MAX) <=> ($right['audit_order'] ?? PHP_INT_MAX))
+            ?: strcmp($right['id'], $left['id']);
+    }
+
+    /**
+     * Normal page visits may fill free space, but take at most a quarter of the
+     * list when other events are waiting.
+     *
+     * @param array<int,array<string,mixed>> $events Newest first.
+     * @return array<int,array<string,mixed>>
+     */
+    private static function limitWithVisitQuota(array $events, int $limit): array
+    {
+        $visits = 0;
+        foreach ($events as $event) {
+            $visits += $event['category'] === 'visit' ? 1 : 0;
+        }
+
+        $visitQuota = max(intdiv($limit, 4), $limit - (count($events) - $visits));
+        $kept = [];
+        foreach ($events as $event) {
+            if (count($kept) >= $limit) {
+                break;
+            }
+            if ($event['category'] === 'visit' && --$visitQuota < 0) {
+                continue;
+            }
+            $kept[] = $event;
+        }
+
+        return $kept;
+    }
+
     /**
      * @return array<int,array<string,mixed>>
      */
-    private function auditEvents(int $limit): array
+    private function auditEvents(int $limit, int $since = 0, int $until = 0): array
     {
         $limit = max(1, $limit);
         $lineLimit = max(self::MIN_AUDIT_LINES_PER_FILE, $limit * 2);
         $events = [];
+        $earlierBytes = self::MAX_EARLIER_AUDIT_BYTES;
 
         foreach ($this->logFiles() as $file) {
-            foreach ($this->recentAuditLines($file, $lineLimit) as $line) {
+            // Files are newest first, but lines within each file are oldest first.
+            foreach (array_reverse($this->recentAuditLines($file, $lineLimit, $earlierBytes)) as $line) {
                 $record = \ShieldX\Support\Json::decodeArray(trim($line));
                 if (!is_array($record)) {
                     continue;
                 }
 
                 $event = $this->auditRecordToEvent($record);
-                if ($event !== null) {
+                if ($event !== null && (!$since || ($event['timestamp'] >= $since && $event['timestamp'] <= $until))) {
+                    $event['audit_order'] = count($events);
                     $events[] = $event;
                 }
             }
         }
 
-        usort($events, static function (array $left, array $right): int {
-            $timestamp = ((int) ($right['timestamp'] ?? 0)) <=> ((int) ($left['timestamp'] ?? 0));
+        usort($events, [self::class, 'newestFirst']);
 
-            return $timestamp !== 0 ? $timestamp : strcmp((string) ($right['id'] ?? ''), (string) ($left['id'] ?? ''));
-        });
-
-        return array_slice($events, 0, $limit);
+        return self::limitWithVisitQuota($events, $limit);
     }
 
     /**
@@ -442,7 +488,7 @@ final class IncidentTimeline
      *
      * @return array<int,string>
      */
-    private function recentAuditLines(string $file, int $lineLimit): array
+    private function recentAuditLines(string $file, int $lineLimit, int &$earlierBytes): array
     {
         if (!is_readable($file)) {
             return [];
@@ -461,22 +507,67 @@ final class IncidentTimeline
         }
 
         try {
-            if ($offset > 0) {
-                fseek($handle, $offset);
-                self::readBoundedLine($handle);
-            }
+            self::seekToLineStart($handle, $offset);
 
-            $lines = [];
-            while (($line = self::readBoundedLine($handle)) !== false) {
-                $lines[] = $line;
-                if (count($lines) > $lineLimit) {
-                    array_shift($lines);
+            // Visits are far more frequent than security events, so each kind has
+            // its own line limit.
+            $lines = ['visit' => [], 'other' => []];
+            for ($index = 0; ($line = self::readBoundedLine($handle)) !== false; $index++) {
+                $kind = strpos($line, self::VISIT_MARKER) !== false ? 'visit' : 'other';
+                $lines[$kind][$index] = $line;
+                if (count($lines[$kind]) > $lineLimit) {
+                    reset($lines[$kind]);
+                    unset($lines[$kind][key($lines[$kind])]);
                 }
             }
 
-            return $lines;
+            $missing = $lineLimit - count($lines['other']);
+            $lines = $lines['visit'] + $lines['other'];
+            ksort($lines);
+
+            return array_merge(self::earlierSecurityLines($handle, $offset, $missing, $earlierBytes), array_values($lines));
         } finally {
             fclose($handle);
+        }
+    }
+
+    /**
+     * Reads back from $end in blocks and keeps the newest lines that are not page visits.
+     *
+     * @param resource $handle
+     * @return array<int,string>
+     */
+    private static function earlierSecurityLines($handle, int $end, int $missing, int &$earlierBytes): array
+    {
+        $found = [];
+        $foundBytes = 0;
+        while ($end > 0 && $missing > 0 && $earlierBytes > 0 && $foundBytes < self::MAX_AUDIT_BYTES_PER_FILE) {
+            $start = max(0, $end - min($earlierBytes, self::MAX_AUDIT_BYTES_PER_FILE));
+            $earlierBytes -= $end - $start;
+            self::seekToLineStart($handle, $start);
+            $block = [];
+            // A line belongs to the block in which it starts.
+            while (ftell($handle) < $end && ($line = self::readBoundedLine($handle)) !== false) {
+                if ($line !== '' && strpos($line, self::VISIT_MARKER) === false) {
+                    $block[] = $line;
+                    $foundBytes += strlen($line);
+                }
+            }
+            $block = array_slice($block, -$missing);
+            $missing -= count($block);
+            array_unshift($found, $block);
+            $end = $start;
+        }
+
+        return $found === [] ? [] : array_merge(...$found);
+    }
+
+    /** @param resource $handle */
+    private static function seekToLineStart($handle, int $offset): void
+    {
+        fseek($handle, max(0, $offset - 1));
+        if ($offset > 0 && fgetc($handle) !== "\n") {
+            self::readBoundedLine($handle);
         }
     }
 
@@ -684,37 +775,52 @@ final class IncidentTimeline
     }
 
     /**
-     * @return array<int,array<string,mixed>>
+     * @return array<int,array<string,mixed>>|null
      */
-    private function scannerEvents(int $limit): array
+    private function scannerEvents(int $limit, int $since = 0, int $until = 0): ?array
     {
         if (!$this->hasDatabase()) {
             return [];
         }
 
         $table = (string) $this->wpdb->prefix . 'shieldx_threats';
+        $args = ['scanner'];
+        $window = '';
+        if ($since) {
+            $window = ' AND last_detected BETWEEN %s AND %s';
+            $args[] = gmdate('Y-m-d H:i:s', $since);
+            $args[] = gmdate('Y-m-d H:i:s', $until);
+        }
+        $args[] = max(1, min(500, $limit));
         $sql = $this->prepareIdentifierSql(
             "SELECT threat_id, rule_id, type, severity, status, source, description, affected_path, first_detected, last_detected
              FROM %i
-             WHERE source = %s AND status IN ('active', 'quarantined')
+             WHERE source = %s AND status IN ('active', 'quarantined')" . $window . "
              ORDER BY last_detected DESC
              LIMIT %d",
             $table,
-            ['scanner', max(1, min(100, $limit))]
+            $args
         );
         $rows = $this->rows($sql);
+        if ($rows === null) {
+            return null;
+        }
         $events = [];
 
         foreach ($rows as $row) {
             $path = (string) ($row['affected_path'] ?? '');
             $isDatabase = strpos($path, 'db:') === 0;
             $time = (string) ($row['last_detected'] ?? $row['first_detected'] ?? '');
+            $timestamp = strtotime($time . ' UTC') ?: 0;
+            if ($since && ($timestamp < $since || $timestamp > $until)) {
+                continue;
+            }
             $description = (string) ($row['description'] ?? '');
             $events[] = $this->event([
                 'source' => 'scanner',
                 'source_event' => $isDatabase ? 'database.finding' : 'scanner.finding',
                 'time' => $time,
-                'timestamp' => strtotime($time) ?: 0,
+                'timestamp' => $timestamp,
                 'category' => $isDatabase ? 'database' : 'scanner',
                 'severity' => $this->normalizeSeverity((string) ($row['severity'] ?? 'medium')),
                 'title' => $this->formatEventName((string) ($row['type'] ?? ($isDatabase ? 'database finding' : 'scanner finding'))),
@@ -940,13 +1046,13 @@ final class IncidentTimeline
     }
 
     /**
-     * @return array<int,array<string,mixed>>
+     * @return array<int,array<string,mixed>>|null
      */
-    private function rows(string $sql): array
+    private function rows(string $sql): ?array
     {
         $rows = $this->wpdb->get_results($sql, defined('ARRAY_A') ? ARRAY_A : 'ARRAY_A');
 
-        return is_array($rows) ? $rows : [];
+        return is_array($rows) && empty($this->wpdb->last_error) ? $rows : null;
     }
 
     /**
@@ -993,7 +1099,7 @@ final class IncidentTimeline
     private function summaryCacheKey(int $limit): string
     {
         $fingerprint = [
-            'format' => 2,
+            'format' => 3,
             'limit' => $limit,
             'has_database' => $this->hasDatabase(),
             'storage' => $this->storage->baseDir(),
@@ -1129,7 +1235,7 @@ final class IncidentTimeline
     {
         return [
             'summary_date' => $date,
-            'timestamp' => strtotime($date . ' 00:00:00') ?: 0,
+            'timestamp' => strtotime($date . ' 00:00:00 UTC') ?: 0,
             'source_event' => $sourceEvent,
             'dimension' => 'total',
             'value' => 'waf_hits',
@@ -1326,7 +1432,10 @@ final class IncidentTimeline
             return '';
         }
 
-        $parts = preg_split('/\R+/', $text);
+        $parts = preg_split('/\R+/u', $text, 2);
+        if ($parts === false) {
+            $parts = preg_split('/[\r\n]+/', $text, 2);
+        }
 
         return is_array($parts) ? trim((string) ($parts[0] ?? '')) : $text;
     }
@@ -1336,6 +1445,11 @@ final class IncidentTimeline
         $value = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]+/', ' ', $value) ?: '';
         $value = trim($value);
 
-        return strlen($value) > $limit ? substr($value, 0, max(0, $limit - 3)) . '...' : $value;
+        if (strlen($value) <= $limit) {
+            return $value;
+        }
+        $prefix = substr($value, 0, max(0, $limit - 3));
+        // At most three bytes of a UTF-8 sequence can be left at the cut.
+        return (preg_replace('/[\xC2-\xDF]$|[\xE0-\xEF][\x80-\xBF]?$|[\xF0-\xF4][\x80-\xBF]{0,2}$/D', '', $prefix) ?? '') . '...';
     }
 }

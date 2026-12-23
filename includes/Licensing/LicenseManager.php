@@ -14,6 +14,7 @@ final class LicenseManager
     private const VALIDATION_LOCK_PREFIX = 'shieldx_license_lock_';
     private const VALIDATION_LOCK_SECONDS = 30;
     private const REMOTE_ERROR_BACKOFF_SECONDS = 300;
+    private const SAVED_ERROR_RECHECK_SECONDS = 3600;
     private const MAX_RESPONSE_BYTES = 262144;
     private const HTTP_TIMEOUT_SECONDS = 20;
 
@@ -86,7 +87,12 @@ final class LicenseManager
                 }
             }
 
-            $this->settings->save($settings);
+            if ($this->settings->hasStoredKey() && $licenseKey !== $this->settings->licenseKey()) {
+                return ['ok' => false, 'status' => $status, 'message' => $message];
+            }
+            if (!$this->settings->save($settings)) {
+                return $this->storageFailure();
+            }
 
             return ['ok' => false, 'status' => $status, 'message' => $message];
         }
@@ -137,14 +143,14 @@ final class LicenseManager
     /**
      * @return array{ok:bool,status:string,message:string}
      */
-    public function validateStored(bool $preserveRemoteErrors = false): array
+    public function validateStored(bool $preserveRemoteErrors = false, bool $allowActivation = true): array
     {
         $licenseKey = $this->settings->licenseKey();
         if ($licenseKey === '') {
             return $this->storeLocalError(LicenseSettings::STATUS_ERROR, __('Enter the activation code again to check status.', 'xerotact-shield-x-security'));
         }
 
-        return $this->validate($licenseKey, $preserveRemoteErrors);
+        return $this->validate($licenseKey, $preserveRemoteErrors, $allowActivation);
     }
 
     /**
@@ -153,16 +159,25 @@ final class LicenseManager
     public function validateIfDue(int $seconds = 86400): array
     {
         $summary = $this->settings->summary();
-        if ((string) ($summary['status'] ?? '') !== LicenseSettings::STATUS_ACTIVE || empty($summary['has_stored_key'])) {
+        $status = (string) ($summary['status'] ?? '');
+        // A saved expiry date can be behind a renewal, so an expired licence is still checked once per period.
+        if (!in_array($status, [LicenseSettings::STATUS_ACTIVE, LicenseSettings::STATUS_ERROR, LicenseSettings::STATUS_EXPIRED], true) || empty($summary['has_stored_key'])) {
             return ['ok' => true, 'status' => (string) ($summary['status'] ?? LicenseSettings::STATUS_INACTIVE), 'message' => 'Skipped.'];
+        }
+
+        if ($status === LicenseSettings::STATUS_ERROR || self::expiryIsUnconfirmed($summary)) {
+            $seconds = min($seconds, self::SAVED_ERROR_RECHECK_SECONDS);
         }
 
         $lastChecked = strtotime((string) ($summary['last_checked_at'] ?? ''));
         if ($lastChecked !== false && (time() - $lastChecked) < $seconds) {
-            return ['ok' => true, 'status' => LicenseSettings::STATUS_ACTIVE, 'message' => 'Fresh.'];
+            return ['ok' => $status === LicenseSettings::STATUS_ACTIVE, 'status' => $status, 'message' => 'Fresh.'];
         }
 
-        return $this->validateStored();
+        // An unreachable licence server says nothing about the licence itself.
+        // Only an active licence may be activated again without an administrator:
+        // a saved error can come from a deactivation whose answer was lost.
+        return $this->validateStored(true, $status === LicenseSettings::STATUS_ACTIVE);
     }
 
     /**
@@ -179,7 +194,7 @@ final class LicenseManager
         $summary = $this->settings->summary();
         $status = LicenseSettings::sanitizeStatus((string) ($summary['status'] ?? LicenseSettings::STATUS_INACTIVE));
         $isTerminalStatus = in_array($status, [LicenseSettings::STATUS_INACTIVE, LicenseSettings::STATUS_INVALID, LicenseSettings::STATUS_EXPIRED], true);
-        if (empty($summary['has_stored_key']) || (!$force && $isTerminalStatus)) {
+        if (empty($summary['has_stored_key']) || (!$force && $isTerminalStatus && !self::expiryIsUnconfirmed($summary))) {
             return $this->skippedValidationResult($summary);
         }
 
@@ -293,7 +308,7 @@ final class LicenseManager
         }
 
         $message = $this->redactMessage((string) ($response['message'] ?? __('SHIELD-X activation was removed from this site.', 'xerotact-shield-x-security')), $licenseKey);
-        $this->settings->save([
+        if (!$this->settings->save([
             'status' => LicenseSettings::STATUS_INACTIVE,
             'instance' => $instance,
             'license_key' => '',
@@ -305,7 +320,9 @@ final class LicenseManager
             'activated_at' => '',
             'last_checked_at' => LicenseSettings::now(),
             'last_message' => $message,
-        ]);
+        ])) {
+            return $this->storageFailure();
+        }
 
         return ['ok' => true, 'status' => LicenseSettings::STATUS_INACTIVE, 'message' => $message];
     }
@@ -313,38 +330,47 @@ final class LicenseManager
     /**
      * @return array{ok:bool,status:string,message:string}
      */
-    private function validate(string $licenseKey, bool $preserveRemoteErrors = false): array
+    private function validate(string $licenseKey, bool $preserveRemoteErrors = false, bool $allowActivation = true): array
     {
         $instance = $this->instance();
         if ($instance === '') {
             return $this->storeLocalError(LicenseSettings::STATUS_ERROR, __('SHIELD-X could not determine this site instance.', 'xerotact-shield-x-security'));
         }
 
+        $before = get_option(LicenseSettings::OPTION_NAME);
         $response = $this->request('validate_key', $licenseKey, $instance);
+        if ($before !== get_option(LicenseSettings::OPTION_NAME)) {
+            return $this->storageFailure();
+        }
         if (empty($response['ok'])) {
             $status = $this->statusFromFailure((array) ($response['payload'] ?? []), (string) ($response['message'] ?? ''));
             $this->lastRemoteValidationFailed = $status === LicenseSettings::STATUS_ERROR;
             $message = $this->redactMessage((string) ($response['message'] ?? __('Activation check failed.', 'xerotact-shield-x-security')), $licenseKey);
-            if ($status === LicenseSettings::STATUS_INVALID) {
+            if ($status === LicenseSettings::STATUS_INVALID && $allowActivation) {
                 $activation = $this->request('activate_key', $licenseKey, $instance);
+                if ($before !== get_option(LicenseSettings::OPTION_NAME)) {
+                    return $this->storageFailure();
+                }
                 if (!empty($activation['ok'])) {
                     $payload = isset($activation['payload']) && is_array($activation['payload']) ? $activation['payload'] : [];
 
-                    return $this->storeActivationSuccess($payload, (string) ($activation['message'] ?? __('SHIELD-X activation is active.', 'xerotact-shield-x-security')), $licenseKey, $instance);
+                    return $this->storeActivationSuccess($payload, (string) ($activation['message'] ?? __('SHIELD-X activation is active.', 'xerotact-shield-x-security')), $licenseKey, $instance, true);
                 }
             }
 
-            if ($status === LicenseSettings::STATUS_ERROR
+            if ($status === LicenseSettings::STATUS_ERROR && empty($response['refused'])
                 && ($preserveRemoteErrors || ($response['message'] ?? '') === \ShieldX\Support\BoundedHttp::LIMIT_ERROR)) {
                 return $this->preserveCurrentStatus($message);
             }
 
-            $this->settings->save([
+            if (!$this->settings->save([
                 'status' => $status,
                 'instance' => $instance,
                 'last_checked_at' => LicenseSettings::now(),
                 'last_message' => $message,
-            ]);
+            ], true)) {
+                return $this->storageFailure();
+            }
 
             return ['ok' => false, 'status' => $status, 'message' => $message];
         }
@@ -352,12 +378,14 @@ final class LicenseManager
         $payload = isset($response['payload']) && is_array($response['payload']) ? $response['payload'] : [];
         $status = $this->statusFromPayload($payload);
         $message = $this->redactMessage((string) ($response['message'] ?? __('Activation status checked.', 'xerotact-shield-x-security')), $licenseKey);
-        $this->settings->save(array_merge($this->settingsFromPayload($payload), [
+        if (!$this->settings->save(array_merge($this->settingsFromPayload($payload), [
             'status' => $status,
             'instance' => $instance,
             'last_checked_at' => LicenseSettings::now(),
             'last_message' => $message,
-        ]));
+        ]), true)) {
+            return $this->storageFailure();
+        }
 
         return ['ok' => $status === LicenseSettings::STATUS_ACTIVE, 'status' => $status, 'message' => $message];
     }
@@ -366,25 +394,30 @@ final class LicenseManager
      * @param array<string,mixed> $payload
      * @return array{ok:bool,status:string,message:string}
      */
-    private function storeActivationSuccess(array $payload, string $message, string $licenseKey, string $instance): array
+    private function storeActivationSuccess(array $payload, string $message, string $licenseKey, string $instance, bool $validation = false): array
     {
         $checkedAt = LicenseSettings::now();
         $message = $this->redactMessage($message, $licenseKey);
         $status = $this->statusFromActivationResponse($payload, $instance);
 
         if ($status !== LicenseSettings::STATUS_ACTIVE) {
-            $this->settings->save(array_merge($this->settingsFromPayload($payload), [
+            if ($this->settings->hasStoredKey() && $licenseKey !== $this->settings->licenseKey()) {
+                return ['ok' => false, 'status' => $status, 'message' => $message];
+            }
+            if (!$this->settings->save(array_merge($this->settingsFromPayload($payload), [
                 'status' => $status,
                 'instance' => $instance,
                 'license_key_mask' => LicenseSettings::maskLicenseKey($licenseKey),
                 'last_checked_at' => $checkedAt,
                 'last_message' => $message,
-            ]));
+            ]), $validation)) {
+                return $this->storageFailure();
+            }
 
             return ['ok' => false, 'status' => $status, 'message' => $message];
         }
 
-        $this->settings->save(array_merge($this->settingsFromPayload($payload), [
+        if (!$this->settings->save(array_merge($this->settingsFromPayload($payload), [
             'status' => $status,
             'instance' => $instance,
             'license_key' => LicenseSettings::protectLicenseKey($licenseKey),
@@ -392,7 +425,9 @@ final class LicenseManager
             'activated_at' => $this->activatedAtFromPayload($payload, $checkedAt),
             'last_checked_at' => $checkedAt,
             'last_message' => $message,
-        ]));
+        ]), $validation)) {
+            return $this->storageFailure();
+        }
 
         $result = ['ok' => true, 'status' => LicenseSettings::STATUS_ACTIVE, 'message' => $message];
         $this->storeSessionValidationResult($this->sessionValidationCacheKey(), $result);
@@ -466,7 +501,8 @@ final class LicenseManager
     private function storeSessionValidationResult(string $sessionKey, array $result): void
     {
         if ($sessionKey !== '' && function_exists('set_transient')) {
-            set_transient($sessionKey, $result, self::SESSION_CACHE_TTL_SECONDS);
+            // A later background check can restore the licence, so other results are kept only briefly.
+            set_transient($sessionKey, $result, $result['status'] === LicenseSettings::STATUS_ACTIVE ? self::SESSION_CACHE_TTL_SECONDS : self::SAVED_ERROR_RECHECK_SECONDS);
         }
     }
 
@@ -477,12 +513,51 @@ final class LicenseManager
     {
         $summary = $this->settings->summary();
         $status = LicenseSettings::sanitizeStatus((string) ($summary['status'] ?? LicenseSettings::STATUS_INACTIVE));
+        $message = $this->redactMessage($message, '');
+        $expiresAt = self::savedExpiryTime($summary);
+        if ($status === LicenseSettings::STATUS_ACTIVE && $expiresAt > 0 && $expiresAt < time()) {
+            $status = LicenseSettings::STATUS_EXPIRED;
+            // The server did not answer, so the time of the last check stays as it is.
+            if (!$this->settings->save(['status' => $status, 'last_message' => $message], true)) {
+                return $this->storageFailure();
+            }
+        }
 
         return [
             'ok' => $status === LicenseSettings::STATUS_ACTIVE,
             'status' => $status,
-            'message' => $this->redactMessage($message, ''),
+            'message' => $message,
         ];
+    }
+
+    /**
+     * A date without a time is valid until the end of that day. 0 means no end date.
+     *
+     * @param array<string,mixed> $summary
+     */
+    private static function savedExpiryTime(array $summary): int
+    {
+        $expires = trim((string) ($summary['expires'] ?? ''));
+        if ($expires === '' || strtolower($expires) === 'never') {
+            return 0;
+        }
+
+        return (int) strtotime(strlen($expires) === 10 ? $expires . ' 23:59:59' : $expires);
+    }
+
+    /**
+     * True when SHIELD-X concluded from the saved date that the licence expired
+     * and the server has not been reached since then. It may have been renewed.
+     *
+     * @param array<string,mixed> $summary
+     */
+    private static function expiryIsUnconfirmed(array $summary): bool
+    {
+        $lastChecked = strtotime((string) ($summary['last_checked_at'] ?? ''));
+
+        return ($summary['status'] ?? '') === LicenseSettings::STATUS_EXPIRED
+            && $lastChecked !== false
+            && $lastChecked <= self::savedExpiryTime($summary);
     }
 
     private function sessionValidationCacheKey(): string
@@ -603,7 +678,9 @@ final class LicenseManager
         $response = $attempt['response'];
         $code = $this->responseCode($response);
         $body = $this->responseBody($response);
-        if ($code < 200 || $code >= 300) {
+        $payload = \ShieldX\Support\Json::decodeArray($body, self::MAX_RESPONSE_BYTES);
+        $refused = is_array($payload) && $this->isLicenseRefusal($code, $payload);
+        if (($code < 200 || $code >= 300) && !$refused) {
             return [
                 'ok' => false,
                 'message' => sprintf(
@@ -615,7 +692,6 @@ final class LicenseManager
             ];
         }
 
-        $payload = \ShieldX\Support\Json::decodeArray($body, self::MAX_RESPONSE_BYTES);
         if (!is_array($payload)) {
             return [
                 'ok' => false,
@@ -630,6 +706,7 @@ final class LicenseManager
                 'ok' => false,
                 'message' => $message !== '' ? $message : __('License server rejected the request.', 'xerotact-shield-x-security'),
                 'payload' => $payload,
+                'refused' => $refused,
             ];
         }
 
@@ -858,6 +935,31 @@ final class LicenseManager
     }
 
     /**
+     * Tells a refusal by the licence server from an outage. A proxy or firewall
+     * can also answer with these HTTP codes, so there the text must be about a licence.
+     *
+     * @param array<string,mixed> $payload
+     */
+    private function isLicenseRefusal(int $code, array $payload): bool
+    {
+        $success = $code >= 200 && $code < 300;
+        if ((!$success && !in_array($code, [401, 403, 404, 410], true)) || $payload === [] || $this->payloadSucceeded($payload)) {
+            return false;
+        }
+
+        $text = '';
+        foreach (['error_code', 'code', 'error', 'status', 'message', 'error_message'] as $key) {
+            $text .= isset($payload[$key]) && is_scalar($payload[$key]) ? ' ' . (string) $payload[$key] : '';
+        }
+        if (preg_match('~tempora|unavailable|maintenance|time[d_ -]*out|try again|too many|rate[_ -]?limit|overload|internal[_ ](?:server[_ ])?error|database error~i', $text) === 1) {
+            return false;
+        }
+
+        return ($success && array_key_exists('success', $payload))
+            || preg_match('~licen[cs]e|activation|subscription|revoked|refunded|(?<!api)(?<!api[ _-])(?:\b|_)key(?:\b|_)~i', $text) === 1;
+    }
+
+    /**
      * @param array<string,mixed> $payload
      * @return array<string,mixed>
      */
@@ -1080,12 +1182,19 @@ final class LicenseManager
         }
         $message = preg_replace('/([?&\s]key=)[^\s&]+/i', '$1[redacted]', $message) ?: $message;
 
-        return substr($message, 0, 220);
+        return LicenseSettings::sanitizeMessage($message);
     }
 
     /**
      * @return array{ok:bool,status:string,message:string}
      */
+    private function storageFailure(): array
+    {
+        return ['ok' => false, 'status' => LicenseSettings::STATUS_ERROR,
+            'message' => __('License settings changed or could not be saved. Reload and try again.', 'xerotact-shield-x-security')];
+    }
+
+    /** @return array{ok:bool,status:string,message:string} */
     private function storeLocalError(string $status, string $message): array
     {
         $message = $this->redactMessage($message, '');

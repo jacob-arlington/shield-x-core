@@ -7,6 +7,7 @@ namespace ShieldX\Maintenance;
 defined('ABSPATH') || exit;
 
 use ShieldX\Core\RequestCache;
+use ShieldX\Security\RateLimitOptionStore;
 use ShieldX\Support\CryptoBox;
 
 final class GoogleDriveSettings
@@ -28,6 +29,9 @@ final class GoogleDriveSettings
     /** @var array<string,mixed> */
     private $settings;
 
+    /** @var array<string,mixed>|null Original WordPress row for conditional writes. */
+    private $stored;
+
     /**
      * @param array<string,mixed> $settings
      */
@@ -46,6 +50,7 @@ final class GoogleDriveSettings
         $stored = function_exists('get_option') ? get_option(self::OPTION_NAME, []) : [];
 
         $instance = new self(is_array($stored) ? $stored : []);
+        $instance->stored = is_array($stored) ? $stored : [];
         RequestCache::rememberOption(self::class, self::OPTION_NAME, $instance);
 
         return $instance;
@@ -64,8 +69,13 @@ final class GoogleDriveSettings
      */
     public function summary(): array
     {
+        $pending = $this->pendingSummary();
+        $status = $this->status();
+        if ($status === self::STATUS_PENDING && $pending['user_code'] === '') {
+            $status = self::STATUS_DISCONNECTED;
+        }
         return [
-            'status' => $this->status(),
+            'status' => $status,
             'connected' => $this->connected(),
             'credentials_available' => $this->credentialsAvailable(),
             'local_oauth_configured' => $this->localOAuthConfigured(),
@@ -74,7 +84,7 @@ final class GoogleDriveSettings
             'last_status' => (string) ($this->settings['last_status'] ?? ''),
             'last_error' => (string) ($this->settings['last_error'] ?? ''),
             'last_sync_at' => (string) ($this->settings['last_sync_at'] ?? ''),
-            'pending' => $this->pendingSummary(),
+            'pending' => $pending,
         ];
     }
 
@@ -83,6 +93,9 @@ final class GoogleDriveSettings
      */
     public function pendingSummary(): array
     {
+        if ($this->status() === self::STATUS_PENDING && strtotime((string) ($this->settings['device_expires_at'] ?? '')) <= time()) {
+            return ['user_code' => '', 'verification_url' => '', 'expires_at' => '', 'interval' => 5];
+        }
         return [
             'user_code' => (string) ($this->settings['device_user_code'] ?? ''),
             'verification_url' => (string) ($this->settings['device_verification_url'] ?? ''),
@@ -240,18 +253,77 @@ final class GoogleDriveSettings
         }
     }
 
+    /** The folder that identifies this destination, also after a deleted folder was replaced. */
+    public function destinationFolderId(): string
+    {
+        $original = self::cleanText((string) ($this->settings['destination_folder_id'] ?? ''));
+
+        return $original !== '' ? $original : $this->rootFolderId();
+    }
+
+    /** Same account, new folder: queued transfers and retention keep their recorded destination. */
+    public function replaceRootFolder(string $rootFolderId): bool
+    {
+        return $this->save([
+            'root_folder_id' => self::cleanText($rootFolderId),
+            'destination_folder_id' => $this->destinationFolderId(),
+        ]);
+    }
+
     /**
      * @param array<string,mixed> $settings
      */
-    public function save(array $settings): void
+    public function save(array $settings): bool
     {
-        $this->settings = self::normalize(array_merge($this->settings, $settings));
+        return $this->persist(self::normalize(array_merge($this->settings, $settings)));
+    }
 
+    /** @param array<string,mixed> $next */
+    private function persist(array $next): bool
+    {
         if (function_exists('update_option')) {
-            update_option(self::OPTION_NAME, $this->settings, false);
+            try {
+                $saved = $this->writeOption($next);
+            } catch (\Throwable $error) {
+                $saved = false;
+            }
+            if (!$saved) {
+                RequestCache::forgetOption(self::OPTION_NAME);
+                if (function_exists('wp_cache_delete')) {
+                    wp_cache_delete(self::OPTION_NAME, 'options');
+                }
+                return false;
+            }
+            $this->stored = $next;
         }
 
+        $this->settings = $next;
         RequestCache::rememberOption(self::class, self::OPTION_NAME, $this);
+        return true;
+    }
+
+    /** @param array<string,mixed> $next */
+    private function writeOption(array $next): bool
+    {
+        // A remote request can finish after disconnect or account replacement.
+        // Compare against the original row, then guard the write itself against a second race.
+        global $wpdb;
+        if ($this->stored !== null && isset($wpdb->options)
+            && is_callable([$wpdb, 'prepare']) && is_callable([$wpdb, 'get_row']) && is_callable([$wpdb, 'query'])) {
+            $row = RateLimitOptionStore::read(self::OPTION_NAME);
+            if (($row['value'] ?? []) !== $this->stored) {
+                return false;
+            }
+            $desired = ['exists' => true, 'value' => $next, 'autoload' => 'no'];
+            return RateLimitOptionStore::compareAndSwap($row, $desired, self::OPTION_NAME)
+                && RequestCache::confirmOptionWrite(self::OPTION_NAME, $next, true);
+        }
+
+        if ($this->stored !== null && get_option(self::OPTION_NAME, []) !== $this->stored) {
+            return false;
+        }
+        $updated = update_option(self::OPTION_NAME, $next, false);
+        return RequestCache::confirmOptionWrite(self::OPTION_NAME, $next, $updated);
     }
 
     public function saveOAuthCredentials(string $clientId, string $clientSecret): bool
@@ -262,67 +334,87 @@ final class GoogleDriveSettings
             return false;
         }
 
-        $this->save([
+        $saved = $this->save([
             'oauth_client_id' => self::protectSecret($clientId),
             'oauth_client_secret' => self::protectSecret($clientSecret),
             'status' => self::STATUS_DISCONNECTED,
             'refresh_token' => '',
             'account_email' => '',
             'root_folder_id' => '',
+            'destination_folder_id' => '',
+            'folder_alias' => $this->folderAlias(),
             'device_code' => '',
             'device_user_code' => '',
             'device_verification_url' => '',
             'device_expires_at' => '',
             'device_interval' => 5,
+            'device_poll_after' => 0,
             'last_status' => 'oauth_app_saved',
             'last_error' => '',
             'last_sync_at' => self::now(),
         ]);
 
-        return $this->localOAuthConfigured();
+        return $saved && $this->localOAuthConfigured();
     }
 
-    /**
-     * @param array<string,mixed> $payload
-     */
-    public function saveDeviceAuthorization(array $payload): void
+    public static function validUserCode(string $code): bool
     {
-        $expiresIn = max(60, min(3600, (int) ($payload['expires_in'] ?? 1800)));
-        $this->save([
+        return $code !== '' && self::cleanText($code) === $code;
+    }
+
+    /** @param array<string,mixed> $payload */
+    public function saveDeviceAuthorization(array $payload): bool
+    {
+        $expiresIn = min(3600, (int) ($payload['expires_in'] ?? 1800));
+        $interval = (int) ($payload['interval'] ?? 5);
+        if (!is_string($payload['device_code'] ?? null) || trim($payload['device_code']) === ''
+            || (array_key_exists('user_code', $payload)
+                && (!is_string($payload['user_code']) || !self::validUserCode($payload['user_code'])))
+            || $interval < 1 || $expiresIn <= $interval) {
+            return false;
+        }
+        return $this->save([
             'status' => self::STATUS_PENDING,
             'device_code' => self::protectSecret((string) ($payload['device_code'] ?? '')),
             'device_user_code' => self::cleanText((string) ($payload['user_code'] ?? '')),
             'device_verification_url' => self::cleanUrl((string) ($payload['verification_url'] ?? '')),
             'device_expires_at' => gmdate('c', time() + $expiresIn),
-            'device_interval' => max(1, min(30, (int) ($payload['interval'] ?? 5))),
+            'device_interval' => $interval,
+            'device_poll_after' => time() + $interval,
             'last_status' => 'authorization_pending',
             'last_error' => '',
         ]);
     }
 
-    public function saveConnected(string $refreshToken, string $accountEmail, string $rootFolderId = ''): void
+    public function saveConnected(string $refreshToken, string $accountEmail, string $rootFolderId = ''): bool
     {
         $this->clearAccessTokenCache();
+        $alias = $this->folderAlias();
+        $key = self::folderAliasKey($accountEmail, $rootFolderId);
 
-        $this->save([
+        return $this->save([
             'status' => self::STATUS_CONNECTED,
             'refresh_token' => self::protectSecret($refreshToken),
             'account_email' => self::cleanText($accountEmail),
             'root_folder_id' => self::cleanText($rootFolderId),
+            // Only the same account with the same folder keeps the identity of its queued transfers.
+            'destination_folder_id' => $key !== '' && $key === ($alias['key'] ?? '') ? $alias['original'] : '',
+            'folder_alias' => $alias,
             'device_code' => '',
             'device_user_code' => '',
             'device_verification_url' => '',
             'device_expires_at' => '',
             'device_interval' => 5,
+            'device_poll_after' => 0,
             'last_status' => 'connected',
             'last_error' => '',
             'last_sync_at' => self::now(),
         ]);
     }
 
-    public function recordStatus(string $status, string $error = ''): void
+    public function recordStatus(string $status, string $error = ''): bool
     {
-        $this->save([
+        return $this->save([
             'last_status' => self::cleanText($status),
             'last_error' => self::cleanText($error),
             'last_sync_at' => self::now(),
@@ -330,22 +422,48 @@ final class GoogleDriveSettings
         ]);
     }
 
-    public function disconnect(): void
+    public function isCurrent(): bool
+    {
+        if ($this->stored === null) {
+            return true;
+        }
+        if (function_exists('wp_cache_delete')) {
+            wp_cache_delete(self::OPTION_NAME, 'options');
+        }
+        return get_option(self::OPTION_NAME, []) === $this->stored;
+    }
+
+    public function disconnect(): bool
     {
         $this->clearAccessTokenCache();
 
-        $this->settings = self::normalize([
+        $next = self::normalize([
             'oauth_client_id' => (string) ($this->settings['oauth_client_id'] ?? ''),
             'oauth_client_secret' => (string) ($this->settings['oauth_client_secret'] ?? ''),
             'last_status' => 'disconnected',
             'last_sync_at' => self::now(),
+            'folder_alias' => $this->folderAlias(),
         ]);
 
-        if (function_exists('update_option')) {
-            update_option(self::OPTION_NAME, $this->settings, false);
-        }
+        return $this->persist($next);
+    }
 
-        RequestCache::rememberOption(self::class, self::OPTION_NAME, $this);
+    /** Remember which folder a replacement stands for, so that a reconnect to it finds the same destination. */
+    private function folderAlias(): array
+    {
+        $original = (string) ($this->settings['destination_folder_id'] ?? '');
+        $key = self::folderAliasKey((string) ($this->settings['account_email'] ?? ''), $this->rootFolderId());
+
+        return $original !== '' && $key !== '' ? ['key' => $key, 'original' => $original]
+            : (array) ($this->settings['folder_alias'] ?? []);
+    }
+
+    private static function folderAliasKey(string $email, string $folder): string
+    {
+        $email = strtolower(self::cleanText($email));
+        $folder = self::cleanText($folder);
+
+        return $email !== '' && $folder !== '' ? hash('sha256', $email . '|' . $folder) : '';
     }
 
     public static function secretStorageReady(): bool
@@ -373,11 +491,15 @@ final class GoogleDriveSettings
             'refresh_token' => self::isProtectedSecret($refreshToken) ? $refreshToken : self::protectSecret($refreshToken),
             'account_email' => self::cleanText((string) ($settings['account_email'] ?? '')),
             'root_folder_id' => self::cleanText((string) ($settings['root_folder_id'] ?? '')),
+            'destination_folder_id' => self::cleanText((string) ($settings['destination_folder_id'] ?? '')),
+            'folder_alias' => is_string($settings['folder_alias']['key'] ?? null) && is_string($settings['folder_alias']['original'] ?? null)
+                ? ['key' => self::cleanText($settings['folder_alias']['key']), 'original' => self::cleanText($settings['folder_alias']['original'])] : [],
             'device_code' => self::isProtectedSecret($deviceCode) ? $deviceCode : self::protectSecret($deviceCode),
             'device_user_code' => self::cleanText((string) ($settings['device_user_code'] ?? '')),
             'device_verification_url' => self::cleanUrl((string) ($settings['device_verification_url'] ?? '')),
             'device_expires_at' => self::cleanText((string) ($settings['device_expires_at'] ?? '')),
-            'device_interval' => max(1, min(30, (int) ($settings['device_interval'] ?? 5))),
+            'device_interval' => max(1, (int) ($settings['device_interval'] ?? 5)),
+            'device_poll_after' => max(0, (int) ($settings['device_poll_after'] ?? 0)),
             'last_status' => self::cleanText((string) ($settings['last_status'] ?? '')),
             'last_error' => self::cleanText((string) ($settings['last_error'] ?? '')),
             'last_sync_at' => self::cleanText((string) ($settings['last_sync_at'] ?? '')),
@@ -396,7 +518,7 @@ final class GoogleDriveSettings
         $value = trim($value);
         $value = preg_replace('/[\x00-\x1F\x7F]+/', '', $value) ?: '';
 
-        return substr(trim($value), 0, 512);
+        return trim($value);
     }
 
     private static function cleanAccessToken(string $value): string
@@ -404,7 +526,7 @@ final class GoogleDriveSettings
         $value = trim($value);
         $value = preg_replace('/[\x00-\x1F\x7F]+/', '', $value) ?: '';
 
-        return substr(trim($value), 0, 4096);
+        return trim($value);
     }
 
     private static function cleanText(string $value): string
@@ -417,9 +539,9 @@ final class GoogleDriveSettings
 
     private static function cleanUrl(string $value): string
     {
-        $value = self::cleanText($value);
+        $value = trim($value);
 
-        if ($value === '') {
+        if (!filter_var($value, FILTER_VALIDATE_URL) || strpos($value, 'https://') !== 0) {
             return '';
         }
 

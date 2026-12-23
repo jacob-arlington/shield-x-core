@@ -195,7 +195,7 @@ final class ScannerTrustBackup
             throw new \RuntimeException('The file trust receipt lacks its intended state.');
         }
         if (isset($before['items'])) {
-            return self::withSessionIndex(static function () use ($before, $after): array {
+            return self::withSessionIndex(static function () use ($before): array {
                 $observed = [];
                 foreach (array_keys($before['items']) as $i) {
                     $plan = ShadowSessionArchive::plan($before, $i);

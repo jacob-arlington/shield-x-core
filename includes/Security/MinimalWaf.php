@@ -19,8 +19,17 @@ final class MinimalWaf
     private const MAX_HEADER_VALUE_BYTES = 2048;
     private const MAX_PATTERN_EVALUATIONS = 512;
     private const MAX_EVALUATION_TIME_MS = 35;
+    private const MAX_EVALUATION_WALL_MS = 125;
     private const PCRE_LIMIT_MATCH = 50000;
     private const PCRE_LIMIT_RECURSION = 10000;
+    // Spaces, plus signs, and comments that can separate SQL words. JSON may write a slash as "\/".
+    private const SQL_COMMENT = '\\\\?/\*[^*]*+(?:\*(?!\\\\?/)[^*]*+)*+\*\\\\?/';
+    private const SQL_GAP = '(?:[\s\xA0\xC2+]++|' . self::SQL_COMMENT . '|(?:\#|--(?=[\s\xA0\xC2+]))[^\r\n\\\\]{0,200}+(?:[\r\n]|\\\\[rn]))*+';
+    private const SQL_COLUMN = '[\w$.@\x60"\[\]\\\\\x80-\xff]{1,128}';
+    // A table name, but not a word that shows the text is an ordinary sentence.
+    private const SQL_TABLE = '(?!(?:is|was|are|were|has|had|have|been|be|and|or|it|its|them|all|my|the|your|our|this|that|now|then|to|not)\b)[\w$.@\x60"\[\]()\\\\\x80-\xff]{1,128}';
+    private const SQL_DELETE = 'delete\b' . self::SQL_GAP . '(?:(?:low_priority|quick|ignore|top' . self::SQL_GAP . '\([^()]{1,40}\))' . self::SQL_GAP . ')*+';
+    private const SQL_TABLE_REFERENCE = self::SQL_TABLE . '(?:(?=[\s\xA0\xC2+/\\\\\#-])' . self::SQL_GAP . '(?:as\b' . self::SQL_GAP . ')?' . self::SQL_TABLE . ')?';
 
     /**
      * @var array<int,array<string,mixed>>
@@ -117,7 +126,8 @@ final class MinimalWaf
      */
     public function evaluate(array $request): array
     {
-        $startedAt = microtime(true);
+        $startedAt = self::elapsedClock();
+        $cpuStartedAt = self::processCpuSeconds();
         $matched = [];
         $details = [];
         $score = 0;
@@ -137,9 +147,10 @@ final class MinimalWaf
         [$surfaces, $bodyRepresentations] = self::buildInspectionSurfaces($request, $this->maxBodyBytes, self::requiredInspectionSurfaces($this->rules));
         $editorTrusted = !empty($request['body']) && self::trustedEditorBody($request);
         $aggregateWithoutBody = null;
+        $signedInEditor = ($request['signed_in_editor'] ?? false) === true;
 
         foreach ($this->rules as $rule) {
-            $budgetExhaustedReason = self::evaluationBudgetReason($deadline, $patternEvaluations);
+            $budgetExhaustedReason = self::evaluationBudgetReason($deadline, $patternEvaluations, self::elapsedClock(), $cpuStartedAt);
             if ($budgetExhaustedReason !== '') {
                 $budgetExhausted = true;
                 break;
@@ -157,6 +168,15 @@ final class MinimalWaf
             $matchedField = '';
 
             foreach (self::ruleFieldsForRequest($rule, $jetpackBackupRequest) as $field) {
+                // The endpoint name alone is not enumeration on a verified Jetpack callback.
+                // Keep this rule's query_string inspection and every other rule intact.
+                if ($ruleId === 'SX-WAF-WP-003' && $field === 'uri'
+                    && ($request['verified_jetpack_xmlrpc'] ?? false) === true
+                    && basename((string) ($request['path'] ?? '')) === 'xmlrpc.php'
+                ) {
+                    continue;
+                }
+
                 $omitBody = $editorTrusted && in_array($rule['category'] ?? '', ['SQLi', 'XSS'], true);
                 if ($field === 'body') {
                     $values = $omitBody ? [] : $bodyRepresentations;
@@ -175,8 +195,12 @@ final class MinimalWaf
                 }
 
                 foreach ($values as $value) {
-                    foreach ((array) ($rule['patterns'] ?? []) as $pattern) {
-                        $budgetExhaustedReason = self::evaluationBudgetReason($deadline, $patternEvaluations);
+                    if ($signedInEditor && $ruleId === 'SX-WAF-WP-003') {
+                        // Authors and users are ordinary editor requests. Install and XML-RPC probes still count.
+                        $value = (string) preg_replace('~/wp-json/wp/v2/users|[?&]author=\d+~i', '', $value);
+                    }
+                    foreach ((array) ($rule['field_patterns'][$field] ?? $rule['patterns'] ?? []) as $pattern) {
+                        $budgetExhaustedReason = self::evaluationBudgetReason($deadline, $patternEvaluations, self::elapsedClock(), $cpuStartedAt);
                         if ($budgetExhaustedReason !== '') {
                             $budgetExhausted = true;
                             break 4;
@@ -351,19 +375,47 @@ final class MinimalWaf
             'inspected_surfaces' => array_keys(array_filter($surfaces, static function (string $value): bool {
                 return $value !== '';
             })),
-            'analysis_time_ms' => round((microtime(true) - $startedAt) * 1000, 3),
+            'analysis_time_ms' => round((self::elapsedClock() - $startedAt) * 1000, 3),
         ];
     }
 
-    private static function evaluationBudgetReason(float $deadline, int $patternEvaluations, ?float $currentTime = null): string
+    private static function elapsedClock(): float
+    {
+        return function_exists('hrtime') ? hrtime(true) / 1e9 : microtime(true);
+    }
+
+    private static function processCpuSeconds(): ?float
+    {
+        $usage = function_exists('getrusage') ? getrusage() : false;
+        if (!isset($usage['ru_utime.tv_sec'], $usage['ru_utime.tv_usec'], $usage['ru_stime.tv_sec'], $usage['ru_stime.tv_usec'])) {
+            return null;
+        }
+
+        return $usage['ru_utime.tv_sec'] + $usage['ru_stime.tv_sec']
+            + ($usage['ru_utime.tv_usec'] + $usage['ru_stime.tv_usec']) / 1e6;
+    }
+
+    private static function evaluationBudgetReason(float $deadline, int $patternEvaluations, float $currentTime, ?float $cpuStartedAt = null): string
     {
         if ($patternEvaluations >= self::MAX_PATTERN_EVALUATIONS) {
             return 'pattern_limit';
         }
+        if ($currentTime < $deadline) {
+            return '';
+        }
 
-        $currentTime = $currentTime ?? microtime(true);
+        // A worker can be descheduled during inspection. Only credit that time when
+        // CPU accounting is available, and bound the total wait independently.
+        $grace = (self::MAX_EVALUATION_WALL_MS - self::MAX_EVALUATION_TIME_MS) / 1000;
+        if ($cpuStartedAt === null || $currentTime >= $deadline + $grace) {
+            return 'time_limit';
+        }
+        $cpuNow = self::processCpuSeconds();
+        if ($cpuNow === null || $cpuNow < $cpuStartedAt || $cpuNow - $cpuStartedAt >= self::MAX_EVALUATION_TIME_MS / 1000) {
+            return 'time_limit';
+        }
 
-        return $currentTime >= $deadline ? 'time_limit' : '';
+        return '';
     }
 
     /**
@@ -468,18 +520,31 @@ final class MinimalWaf
                 continue;
             }
 
-            $prepared = [];
-            foreach ($rule['patterns'] as $pattern) {
-                $pattern = (string) $pattern;
-                if ($pattern !== '') {
-                    $prepared[] = self::patternWithPcreLimits($pattern);
-                }
+            $rule['patterns'] = self::preparePatterns($rule['patterns']);
+            foreach (isset($rule['field_patterns']) && is_array($rule['field_patterns']) ? $rule['field_patterns'] : [] as $field => $patterns) {
+                $rule['field_patterns'][$field] = self::preparePatterns((array) $patterns);
             }
-            $rule['patterns'] = $prepared;
         }
         unset($rule);
 
         return $rules;
+    }
+
+    /**
+     * @param array<int,mixed> $patterns
+     * @return array<int,string>
+     */
+    private static function preparePatterns(array $patterns): array
+    {
+        $prepared = [];
+        foreach ($patterns as $pattern) {
+            $pattern = (string) $pattern;
+            if ($pattern !== '') {
+                $prepared[] = self::patternWithPcreLimits($pattern);
+            }
+        }
+
+        return $prepared;
     }
 
     private static function patternWithPcreLimits(string $pattern): string
@@ -584,6 +649,9 @@ final class MinimalWaf
             // apply their own decoding policy, so WAF inspection stays faithful
             // to the original request while helpers avoid reparsing the URI.
             'path' => $path,
+            'verified_jetpack_xmlrpc' => defined('XMLRPC_REQUEST') && XMLRPC_REQUEST && Hardening::isVerifiedJetpackXmlRpc(),
+            'signed_in_editor' => function_exists('is_user_logged_in') && is_user_logged_in()
+                && function_exists('current_user_can') && current_user_can('edit_posts'),
             'query_string' => self::serverText($_SERVER, 'QUERY_STRING'),
             'user_agent' => $userAgent,
             'browser' => self::browserFromUserAgent($userAgent),
@@ -944,12 +1012,24 @@ final class MinimalWaf
                 [
                     '~\bunion(?:[\s(/]+all)?[\s(/]+select\b~i',
                     '~(?:^|[=(\'";])\s*select\s+(?:distinct\s+)?(?:\*|[\w.$\x60"\[\]]+)(?:\s*,\s*[\w.$\x60"\[\]]+)*\s+from\b~i',
-                    '~\b(?:insert\b.{0,160}\binto|update\b.{0,160}\bset|delete\b.{0,160}\bfrom|drop\b.{0,160}\btable)\b~is',
+                    // Require statement shape. Sentences such as "delete a photo from my album" are ordinary text.
+                    '~\binsert\b' . self::SQL_GAP . '(?:(?:low_priority|delayed|high_priority|ignore|overwrite|or' . self::SQL_GAP . '\w+)\b' . self::SQL_GAP . '){0,8}+into\b' . self::SQL_GAP . self::SQL_TABLE . self::SQL_GAP . '(?:\((?:[^()]++|\([^()]*+\))*+\)' . self::SQL_GAP . ')?\(*(?:values?\b|partition\s*\(|with\s+\w+\s+as\s*\(|exec(?:ute)?\b|output\s+(?:inserted|deleted)\.|select\b|table\b|default\b|set\b' . self::SQL_GAP . self::SQL_COLUMN . self::SQL_GAP . '=)~i',
+                    '~\bupdate\b' . self::SQL_GAP . '(?:(?:low_priority|ignore|only|or' . self::SQL_GAP . '\w+)\b' . self::SQL_GAP . '){0,8}+' . self::SQL_TABLE_REFERENCE . '(?:' . self::SQL_GAP . ',' . self::SQL_GAP . self::SQL_TABLE_REFERENCE . '){0,4}' . self::SQL_GAP . '\bset\b' . self::SQL_GAP . '\(?' . self::SQL_COLUMN . self::SQL_GAP . '\)?\s*:?=~i',
+                    '~\bupdate\b.{1,160}\bjoin\b.{1,160}\bset\b' . self::SQL_GAP . '\(?' . self::SQL_COLUMN . self::SQL_GAP . '\)?\s*:?=~is',
+                    '~\bdelete\b(?:' . self::SQL_COMMENT . '|(?!\bfrom\b)[^;]){0,160}+\bfrom\b' . self::SQL_GAP . self::SQL_TABLE_REFERENCE . self::SQL_GAP . '(?:\b(?:where\b[^;&]{0,160}?(?:[=<>]|\b(?:like|regexp|rlike|between)\b' . self::SQL_GAP . '(?:binary\b' . self::SQL_GAP . ')?(?:[\'"(\d@]|\w+\(|\w*_\w)|\bexists' . self::SQL_GAP . '\(|\bin' . self::SQL_GAP . '\(|\bis\s+(?:not\s+)?null\b)|where\b[\s(\'"]*\d|limit\s+\d|order\s+by\b|using\s+[\w\x60"]+\s+(?:where|join|inner|left)\b|(?:inner|left|right|cross)\s+join\b))~i',
+                    '~\bdelete\b' . self::SQL_GAP . '(?:(?:low_priority|quick|ignore)\b' . self::SQL_GAP . ')*from\b' . self::SQL_GAP . '(?:' . self::SQL_TABLE . self::SQL_GAP . '(?:;|--|\#|/\*)|[\w$]*[_\x60"\[.][\w$.\x60"\[\]]*(?:$|[\s;&)\'"]))~i',
+                    '~\bdrop\b' . self::SQL_GAP . '(?:temporary\b' . self::SQL_GAP . ')?table\b' . self::SQL_GAP . '(?:if\s+exists\b' . self::SQL_GAP . ')?[\'\#]?' . self::SQL_TABLE . '~i',
+                    '~(?:[\'"\x60)\d]|=[^&\s;]{0,100})\s*;\s*(?:insert\b.{0,160}\binto|update\b.{0,160}\bset|drop\b.{0,160}\btable)\b~is',
+                    // A complete DELETE directly after a semicolon. It may name an alias from its own table list.
+                    '~;' . self::SQL_GAP . self::SQL_DELETE . '(?:from\b' . self::SQL_GAP . self::SQL_TABLE . '(?:[^\S\r\n]*+(?:$|[\r\n&"\'}\]);])|' . self::SQL_GAP . '(?:where|returning|limit|using|order\s+by)\b)'
+                        . '|([\w$]++)(?:\.\*)?' . self::SQL_GAP . 'from\b' . self::SQL_GAP . '(?:' . self::SQL_TABLE . self::SQL_GAP . '(?:as\b' . self::SQL_GAP . ')?)?\1\b)~i',
+                    // After a value the table may be followed by anything.
+                    '~(?:[\'"\x60)\d]|=[^&\s;]{0,100})\s*;' . self::SQL_GAP . self::SQL_DELETE . '(?:[\w$]++(?:\.\*)?' . self::SQL_GAP . 'from\b' . self::SQL_GAP . '(?:\\\\?[\x60"\[]|[\w$]*_)|from\b)~i',
                     '~(?:[\'"\x60)]|(?:^|[?&,\s])(?:[a-z_][\w.\[\]-]*=)?\d+)\s+(?:or|and)\s+[0-9a-z_\'"]+\s*=\s*[0-9a-z_\'"]+~i',
                     '~\b(?:or|and)\s+[\'"][^\'"\r\n]+[\'"]\s*=\s*[\'"]~i',
                     '~\border\s+by\s*\(?\s*case\s+when\b~i',
                     '~(?:^|[?&\s,{"\'])order_?by\s*["\']?\s*[=:]\s*["\']?\s*\(*\s*case\s+when\b~i',
-                    '~/\*!\d{5,6}\s*(?:union|select|insert|update|delete|drop)\b~i',
+                    '~/\*!\d{0,6}\s*(?:union|select|insert|update|delete|drop)\b~i',
                     // Require SQL context for trailing comments. Markdown headings and rules are ordinary text.
                     '~\b(?:union|select|insert|update|delete|drop|or|and)\b\s*(?:/\*|--(?!-)|\#)~i',
                     '~(?:[\'"\x60)]|\b\d+)\s+(?:or|and|union|select)\b[^\r\n]{0,240}(?:--|/\*|\*/|\#)~i',
@@ -1055,12 +1135,23 @@ final class MinimalWaf
                 'medium',
                 ['header_values', 'query_string', 'body'],
                 [
-                    '~(?:\r|\n|%0d|%0a)\s*[a-z0-9-]+\s*:~i',
+                    // Messages contain lines such as "Phone: 123", so require a header name. Words that are also
+                    // ordinary labels need a header value.
+                    '~(?:\r|\n|%0d|%0a)\s*(?:'
+                        . 'x-(?!rays?\s*:)[a-z0-9-]+|set-cookie2?|cookie|content-[a-z-]+|access-control-[a-z-]+|sec-[a-z-]+|proxy-[a-z-]+|if-[a-z-]+|accept(?:-[a-z]+)?'
+                        . '|transfer-encoding|mime-version|reply-to|return-path|cache-control|pragma|etag|last-modified|authorization|www-authenticate|user-agent|referer|forwarded'
+                        . '|strict-transport-security|referrer-policy|permissions-policy|clear-site-data|retry-after|keep-alive|upgrade-insecure-requests|true-client-ip|cf-connecting-ip'
+                        . '|location(?=\s*:\s*(?:[a-z][a-z0-9+.-]*:|/))|b?cc(?=\s*:[^\r\n]{0,200}@)|host(?=\s*:\s*[\w-]+[.:][\w.:-]+)|refresh(?=\s*:\s*\d)|status(?=\s*:\s*[1-5]\d\d\b)'
+                        . '|connection(?=\s*:\s*(?:close|keep-alive|upgrade)\b)|upgrade(?=\s*:\s*(?:websocket|h2c)\b)|link(?=\s*:\s*<)|expires(?=\s*:\s*(?:-?\d|[a-z]{3},))|server(?=\s*:\s*[\w-]+/\d)'
+                        . ')\s*:~i',
                 ],
                 30,
                 'CWE-113',
                 'A03:2021 Injection'
-            ),
+            ) + [
+                // A line break inside a header value or an address is not an ordinary message.
+                'field_patterns' => array_fill_keys(['header_values', 'query_string'], ['~(?:\r|\n|%0d|%0a)\s*[a-z0-9-]+\s*:~i']),
+            ],
             self::rule(
                 'SX-WAF-CRS-007',
                 'Dangerous HTTP Method',
@@ -1128,7 +1219,15 @@ final class MinimalWaf
                 'high',
                 ['uri', 'query_string'],
                 [
-                    '~(?:wp-config\.php(?:\~|\.bak|\.save|\.old)?|\.env|\.sql(?:\.gz)?|debug\.log|backup\.(?:zip|sql|tar|gz))~i',
+                    // Names inside a web address, such as market.envato.com, are not files.
+                    '~wp-config\.php|(?<![a-z0-9])\.env|\.envs?(?![a-z])|debug\.logs?(?![a-z])|backup\.(?:zipx?|sql|tar(?:ball)?|gz(?:ip)?)(?![a-z])~i',
+                    // A WordPress search may name a file, but not a path. The host of a web address is not a file either:
+                    // https://foo.sql.com/x, //foo.sql.com/x (also with encoded slashes) and www.sqlservercentral.com.
+                    '~(?:^|[?&\s])s=(?:(?!\ss=)[^&\#/\\\\=])*+(*SKIP)(*FAIL)'
+                        . '|\bhttps?(?::|%(?:25)*3a)(?:/|%(?:25)*2f){2}(?:(?!%)[^/\\\\?&\#\s])*+(?<!\.sql)(*SKIP)(*FAIL)'
+                        . '|=(?:/|%(?:25)*2f){2}(?:(?!%)[^/\\\\?&\#\s])*+(?<!\.sql)(?=/|%(?:25)*2f)(*SKIP)(*FAIL)'
+                        . '|=(?:(?!\.sql)[\w.-])*+\.sql(?!ite)[a-z]{5}[a-z0-9-]*+\.[a-z]{2,}(?=[/&\#\s]|$)(*SKIP)(*FAIL)'
+                        . '|\.sql~i',
                     '~/\.git(?:[/?#\s]|$)~i',
                 ],
                 45,
@@ -1813,7 +1912,7 @@ final class MinimalWaf
         }
 
         // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Restores only an empty parsed-form surface; the downstream endpoint remains responsible for nonce verification.
-        if ($parsed === [] || !isset($_POST) || !is_array($_POST) || $_POST !== []) {
+        if ($parsed === [] || ($GLOBALS['_POST'] ?? null) !== []) {
             return;
         }
 
@@ -1870,7 +1969,7 @@ final class MinimalWaf
         }
 
         // phpcs:ignore WordPress.Security.NonceVerification.Missing -- The WAF inspects upload metadata before application nonce checks and never reads binary file contents here.
-        if (isset($_FILES) && is_array($_FILES) && !empty($_FILES)) {
+        if (!empty($_FILES) && is_array($_FILES)) {
             // phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Upload metadata is converted to bounded inspection text only and binary file contents are never read here.
             $parts[] = self::filesMetadataToString($_FILES, $limit);
             $sources[] = 'upload_metadata';

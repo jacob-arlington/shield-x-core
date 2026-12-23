@@ -35,6 +35,9 @@ final class UpdateCoordinator
 
     /** @var string */
     private $suspensionOwner = '';
+
+    /** @var resource|null Held while this process keeps Lockdown lifted. The system frees it when the process dies. */
+    private $updateLock = null;
     private $translationBackup = null;
     private $packageOptions = [];
     private $packageDownload = null;
@@ -64,6 +67,7 @@ final class UpdateCoordinator
         }
 
         if (function_exists('add_action')) {
+            PluginUpdateProtection::register();
             add_action('wp_ajax_shieldx_plugin_backup_progress', [PluginUpdateProgress::class, 'poll']);
             add_action('load-plugins.php', [$this, 'registerPluginUpdateButtons'], 21);
             add_action('load-update-core.php', function () {
@@ -99,7 +103,13 @@ final class UpdateCoordinator
 
     public function beforeCoreDownload($reply, $package, $upgrader, array $hookExtra)
     {
-        if (!$upgrader instanceof \Core_Upgrader || $this->isError($reply) || empty($this->lockdown->status()['enabled'])) {
+        // WordPress passes false when no other plugin supplied the package.
+        if (!$upgrader instanceof \Core_Upgrader || ($reply !== false && $this->isError($reply))) {
+            return $reply;
+        }
+        // Lockdown is also off while another update holds it open. That update must not turn it back on during this one.
+        $state = self::state();
+        if (empty($this->lockdown->status()['enabled']) && (empty($state['active']) || $this->ownsSuspension($state))) {
             return $reply;
         }
 
@@ -678,6 +688,13 @@ final class UpdateCoordinator
             $this->resume('bulk_item_complete', $hookExtra);
             $state = self::state();
         }
+        if (!empty($state['active']) && !$this->ownsSuspension($state)) {
+            $recovery = $this->recoverAbandonedUpdate($state);
+            if ($recovery !== '') {
+                return class_exists('\WP_Error') ? new \WP_Error('shieldx_lockdown_resume_failed', $recovery) : false;
+            }
+            $state = self::state();
+        }
         if (!empty($state['active'])) {
             if (!$this->ownsSuspension($state) || ($state['operation'] ?? '') !== $operation) {
                 $message = 'Another update is using SHIELD-X backup and Lockdown coordination. Retry after it finishes.';
@@ -706,10 +723,16 @@ final class UpdateCoordinator
             return $response;
         }
 
+        $locked = $this->takeUpdateLock();
+        if ($locked === false) {
+            $message = 'Another update is using SHIELD-X backup and Lockdown coordination. Retry after it finishes.';
+            return class_exists('\WP_Error') ? new \WP_Error('shieldx_update_already_active', $message) : false;
+        }
         $owner = bin2hex(random_bytes(16));
         $token = $this->lockdown->suspend();
         $suspend = isset($token['suspend']) && is_array($token['suspend']) ? $token['suspend'] : ['ok' => true];
         if (empty($suspend['ok'])) {
+            $this->releaseUpdateLock();
             $message = (string) ($suspend['message'] ?? 'SHIELD-X could not suspend Lockdown before the update.');
             $this->record([
                 'active' => false,
@@ -735,9 +758,13 @@ final class UpdateCoordinator
         }
 
         $this->suspensionOwner = !empty($token['enabled']) ? $owner : '';
+        if ($this->suspensionOwner === '') {
+            $this->releaseUpdateLock();
+        }
         $this->record([
             'active' => $this->suspensionOwner !== '',
             'suspension_owner' => $this->suspensionOwner,
+            'process_lock' => $this->updateLock !== null,
             'last_event' => $this->suspensionOwner !== '' ? 'suspended' : 'skip_not_needed',
             'operation' => $operation,
             'token' => $token,
@@ -845,6 +872,7 @@ final class UpdateCoordinator
 
         $result = $this->lockdown->resume($state['token']);
         $this->suspensionOwner = '';
+        $this->releaseUpdateLock();
         $this->record([
             'active' => false,
             'last_event' => $event,
@@ -865,6 +893,115 @@ final class UpdateCoordinator
             'status' => (string) ($result['status'] ?? ''),
             'ok' => !empty($result['ok']),
         ]);
+    }
+
+    /**
+     * A killed PHP process leaves its marker behind. Clear it only when it is old and no process holds its lock.
+     * @param array<string,mixed> $state
+     * @return string Empty, or why Lockdown could not be restored first.
+     */
+    private function recoverAbandonedUpdate(array $state): string
+    {
+        $time = max((int) strtotime((string) ($state['suspended_at'] ?? '')), (int) strtotime((string) ($state['updated_at'] ?? '')));
+        // Markers without a process lock can only be judged by age.
+        $wait = !empty($state['process_lock']) ? 3600 : 86400;
+        if ($this->updateLock !== null || $time <= 0 || time() - $time < $wait) {
+            return '';
+        }
+        $locked = $this->takeUpdateLock();
+        // A lock that this user cannot open says nothing, so then only a full day without a known holder counts.
+        if ($locked === false || ($locked === null && !empty($state['process_lock']) && (time() - $time < 86400 || $this->updateLockHasHolder()))) {
+            return '';
+        }
+        try {
+            $current = self::state();
+            if (empty($current['active']) || ($current['suspension_owner'] ?? '') !== ($state['suspension_owner'] ?? '')) {
+                return '';
+            }
+            $lockdown = $this->lockdown->status();
+            // The current settings decide. An administrator may have changed or turned off Lockdown since then.
+            if (!empty($lockdown['suspended']) && empty($lockdown['killswitch_active']) && !empty($lockdown['settings']['enabled'])) {
+                $result = $this->lockdown->resume(['enabled' => true]);
+                if (empty($result['ok'])) {
+                    return 'An earlier update stopped before it finished and SHIELD-X could not turn Lockdown back on. '
+                        . (string) ($result['message'] ?? '');
+                }
+            }
+            $this->record(array_diff_key(array_replace($current, [
+                'active' => false,
+                'last_event' => 'abandoned_update_recovered',
+                'resumed_at' => gmdate('c'),
+                'updated_at' => gmdate('c'),
+            ]), ['token' => true, 'suspension_owner' => true, 'process_lock' => true]));
+            $this->log('update.abandoned_recovered', ['operation' => (string) ($current['operation'] ?? '')]);
+        } finally {
+            $this->releaseUpdateLock();
+        }
+
+        return '';
+    }
+
+    /** @return bool|null True when held, false when another process holds it, null when it cannot be used here. */
+    private function takeUpdateLock(): ?bool
+    {
+        if ($this->updateLock !== null) {
+            return true;
+        }
+        $path = $this->updateLockPath();
+        if ($path === '' || is_link($path) || !is_dir(dirname($path))) {
+            return null;
+        }
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- A local advisory lock shows whether the updating process is still alive.
+        $handle = @fopen($path, 'c');
+        if (is_resource($handle)) {
+            // An update can run as another system user, such as root from the command line. Each user must be able to test the empty lock file.
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod -- Only the local lock file changes. It holds no data.
+            @chmod($path, 0644);
+        } elseif (is_file($path)) {
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Reading is enough to test a lock file of another system user.
+            $handle = @fopen($path, 'r');
+        }
+        if (!is_resource($handle)) {
+            return null;
+        }
+        $busy = 0;
+        if (!flock($handle, LOCK_EX | LOCK_NB, $busy)) {
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Close the unused lock handle.
+            fclose($handle);
+            return $busy ? false : null;
+        }
+        $this->updateLock = $handle;
+
+        return true;
+    }
+
+    private function updateLockPath(): string
+    {
+        try {
+            return dirname($this->lockdown->manifestPath(true)) . '/update.lock';
+        } catch (\Throwable $error) {
+            return '';
+        }
+    }
+
+    /** Linux lists every held lock by file number, also for files that this user cannot open. */
+    private function updateLockHasHolder(): bool
+    {
+        $path = $this->updateLockPath();
+        $inode = $path === '' ? false : @fileinode($path);
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Reads the local list of held locks.
+        $locks = $inode ? @file_get_contents('/proc/locks') : false;
+
+        return is_string($locks) && preg_match('~\sFLOCK\s.*:' . $inode . '\s~', $locks) === 1;
+    }
+
+    private function releaseUpdateLock(): void
+    {
+        if ($this->updateLock !== null) {
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closing the handle releases the lock.
+            fclose($this->updateLock);
+            $this->updateLock = null;
+        }
     }
 
     /** @param array<string,mixed> $state */

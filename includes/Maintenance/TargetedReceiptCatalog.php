@@ -421,7 +421,7 @@ final class TargetedReceiptCatalog
 
     private function atomicWrite(string $path, string $contents): void
     {
-        if (!function_exists('fsync') || is_link($path)) {
+        if (!BackupSync::available() || is_link($path)) {
             throw new \RuntimeException('The targeted catalog path is invalid.');
         }
         $temp = dirname($path) . '/.catalog-' . bin2hex(random_bytes(16)) . '.tmp';
@@ -430,7 +430,7 @@ final class TargetedReceiptCatalog
             throw new \RuntimeException('The targeted catalog could not be written.');
         }
         try {
-            if (!@chmod($temp, 0600) || fwrite($handle, $contents) !== strlen($contents) || !fflush($handle) || !fsync($handle)) {
+            if (!@chmod($temp, 0600) || fwrite($handle, $contents) !== strlen($contents) || !fflush($handle) || !BackupSync::sync($handle)) {
                 throw new \RuntimeException('The targeted catalog write was incomplete.');
             }
         } catch (\Throwable $error) {
@@ -448,7 +448,7 @@ final class TargetedReceiptCatalog
 
     private function syncDirectory(string $directory): void
     {
-        if (!function_exists('fsync') || is_link($directory)) {
+        if (!BackupSync::available() || is_link($directory)) {
             throw new \RuntimeException('Durable targeted catalog storage is unavailable.');
         }
         $handle = @fopen($directory, 'r');
@@ -456,7 +456,7 @@ final class TargetedReceiptCatalog
             throw new \RuntimeException('The targeted catalog directory cannot be synchronized.');
         }
         try {
-            if (!fsync($handle)) {
+            if (!BackupSync::sync($handle)) {
                 throw new \RuntimeException('The targeted catalog directory cannot be synchronized.');
             }
         } finally {

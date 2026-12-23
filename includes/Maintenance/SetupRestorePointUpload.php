@@ -100,6 +100,10 @@ final class SetupRestorePointUpload
         }
         for ($transitions = 0; $transitions < 25 && microtime(true) - $started < 6.0; ++$transitions) {
             $currentId = (string) end($chain);
+            // A delegated base may have no checkpoint yet. Bind it to the original job too.
+            if ($currentId !== $restoreId && ($root['destination'] ?? '') !== $this->catalog->driveDestination()) {
+                return $this->result('paused', 'The original Google Drive destination is unavailable for the restore point base chain.');
+            }
             if ($this->targetedPinsEnabled() && $currentId !== $restoreId) {
                 try {
                     $result = SetupDownloadPin::withLock($this->storage, $currentId, function () use ($currentId, $resume): array {
@@ -178,17 +182,17 @@ final class SetupRestorePointUpload
                     return $this->result('failed', 'The private upload checkpoint failed integrity verification. Local backup was retained.');
                 }
                 $nativeFiles = [];
+                $databaseId = '';
                 if ($this->nativeMode === '') {
-                    $local = $this->restorePoints->recoverCompletedProgressiveCreate($restoreId);
-                    if (empty($local['ok']) || ($local['status'] ?? '') !== 'completed') {
+                    // Only the current generation must be local. The verify_base phase
+                    // checks ancestors on Drive and verifyDatabaseBatch checks the ZIP.
+                    $manifest = $this->restorePoints->completedLocalManifest($restoreId);
+                    if (!$this->restorePoints->verifyDownloadedManifest($manifest, $restoreId)
+                        || !$this->restorePoints->snapshotFilesValid($manifest, $this->restorePoints->restoreDirectory() . '/' . $restoreId)) {
                         return $this->result('failed', 'A complete local restore point is required before Google Drive upload.', true);
                     }
-                    $manifest = $this->restorePoints->completedLocalManifest($restoreId);
-                    if ($manifest === []) {
-                        return $this->result('failed', 'The local restore point manifest failed integrity verification.', true);
-                    }
+                    $databaseId = (string) ($manifest['database_backup']['backup_id'] ?? '');
                 } else {
-                    $local = [];
                     $manifest = $this->restorePoints->nativeUpdateRemoteManifest($restoreId, $this->nativeMode);
                     $path = $this->currentPath($restoreId, $this->newCurrent('restore', 'manifest.json'));
                     if ($path === '' || !is_int($size = filesize($path)) || !is_string($sha = hash_file('sha256', $path))) {
@@ -213,7 +217,8 @@ final class SetupRestorePointUpload
                 }
                 $state = [
                     'restore_id' => $restoreId, 'phase' => 'folder', 'status' => 'running',
-                    'database_id' => (string) ($local['database_backup_id'] ?? ''),
+                    'destination' => $this->catalog->driveDestination(),
+                    'database_id' => $databaseId,
                     'snapshot_mode' => $snapshotMode,
                     'cursor' => [], 'required_queue' => $nativeFiles, 'enumeration_done' => $nativeFiles !== [], 'root_folder' => '',
                     'current' => [], 'records' => [], 'parts' => [], 'file_count' => 0,
@@ -238,7 +243,7 @@ final class SetupRestorePointUpload
             $this->pinDatabaseUpload((string) ($state['database_id'] ?? ''), $restoreId, false, ($state['status'] ?? '') === 'completed');
             if (($state['status'] ?? '') === 'completed') {
                 $this->releaseDatabaseUpload((string) ($state['database_id'] ?? ''), $restoreId);
-                return $this->result('completed', 'Google Drive restore point upload completed.');
+                return $this->result('completed', 'Google Drive restore point upload completed.') + ['warnings' => $state['warnings'] ?? []];
             }
             if (($state['status'] ?? '') === 'failed') {
                 return $this->result('failed', (string) ($state['message'] ?? 'Google Drive upload failed.'), !empty($state['local_invalid']));
@@ -251,6 +256,18 @@ final class SetupRestorePointUpload
                 $state['message'] = '';
             }
             $phase = (string) ($state['phase'] ?? '');
+            if (!in_array($phase, ['verify_committed', 'cleanup'], true)) {
+                if (empty($state['destination'])) {
+                    return $this->pause($restoreId, $state, __('This upload has no verified Google Drive destination. Start a new upload. The local backup was retained.', 'xerotact-shield-x-security'));
+                }
+                if (!$this->settings->usesGoogle() || (in_array($phase, ['folder', 'file_folder', 'start_session', 'probe', 'upload'], true)
+                    && !$this->settings->allowsGoogleTransfer($state['destination']))) {
+                    return $this->pause($restoreId, $state, __('Check the storage settings and reconnect the original Google Drive destination to resume this upload.', 'xerotact-shield-x-security'));
+                }
+            }
+            if (isset($state['destination']) && $state['destination'] !== $this->catalog->driveDestination()) {
+                return $this->pause($restoreId, $state, __('Reconnect the original Google Drive destination to resume this upload.', 'xerotact-shield-x-security'));
+            }
             if ($phase === 'verify_base' || $phase === 'verify_committed') {
                 $verification = $this->verifyRemoteStep($state);
                 if (($verification['status'] ?? '') === 'missing' && $phase === 'verify_base') {
@@ -267,14 +284,13 @@ final class SetupRestorePointUpload
                     if ($phase === 'verify_base') {
                         $state['remote_base_verified'] = true;
                         $state['phase'] = 'folder';
-                    } elseif ($this->settings->keepsLocal()) {
+                    } elseif (empty($state['destination']) || $this->settings->keepsLocal($state['destination'])) {
                         $state['status'] = 'completed';
                         $state['phase'] = 'completed';
                     } else {
                         if ($this->targetedPinsEnabled()) {
                             return $this->pause($restoreId, $state, 'The remote backup was verified. Local cleanup is paused until all backup references can be verified.');
                         }
-                        $state['cleanup'] = [''];
                         $state['phase'] = 'cleanup';
                     }
                 }
@@ -492,19 +508,24 @@ final class SetupRestorePointUpload
                 if (empty($available['ok'])) {
                     return $this->pause($restoreId, $state, 'The uploaded Google Drive file could not be verified. Check the connection and resume.');
                 }
-                if ((int) ($available['size'] ?? -1) !== (int) $current['size'] || empty($available['md5Checksum']) || !hash_equals((string) $current['md5'], strtolower((string) $available['md5Checksum']))
-                    || ($this->nativeMode !== '' && (($available['name'] ?? '') !== $current['relative']
-                        || !hash_equals($current['sha256'], strtolower((string) ($available['sha256Checksum'] ?? '')))))) {
+                if ((int) ($available['size'] ?? -1) !== (int) $current['size'] || empty($available['md5Checksum'])
+                    || !hash_equals((string) $current['md5'], strtolower((string) $available['md5Checksum']))
+                    || empty($current['sha256']) || !hash_equals($current['sha256'], strtolower((string) ($available['sha256Checksum'] ?? '')))
+                    || ($this->nativeMode !== '' && ($available['name'] ?? '') !== $current['relative'])) {
                     return $this->fail($restoreId, $state, 'The Google Drive file did not match the local backup.');
                 }
                 if ($current['type'] === 'database') {
-                    $state['database'] = ['id' => (string) $current['remote_id'], 'name' => basename((string) $current['relative']), 'size' => (int) $current['size'], 'md5Checksum' => (string) $current['md5']];
+                    $state['database'] = ['id' => (string) $current['remote_id'], 'name' => basename((string) $current['relative']),
+                        'size' => (int) $current['size'], 'md5Checksum' => $current['md5'], 'sha256Checksum' => $current['sha256']];
                     $state['database_done'] = true;
                     $state['phase'] = 'flush';
                 } else {
                     $state['records'][] = ['relative_path' => (string) $current['relative'], 'google_file_id' => (string) $current['remote_id'], 'size' => (int) $current['size'], 'sha256' => (string) $current['sha256'], 'md5_checksum' => (string) $current['md5']];
                     $state['file_count'] = (int) $state['file_count'] + 1;
                     $state['manifest_uploaded'] = !empty($state['manifest_uploaded']) || $current['relative'] === 'manifest.json';
+                    if ($current['relative'] === 'manifest.json') {
+                        $state['manifest_sha256'] = $current['sha256'];
+                    }
                     $state['phase'] = count($state['records']) >= self::RECORDS_PER_PART ? 'flush' : 'enumerate';
                 }
                 $state['current'] = [];
@@ -549,24 +570,21 @@ final class SetupRestorePointUpload
                 if ($this->targetedPinsEnabled()) {
                     return $this->pause($restoreId, $state, 'Local cleanup is paused until all backup references can be verified.');
                 }
-                if (!$this->cleanupLocalBatch($restoreId, $state)) {
-                    return $this->pause($restoreId, $state, 'Google Drive upload succeeded, but local cleanup could not continue.');
+                // A saved verification cursor cannot authorize deletion in a later request.
+                $check = $this->verifyBeforeCleanup($restoreId);
+                if ($check === 'unavailable') {
+                    return $this->pause($restoreId, $state, __('Drive could not confirm every backup file. Local cleanup was paused.', 'xerotact-shield-x-security'));
                 }
-                if (empty($state['cleanup'])) {
-                    $databaseId = (string) ($state['database_id'] ?? '');
-                    if ($databaseId !== '') {
-                        if (preg_match('/^db-[0-9]{8}-[0-9]{6}-[a-f0-9]{32}$/', $databaseId) !== 1) {
-                            return $this->pause($restoreId, $state, 'Google Drive upload succeeded, but the local database backup could not be cleaned up.');
-                        }
-                        $path = $this->storage->sensitiveFile($this->storage->baseDir() . '/db-backups/' . $databaseId . '.zip');
-                        // phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- Confirm deletion of the validated private backup without following symlinks.
-                        if ($path === '' || is_link($path) || (is_file($path) && !unlink($path))) {
-                            return $this->pause($restoreId, $state, 'Google Drive upload succeeded, but the local database backup could not be cleaned up.');
-                        }
-                    }
-                    $state['status'] = 'completed';
-                    $state['phase'] = 'completed';
+                if (RestorePointManager::isolatedRestoreActive()) {
+                    return $this->pause($restoreId, $state, __('Finish or roll back the active Recovery job before cleanup.', 'xerotact-shield-x-security'));
                 }
+                if ($check !== 'verified' || empty($state['destination']) || $this->settings->keepsLocal($state['destination'])
+                    || !$this->restorePoints->retireSetupUpload($restoreId, (string) ($state['manifest_sha256'] ?? ''),
+                        (string) ($state['database_id'] ?? ''), (string) ($state['database_original_sha256'] ?? ''))) {
+                    $state['warnings'][] = __('The Drive upload completed. Local cleanup was deferred because it could not be confirmed safe.', 'xerotact-shield-x-security');
+                }
+                $state['status'] = 'completed';
+                $state['phase'] = 'completed';
             } else {
                 return $this->fail($restoreId, $state, 'The private Google Drive upload checkpoint is invalid.');
             }
@@ -574,7 +592,8 @@ final class SetupRestorePointUpload
                 return $this->result('paused', 'Could not save Google Drive upload progress. The local restore point was retained.');
             }
             if (($state['status'] ?? '') === 'completed') { $this->releaseDatabaseUpload((string) ($state['database_id'] ?? ''), $restoreId); }
-            return $this->result((string) $state['status'], ($state['status'] ?? '') === 'completed' ? 'Google Drive restore point upload completed.' : 'Uploading the restore point to Google Drive.');
+            return $this->result((string) $state['status'], ($state['status'] ?? '') === 'completed' ? 'Google Drive restore point upload completed.' : 'Uploading the restore point to Google Drive.')
+                + ['warnings' => $state['warnings'] ?? []];
         } catch (\Throwable $error) {
             return $this->result('paused', 'Google Drive upload could not continue. The local restore point was retained.');
         }
@@ -658,7 +677,10 @@ final class SetupRestorePointUpload
                 return ['status' => 'failed', 'message' => 'The remote restore point catalog lacks a verifiable checksum.'];
             }
             $available = $this->drive->fileAvailable((string) $object['id']);
-            if (empty($available['ok']) || (int) ($available['size'] ?? -1) !== (int) $object['size'] || !hash_equals(strtolower((string) $object['md5Checksum']), strtolower((string) ($available['md5Checksum'] ?? '')))) {
+            $sha = strtolower((string) ($object['sha256Checksum'] ?? ''));
+            if (empty($available['ok']) || (int) ($available['size'] ?? -1) !== (int) $object['size']
+                || !hash_equals(strtolower((string) $object['md5Checksum']), strtolower((string) ($available['md5Checksum'] ?? '')))
+                || ($sha !== '' && (!preg_match('/^[a-f0-9]{64}$/D', $sha) || !hash_equals($sha, strtolower((string) ($available['sha256Checksum'] ?? '')))))) {
                 return ['status' => 'paused', 'message' => 'A remote restore point file is unavailable or failed verification.'];
             }
             array_shift($verify['queue']);
@@ -842,70 +864,26 @@ final class SetupRestorePointUpload
         return $limit > 0 && $limit - memory_get_usage(true) >= ($bytes * 12) + 16777216;
     }
 
-    /** Remove one local snapshot entry per request after verified catalog commit.
-     * @param array<string,mixed> $state
+    /**
+     * Check the complete signed chain again in the same request as retirement.
+     * Large uploads already passed resumable verification. Keep their local copies
+     * if this extra check cannot finish inside the worker's time budget.
      */
-    private function cleanupLocalBatch(string $restoreId, array &$state): bool
+    private function verifyBeforeCleanup(string $id): string
     {
-        $stack = isset($state['cleanup']) && is_array($state['cleanup']) ? $state['cleanup'] : [];
-        if ($stack === []) {
-            return true;
-        }
-        $rootPath = $this->storage->baseDir() . '/restore-points/' . $restoreId;
-        $root = realpath($rootPath);
-        if (!is_string($root)) {
-            if (file_exists($rootPath) || is_link($rootPath)) {
-                return false;
+        $deadline = microtime(true) + 6.0;
+        $probe = ['remote_verify' => $this->newRemoteVerification($id, [])];
+        do {
+            $result = $this->verifyRemoteStep($probe);
+            if ($result['status'] === 'completed') {
+                return 'verified';
             }
-            $state['cleanup'] = [];
-            return true;
-        }
-        if (is_link($rootPath)) {
-            return false;
-        }
-        $index = count($stack) - 1;
-        $relative = (string) $stack[$index];
-        if (strpos($relative, "\0") !== false || strpos($relative, '\\') !== false || strpos('/' . $relative . '/', '/../') !== false || ($relative !== '' && $relative[0] === '/')) {
-            return false;
-        }
-        $directory = $relative === '' ? $root : $root . '/' . $relative;
-        if (!file_exists($directory) && !is_link($directory)) {
-            array_pop($stack);
-            $state['cleanup'] = $stack;
-            return true;
-        }
-        $real = realpath($directory);
-        if (!is_string($real) || is_link($directory) || ($real !== $root && strpos(str_replace('\\', '/', $real), rtrim(str_replace('\\', '/', $root), '/') . '/') !== 0)) {
-            return false;
-        }
-        $handle = opendir($real);
-        if (!is_resource($handle)) {
-            return false;
-        }
-        $name = false;
-        while (($name = readdir($handle)) !== false) {
-            if ($name !== '.' && $name !== '..') {
-                break;
+            if ($result['status'] !== 'running') {
+                return 'unavailable';
             }
-        }
-        closedir($handle);
-        if ($name === false) {
-            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_rmdir -- Remove one verified empty private snapshot directory per batch.
-            if (!rmdir($real)) {
-                return false;
-            }
-            array_pop($stack);
-        } else {
-            $child = $real . '/' . $name;
-            if (is_dir($child) && !is_link($child)) {
-                $stack[] = $relative === '' ? $name : $relative . '/' . $name;
-            // phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- Delete the verified in-root entry itself, including symlinks, and check the result.
-            } elseif (!unlink($child)) {
-                return false;
-            }
-        }
-        $state['cleanup'] = $stack;
-        return true;
+        } while (microtime(true) < $deadline);
+
+        return 'deferred';
     }
 
     private function statePath(string $id, bool $forWrite = false): string

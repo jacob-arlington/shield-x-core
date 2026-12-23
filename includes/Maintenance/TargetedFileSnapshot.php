@@ -1146,7 +1146,7 @@ final class TargetedFileSnapshot
                 if (!$handle) {
                     throw new \RuntimeException('The private restore stage could not be created.');
                 }
-                if (!@chmod($file, 0600) || !function_exists('fsync') || !fsync($handle)) {
+                if (!@chmod($file, 0600) || !BackupSync::available() || !BackupSync::sync($handle)) {
                     fclose($handle);
                     @unlink($file);
                     throw new \RuntimeException('The private restore stage could not be protected and synchronized.');
@@ -1208,7 +1208,7 @@ final class TargetedFileSnapshot
                             if (!$this->matchesStage($stageStat, $restore['stage_identity'] ?? null) || is_link($stage)
                                 || (int) $stageStat['size'] < $restore['offset'] || !ftruncate($handle, $restore['offset'])
                                 || fseek($handle, $restore['offset']) !== 0 || fwrite($handle, $data) !== strlen($data)
-                                || !fflush($handle) || !function_exists('fsync') || !fsync($handle)) {
+                                || !fflush($handle) || !BackupSync::available() || !BackupSync::sync($handle)) {
                                 throw new \RuntimeException('The private restore stage could not be written.');
                             }
                         } finally {
@@ -1273,7 +1273,7 @@ final class TargetedFileSnapshot
                         throw new \RuntimeException('The private restore stage cannot be synchronized.');
                     }
                     try {
-                        if (!function_exists('fsync') || !fsync($stageHandle)) {
+                        if (!BackupSync::available() || !BackupSync::sync($stageHandle)) {
                             throw new \RuntimeException('The private restore stage cannot be synchronized.');
                         }
                     } finally {
@@ -1514,7 +1514,7 @@ final class TargetedFileSnapshot
                 $handle = @fopen($stage, 'x+b');
                 if (!$handle) { throw new \RuntimeException('The private file stage is unavailable or requires review.'); }
                 try {
-                    if (!@chmod($stage, $state['intent']['mode'] & 07777) || !fflush($handle) || !function_exists('fsync') || !fsync($handle)) {
+                    if (!@chmod($stage, $state['intent']['mode'] & 07777) || !fflush($handle) || !BackupSync::available() || !BackupSync::sync($handle)) {
                         throw new \RuntimeException('The private file stage could not be synchronized.');
                     }
                 } finally { fclose($handle); }
@@ -1540,7 +1540,7 @@ final class TargetedFileSnapshot
                 try {
                     if (!$this->matchesStage(fstat($handle), $progress['stage_identity'] ?? null)
                         || !ftruncate($handle, $progress['offset']) || fseek($handle, $progress['offset']) !== 0
-                        || ($length > 0 && fwrite($handle, $chunk) !== $length) || !fflush($handle) || !function_exists('fsync') || !fsync($handle)) {
+                        || ($length > 0 && fwrite($handle, $chunk) !== $length) || !fflush($handle) || !BackupSync::available() || !BackupSync::sync($handle)) {
                         throw new \RuntimeException('The private file stage could not be written safely.');
                     }
                 } finally { fclose($handle); }
@@ -1979,7 +1979,7 @@ final class TargetedFileSnapshot
             }
             try {
                 if (!@chmod($stage, $state['before']['mode'] & 07777)
-                    || fwrite($handle, $contents) !== strlen($contents) || !fflush($handle) || !function_exists('fsync') || !fsync($handle)) {
+                    || fwrite($handle, $contents) !== strlen($contents) || !fflush($handle) || !BackupSync::available() || !BackupSync::sync($handle)) {
                     throw new \RuntimeException('The guarded file stage could not be synchronized.');
                 }
                 $stageStat = fstat($handle);
@@ -2382,7 +2382,7 @@ final class TargetedFileSnapshot
 
     private function atomicWrite(string $dir, string $name, string $data): void
     {
-        if (!function_exists('fsync')) {
+        if (!BackupSync::available()) {
             throw new \RuntimeException('Durable targeted file backup storage is unavailable.');
         }
         $temp = $dir . '/.tmp-' . bin2hex(random_bytes(16));
@@ -2391,7 +2391,7 @@ final class TargetedFileSnapshot
             throw new \RuntimeException('The targeted file backup could not be written.');
         }
         try {
-            if (!@chmod($temp, 0600) || fwrite($handle, $data) !== strlen($data) || !fflush($handle) || !fsync($handle)) {
+            if (!@chmod($temp, 0600) || fwrite($handle, $data) !== strlen($data) || !fflush($handle) || !BackupSync::sync($handle)) {
                 throw new \RuntimeException('The targeted file backup could not be durably written.');
             }
         } catch (\Throwable $error) {
@@ -2409,7 +2409,7 @@ final class TargetedFileSnapshot
 
     private function syncDirectory(string $directory): void
     {
-        if (!function_exists('fsync') || is_link($directory)) {
+        if (!BackupSync::available() || is_link($directory)) {
             throw new \RuntimeException('Durable targeted file backup storage is unavailable.');
         }
         $handle = @fopen($directory, 'r');
@@ -2417,7 +2417,7 @@ final class TargetedFileSnapshot
             throw new \RuntimeException('The targeted file backup directory cannot be synchronized.');
         }
         try {
-            if (!fsync($handle)) {
+            if (!BackupSync::sync($handle)) {
                 throw new \RuntimeException('The targeted file backup directory cannot be synchronized.');
             }
         } finally {
@@ -2436,7 +2436,7 @@ final class TargetedFileSnapshot
             if (!function_exists('site_url') || !function_exists('wp_salt')) {
                 throw new \RuntimeException('The targeted file site identity is unavailable.');
             }
-            $url = trim((string) site_url('/'));
+            $url = trim(TargetedOptionJournal::wordpressSiteUrl());
             $salt = (string) wp_salt('auth');
             if ($url === '' || $salt === '') { throw new \RuntimeException('The targeted file site identity is unavailable.'); }
             $site = hash_hmac('sha256', 'targeted-options-site|' . $url, $salt);

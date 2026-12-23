@@ -97,6 +97,7 @@ final class ProgressiveDatabaseScanner
             if (!empty($batch['query_failed'])) {
                 throw new \RuntimeException('Database scan query failed for: ' . $phase . '.');
             }
+            $state['unread_rows'] = (int) ($state['unread_rows'] ?? 0) + $batch['unread_rows'];
             $state['cursor'] = $batch['cursor'] ?? $state['cursor'] ?? 0;
             $state['phase_incomplete'] = !empty($state['phase_incomplete']) || !empty($batch['phase_incomplete']);
             $state['items_scanned'] = (int) ($state['items_scanned'] ?? 0) + (int) ($batch['items_scanned'] ?? 0);
@@ -158,7 +159,10 @@ final class ProgressiveDatabaseScanner
                     if (!$phaseIncomplete) {
                         $this->scanner->completeDeepAdministratorBaseline($administratorIds);
                     }
-                    $state['status'] = 'completed';
+                    $state['status'] = $state['unread_rows'] ? 'partial' : 'completed';
+                    if ($state['unread_rows']) {
+                        $state['error'] = 'Some database rows were unavailable or exceeded the inspection size limit.';
+                    }
                     $state['completed_at'] = gmdate('c');
                 }
             }
@@ -197,6 +201,7 @@ final class ProgressiveDatabaseScanner
             'phases_total' => count(self::PHASES),
             'cursor' => $state['cursor'] ?? 0,
             'items_scanned' => (int) ($state['items_scanned'] ?? 0),
+            'unread_rows' => (int) ($state['unread_rows'] ?? 0),
             'issues_found' => (int) ($state['issues_found'] ?? 0),
             'started_at' => (string) ($state['started_at'] ?? ''),
             'updated_at' => (string) ($state['updated_at'] ?? ''),
@@ -231,6 +236,7 @@ final class ProgressiveDatabaseScanner
             'status' => (string) ($state['status'] ?? 'failed'),
             'depth' => $state['depth'] ?? 'deep',
             'items_scanned' => (int) ($state['items_scanned'] ?? 0),
+            'unread_rows' => (int) ($state['unread_rows'] ?? 0),
             'issues_found' => (int) ($state['issues_found'] ?? 0),
             'active_threat_ids' => isset($state['active_threat_ids']) && is_array($state['active_threat_ids']) ? array_values(array_unique(array_filter(array_map('strval', $state['active_threat_ids'])))) : [],
             'phase_totals' => isset($state['phase_totals']) && is_array($state['phase_totals']) ? $state['phase_totals'] : [],

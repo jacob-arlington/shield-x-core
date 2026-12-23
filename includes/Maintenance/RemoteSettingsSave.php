@@ -541,7 +541,7 @@ final class RemoteSettingsSave
             }
         } catch (ShadowIndexBusy $error) {
             $attempt = (int) ($state['shadow_lock_retries'] ?? 0);
-            if (($mode === RestorePointManager::SCANNER_TRUST || !empty($state['session_restore']) || !empty($state['refresh_review'])) && $attempt < 5
+            if ((($state['mode'] ?? '') === RestorePointManager::SCANNER_TRUST || !empty($state['session_restore']) || !empty($state['refresh_review'])) && $attempt < 5
                 && $jobs->checkpoint(self::TYPE, $id, ['shadow_lock_retries' => $attempt + 1])) {
                 return;
             }
@@ -715,6 +715,10 @@ final class RemoteSettingsSave
             $jobs->complete(self::TYPE, $id);
             return;
         }
+        $cursor = $state['capture_cursor'] ?? 0;
+        if (!is_int($cursor) || $cursor < 0 || $cursor > $total) {
+            throw new \RuntimeException('The queued shadow review position is invalid.');
+        }
         $point = self::trustSessionPoint($id);
         $child = $jobs->read(self::TYPE, $point);
         $captureSkipped = (int) ($state['capture_skipped'] ?? 0);
@@ -734,12 +738,13 @@ final class RemoteSettingsSave
                 return;
             }
             $archive = new ShadowSessionArchive($point, $state['capture_archive'] ?? []);
-            [$items, $next, $captureSkipped, $results, $deletions] = ScannerTrustBackup::withSessionIndex(static function () use ($id, $jobs, $state, $total, $archive, $captureSkipped, $results): array {
+            [$items, $next, $captureSkipped, $results, $deletions] = ScannerTrustBackup::withSessionIndex(static function () use ($id, $jobs, $state, $total, $cursor, $archive, $captureSkipped, $results): array {
                 $items = $state['capture_items'] ?? [];
                 $deletions = $state['deletion_positions'] ?? [];
                 $deadline = microtime(true) + 3;
-                $part = -1;
-                for ($i = (int) ($state['capture_cursor'] ?? 0); $i < $total; ++$i) {
+                $part = null;
+                $chunk = [];
+                for ($i = $cursor; $i < $total; ++$i) {
                     $number = intdiv($i, self::TRUST_TARGETS_PER_PART);
                     if ($part !== $number) {
                         $chunk = self::readTrustBatchPart($jobs, $id, $state, $number);

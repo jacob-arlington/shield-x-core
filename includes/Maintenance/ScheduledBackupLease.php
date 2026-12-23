@@ -26,11 +26,11 @@ final class ScheduledBackupLease
         if ($added === 1) {
             return true;
         }
-        $existing = get_option($key);
-        if ($added === false || !is_array($existing) || (int) ($existing['expires'] ?? 0) >= time()) {
+        $existing = get_option($key, null);
+        if ($added === false || $existing === null || (is_array($existing) && (int) ($existing['expires'] ?? 0) >= time())) {
             return false;
         }
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Replace only the expired lease we observed.
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Replace only the damaged or expired lease we observed.
         $updated = $wpdb->update($wpdb->options, ['option_value' => $stored],
             ['option_name' => $key, 'option_value' => maybe_serialize($existing)], ['%s'], ['%s', '%s']);
         wp_cache_delete($key, 'options');

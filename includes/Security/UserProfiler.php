@@ -62,6 +62,9 @@ final class UserProfiler
      */
     private $pendingRows = [];
 
+    /** @var string|null */
+    private $pendingGeneration;
+
     /** @var bool */
     private $shutdownRegistered = false;
 
@@ -99,7 +102,7 @@ final class UserProfiler
             self::$cleanupHookRegistered = true;
         }
 
-        if (self::enabled() || self::retainsHistory()) {
+        if (self::enabled() || self::retainsHistory() || self::purgePending()) {
             self::ensureCleanupScheduled();
         }
     }
@@ -108,6 +111,9 @@ final class UserProfiler
     {
         $profiler = self::fromWordPress();
         if (!self::enabled() && !self::retainsHistory()) {
+            if (self::purgePending() && $profiler->finishPurge()) {
+                self::clearCleanupSchedule();
+            }
             return;
         }
 
@@ -143,7 +149,14 @@ final class UserProfiler
             return;
         }
 
+        $generation = (string) (get_option(self::OPTION_NAME, [])['generation'] ?? '');
+        if ($generation !== $this->pendingGeneration) {
+            $this->pendingRows = [];
+            $this->pendingGeneration = $generation;
+        }
+        $userId = function_exists('get_current_user_id') ? (int) get_current_user_id() : 0;
         $this->pendingRows[] = [
+            '_privacy_generation' => $this->privacyGeneration($userId),
             'visitor_id' => $visitorId,
             'ip' => $this->truncate((string) ($request['ip'] ?? 'unknown'), 45),
             'country_code' => $this->countryCode(),
@@ -155,7 +168,7 @@ final class UserProfiler
             'query_string' => $this->truncate($redactedQuery, 1000),
             'referer' => $this->redactReferrer($this->serverText('HTTP_REFERER')),
             'is_admin' => $this->isAdminRequest($path) ? 1 : 0,
-            'user_id' => function_exists('get_current_user_id') ? (int) get_current_user_id() : 0,
+            'user_id' => $userId,
             'visited_at' => gmdate('Y-m-d H:i:s'),
         ];
 
@@ -184,6 +197,38 @@ final class UserProfiler
         $rows = $this->pendingRows;
         $this->pendingRows = [];
 
+        if ($this->pendingGeneration !== null) {
+            // A concurrent disable may have purged history after this request loaded alloptions.
+            $settings = get_option(self::OPTION_NAME, []);
+            if (isset($this->wpdb->options) && function_exists('maybe_unserialize')) {
+                $settings = maybe_unserialize($this->wpdb->get_var($this->wpdb->prepare(
+                    'SELECT option_value FROM %i WHERE option_name = %s', $this->wpdb->options, self::OPTION_NAME
+                )));
+            }
+            if ((!self::flag($settings['enabled'] ?? false) && !self::flag($settings['retain_history'] ?? false))
+                || ($settings['generation'] ?? '') !== $this->pendingGeneration) {
+                return;
+            }
+        }
+
+        $generations = [];
+        foreach ($rows as $index => $row) {
+            $id = (int) ($row['user_id'] ?? 0);
+            if ($id > 0 && isset($row['_privacy_generation'])) {
+                if (!isset($generations[$id])) {
+                    if (function_exists('wp_cache_delete')) {
+                        wp_cache_delete($id, 'user_meta');
+                    }
+                    $generations[$id] = $this->privacyGeneration($id);
+                }
+                if ($generations[$id] !== $row['_privacy_generation']) {
+                    unset($rows[$index]);
+                }
+            }
+        }
+        if (!$rows) {
+            return;
+        }
         if (count($rows) > 1 && $this->bulkInsertRows($rows)) {
             $this->cleanupIfDue();
 
@@ -222,6 +267,10 @@ final class UserProfiler
             [$profileLimit]
         ));
 
+        if (!empty($this->wpdb->last_error)) {
+            return $this->unavailableSummary('user_profiler_query_failed');
+        }
+
         foreach ($profiles as &$profile) {
             $storageIp = (string) ($profile['ip'] ?? '');
             $profile = $this->revealSensitiveRow($profile);
@@ -234,17 +283,33 @@ final class UserProfiler
                 (string) ($profile['country_code'] ?? ''),
                 5
             ));
+            if (!empty($this->wpdb->last_error)) {
+                return $this->unavailableSummary('user_profiler_query_failed');
+            }
         }
         unset($profile);
+
+        $recent = $this->recentEvents($eventLimit);
+        if (!empty($this->wpdb->last_error)) {
+            return $this->unavailableSummary('user_profiler_query_failed');
+        }
+        $counts = [];
+        foreach (['COUNT(*)', 'COUNT(DISTINCT visitor_id)', 'COUNT(DISTINCT ip)'] as $counter) {
+            $count = $this->wpdb->get_var($this->prepareTableSql('SELECT ' . $counter . ' FROM %i'));
+            if (!is_numeric($count) || !empty($this->wpdb->last_error)) {
+                return $this->unavailableSummary('user_profiler_query_failed');
+            }
+            $counts[] = (int) $count;
+        }
 
         return [
             'available' => true,
             'enabled' => self::enabled(),
             'profiles' => $profiles,
-            'recent_events' => $this->revealSensitiveRows($this->recentEvents($eventLimit)),
-            'total_events' => (int) $this->wpdb->get_var($this->prepareTableSql('SELECT COUNT(*) FROM %i')),
-            'tracked_profiles' => (int) $this->wpdb->get_var($this->prepareTableSql('SELECT COUNT(DISTINCT visitor_id) FROM %i')),
-            'tracked_ips' => (int) $this->wpdb->get_var($this->prepareTableSql('SELECT COUNT(DISTINCT ip) FROM %i')),
+            'recent_events' => $this->revealSensitiveRows($recent),
+            'total_events' => $counts[0],
+            'tracked_profiles' => $counts[1],
+            'tracked_ips' => $counts[2],
             'retention_days' => self::RETENTION_DAYS,
             'cookie_ttl_days' => (int) (self::COOKIE_TTL / 86400),
             'schema_ready' => true,
@@ -295,10 +360,24 @@ final class UserProfiler
         ];
     }
 
+    private function privacyGeneration(int $userId): string
+    {
+        return $userId > 0 && function_exists('get_user_meta')
+            ? (string) get_user_meta($userId, '_shieldx_profiler_generation', true) : '';
+    }
+
     public function erasePersonalDataForUser(int $userId): int
     {
         if ($userId <= 0) {
             return 0;
+        }
+
+        $this->pendingRows = array_filter($this->pendingRows, static function (array $row) use ($userId): bool {
+            return (int) ($row['user_id'] ?? 0) !== $userId;
+        });
+        if (function_exists('update_user_meta')
+            && !update_user_meta($userId, '_shieldx_profiler_generation', bin2hex(random_bytes(12)))) {
+            throw new \RuntimeException('Could not invalidate buffered visits.');
         }
 
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- WordPress privacy erasure anonymizes only rows linked to the requested user ID.
@@ -353,6 +432,11 @@ final class UserProfiler
         return preg_match('/^sx_[a-f0-9]{32}$/', $value) === 1 ? $value : '';
     }
 
+    private static function flag($value): bool
+    {
+        return is_scalar($value) && filter_var($value, FILTER_VALIDATE_BOOLEAN);
+    }
+
     /**
      * @return array<string,mixed>
      */
@@ -362,8 +446,8 @@ final class UserProfiler
         $settings = is_array($settings) ? $settings : [];
 
         return [
-            'enabled' => !empty($settings['enabled']),
-            'retain_history' => !empty($settings['retain_history']),
+            'enabled' => self::flag($settings['enabled'] ?? false),
+            'retain_history' => self::flag($settings['retain_history'] ?? false),
             'retention_days' => self::RETENTION_DAYS,
             'cookie_ttl_days' => (int) (self::COOKIE_TTL / 86400),
             'cookie_name' => self::COOKIE_NAME,
@@ -389,7 +473,9 @@ final class UserProfiler
     {
         $settings = get_option(self::OPTION_NAME, []);
         $settings = is_array($settings) ? $settings : [];
-        if (empty($settings['enabled'])) {
+        if (!self::flag($settings['enabled'] ?? false)) {
+            // A restored history belongs to the new retention policy.
+            unset($settings['purge_pending']);
             $settings['retain_history'] = true;
             update_option(self::OPTION_NAME, $settings);
             if (get_option(self::OPTION_NAME, []) !== $settings) {
@@ -397,15 +483,27 @@ final class UserProfiler
             }
         }
         self::registerHooks();
-        if (!wp_next_scheduled(self::CLEANUP_CRON_HOOK)) {
+        if (!self::dailyCleanupScheduled()) {
             throw new \RuntimeException('Could not schedule retained visitor history cleanup.');
         }
+    }
+
+    private static function purgePending(): bool
+    {
+        return self::flag(get_option(self::OPTION_NAME, [])['purge_pending'] ?? false);
     }
 
     public static function saveSettings(bool $enabled, ?callable $beforePurge = null, ?callable $autoloadReceipt = null, bool $retainHistory = false): void
     {
         if (!function_exists('update_option')) {
             return;
+        }
+
+        if (($enabled || $retainHistory) && self::purgePending()) {
+            self::runScheduledCleanup();
+            if (self::purgePending()) {
+                throw new \RuntimeException(esc_html__('Finish deleting previous visitor history before enabling profiling or retention.', 'xerotact-shield-x-security'));
+            }
         }
 
         // A setup-specific restore point can atomically save and remove the
@@ -417,7 +515,18 @@ final class UserProfiler
             $beforePurge();
         }
 
-        update_option(self::OPTION_NAME, self::profileSettings($enabled, $retainHistory), true);
+        $requested = self::profileSettings($enabled, $retainHistory);
+        if (!$enabled && !$retainHistory) {
+            $requested['generation'] = bin2hex(random_bytes(12));
+            if ($beforePurge === null) {
+                // Save retry intent with the opt-out, even if the DELETE interrupts this request.
+                $requested['purge_pending'] = true;
+            }
+        }
+        update_option(self::OPTION_NAME, $requested, true);
+        if (get_option(self::OPTION_NAME) !== $requested) {
+            throw new \RuntimeException(esc_html__('Visitor profiling settings could not be saved.', 'xerotact-shield-x-security'));
+        }
         if (function_exists('wp_set_option_autoload')) {
             if ($autoloadReceipt !== null) {
                 $autoloadReceipt('begin', self::OPTION_NAME);
@@ -433,13 +542,12 @@ final class UserProfiler
             return;
         }
 
+        if ($beforePurge === null && !self::fromWordPress()->finishPurge()) {
+            throw new \RuntimeException(esc_html__('Profiling is off, but visitor history could not be deleted. Check the database and retry.', 'xerotact-shield-x-security'));
+        }
         self::clearCleanupSchedule();
         if (function_exists('delete_transient')) {
             delete_transient('shieldx_user_profiler_cleanup_due');
-        }
-
-        if ($beforePurge === null) {
-            self::fromWordPress()->purge();
         }
     }
 
@@ -450,6 +558,10 @@ final class UserProfiler
             'retention_days' => self::RETENTION_DAYS,
             'cookie_name' => self::COOKIE_NAME,
         ];
+        $generation = get_option(self::OPTION_NAME, [])['generation'] ?? '';
+        if (is_string($generation) && $generation !== '') {
+            $settings['generation'] = $generation;
+        }
         if (!$enabled && $retainHistory) {
             $settings['retain_history'] = true;
         }
@@ -475,7 +587,7 @@ final class UserProfiler
         }
 
         $keys = array_keys($counts);
-        $start = reset($keys) . ' 00:00:00';
+        $start = min($keys) . ' 00:00:00';
         $rows = $this->rows($this->prepareTableSql(
             "SELECT DATE(visited_at) AS visit_day, COUNT(*) AS total
              FROM %i
@@ -629,7 +741,7 @@ final class UserProfiler
 
             [$rawKey, $rawValue] = array_pad(explode('=', $part, 2), 2, '');
             $key = rawurldecode(str_replace('+', ' ', $rawKey));
-            if ($this->isSensitiveQueryKey($key)) {
+            if (self::isSensitiveQueryKey($key)) {
                 $redacted[] = $rawKey . '=redacted';
                 continue;
             }
@@ -640,13 +752,17 @@ final class UserProfiler
         return implode('&', $redacted);
     }
 
-    private function isSensitiveQueryKey(string $key): bool
+    public static function isSensitiveQueryKey(string $key): bool
     {
         return preg_match('/(?:password|pass|pwd|secret|token|key|nonce|auth|session|cookie|code|signature|jwt|state|license|reset|shieldx_recovery)/i', $key) === 1;
     }
 
     private function isAdminRequest(string $path): bool
     {
+        $mount = function_exists('site_url') ? rtrim((string) wp_parse_url(site_url('/'), PHP_URL_PATH), '/') : '';
+        if ($mount !== '' && strpos($path, $mount . '/') === 0) {
+            $path = substr($path, strlen($mount));
+        }
         return $path === '/wp-admin'
             || strpos($path, '/wp-admin/') === 0
             || $path === '/wp-login.php';
@@ -732,14 +848,28 @@ final class UserProfiler
         $this->cleanup();
     }
 
-    private function purge(): void
+    private function finishPurge(): bool
     {
-        if (!$this->hasDatabase() || !$this->tableExists() || !method_exists($this->wpdb, 'query')) {
-            return;
+        $settings = get_option(self::OPTION_NAME, []);
+        if (!self::flag($settings['purge_pending'] ?? false) || self::flag($settings['enabled'] ?? false)
+            || self::flag($settings['retain_history'] ?? false) || !$this->purge()) {
+            return false;
+        }
+        unset($settings['purge_pending']);
+        return update_option(self::OPTION_NAME, $settings, true);
+    }
+
+    private function purge(): bool
+    {
+        if (!$this->hasDatabase() || !method_exists($this->wpdb, 'query')) {
+            return false;
+        }
+        if (!$this->tableExists()) {
+            return $this->tableExistsCache === false && empty($this->wpdb->last_error);
         }
 
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Explicit opt-out purge removes all rows from the private SHIELD-X event table.
-        $this->wpdb->query($this->prepareTableSql('DELETE FROM %i'));
+        return false !== $this->wpdb->query($this->prepareTableSql('DELETE FROM %i'));
     }
 
     /**
@@ -947,7 +1077,7 @@ final class UserProfiler
         for ($limit = strlen($userAgent); $limit >= 0; $limit -= 16) {
             $payload = wp_json_encode([
                 'ip' => $ip,
-                'user_agent' => substr($userAgent, 0, $limit),
+                'user_agent' => $this->truncate($userAgent, $limit),
             ], JSON_UNESCAPED_SLASHES);
             if (!is_string($payload) || $payload === '') {
                 return '';
@@ -1076,14 +1206,20 @@ final class UserProfiler
         }
 
         if (!method_exists($this->wpdb, 'get_var') || !method_exists($this->wpdb, 'prepare')) {
-            $this->tableExistsCache = false;
-
             return false;
         }
 
         $table = $this->table();
-        $found = $this->wpdb->get_var($this->wpdb->prepare('SHOW TABLES LIKE %s', $table));
+        $pattern = method_exists($this->wpdb, 'esc_like') ? $this->wpdb->esc_like($table) : addcslashes($table, '_%\\');
+        $found = $this->wpdb->get_var($this->wpdb->prepare('SHOW TABLES LIKE %s', $pattern));
 
+        if (!empty($this->wpdb->last_error)) {
+            return false;
+        }
+        // An unexpected table name cannot establish that the visitor table is absent.
+        if ($found !== null && $found !== '' && (string) $found !== $table) {
+            return false;
+        }
         $this->tableExistsCache = (string) $found === $table;
 
         return $this->tableExistsCache;
@@ -1123,7 +1259,13 @@ final class UserProfiler
 
     private function truncate(string $value, int $limit): string
     {
-        return strlen($value) > $limit ? substr($value, 0, $limit) : $value;
+        if (strlen($value) <= $limit) {
+            return $value;
+        }
+        while ($limit > 0 && (ord($value[$limit]) & 0xc0) === 0x80) {
+            --$limit;
+        }
+        return substr($value, 0, $limit);
     }
 
     /**
@@ -1196,20 +1338,37 @@ final class UserProfiler
             return '';
         }
 
-        if (strpos($host, ':') !== false) {
+        if (strpos($host, ':') !== false && $host[0] !== '[') {
             $host = '[' . $host . ']';
         }
 
         return $scheme . '://' . $host . ($port > 0 ? ':' . $port : '');
     }
 
+    private static function dailyCleanupScheduled(): bool
+    {
+        $next = wp_next_scheduled(self::CLEANUP_CRON_HOOK);
+        if (!$next || $next > time() + 86400 || wp_get_schedule(self::CLEANUP_CRON_HOOK) !== 'daily') {
+            return false;
+        }
+        $event = function_exists('wp_get_scheduled_event') ? wp_get_scheduled_event(self::CLEANUP_CRON_HOOK) : null;
+        return !$event || (int) ($event->interval ?? 0) === 86400;
+    }
+
     private static function ensureCleanupScheduled(): void
     {
-        if (!function_exists('wp_next_scheduled') || !function_exists('wp_schedule_event') || wp_next_scheduled(self::CLEANUP_CRON_HOOK)) {
+        if (!function_exists('wp_next_scheduled') || !function_exists('wp_schedule_event') || !function_exists('wp_get_schedule') || self::dailyCleanupScheduled()) {
             return;
         }
 
-        wp_schedule_event(time() + self::CLEANUP_INTERVAL_SECONDS, 'daily', self::CLEANUP_CRON_HOOK);
+        // Repair the existing key in place unless its first run is too far away.
+        $previous = wp_next_scheduled(self::CLEANUP_CRON_HOOK);
+        $next = $previous && $previous <= time() + 86400 ? $previous : time() + self::CLEANUP_INTERVAL_SECONDS;
+        if (wp_schedule_event($next, 'daily', self::CLEANUP_CRON_HOOK) && $previous && $next !== $previous
+            && wp_next_scheduled(self::CLEANUP_CRON_HOOK) === $next && self::dailyCleanupScheduled()
+            && function_exists('wp_unschedule_event')) {
+            wp_unschedule_event($previous, self::CLEANUP_CRON_HOOK);
+        }
     }
 
     private static function clearCleanupSchedule(): void

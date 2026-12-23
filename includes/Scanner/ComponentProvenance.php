@@ -37,18 +37,19 @@ final class ComponentProvenance
     {
         $entries = [];
         foreach ($this->pluginVerifier->provenanceEntries() as $entry) {
-            if (self::isXerotact((string) $entry['slug'], (string) $entry['name'])) {
+            if (($entry['version'] ?? '') !== '' && self::isXerotact((string) $entry['slug'], (string) $entry['name'])) {
                 $entry['status'] = 'xerotact';
             }
             $entries[] = $entry;
         }
 
-        foreach ($this->installedThemes() as $theme) {
+        foreach ($this->installedThemes(true) as $theme) {
             $slug = (string) $theme['slug'];
             $version = (string) $theme['version'];
-            $status = self::isXerotact($slug, (string) $theme['name'])
-                ? 'xerotact'
-                : $this->themeStatus($slug, $version);
+            $status = 'unverified';
+            if ($version !== '') {
+                $status = self::isXerotact($slug, (string) $theme['name']) ? 'xerotact' : $this->themeStatus($slug, $version);
+            }
             $entries[] = [
                 'type' => 'theme',
                 'slug' => $slug,
@@ -168,14 +169,23 @@ final class ComponentProvenance
             return false;
         }
 
-        return (isset($updates->response[$slug]) && is_array($updates->response[$slug]))
-            || (isset($updates->no_update[$slug]) && is_array($updates->no_update[$slug]));
+        // Commercial themes add their own update entries. Only the package address shows the origin.
+        foreach (['response', 'no_update'] as $list) {
+            $entry = $updates->{$list}[$slug] ?? null;
+            $package = is_array($entry) ? ($entry['package'] ?? '') : '';
+            if (is_string($package) && strtolower((string) wp_parse_url($package, PHP_URL_SCHEME)) === 'https'
+                && strtolower((string) wp_parse_url($package, PHP_URL_HOST)) === 'downloads.wordpress.org') {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
      * @return array<int,array{slug:string,name:string,version:string}>
      */
-    private function installedThemes(): array
+    private function installedThemes(bool $includeVersionless = false): array
     {
         if (!function_exists('wp_get_themes')) {
             return [];
@@ -187,7 +197,7 @@ final class ComponentProvenance
                 continue;
             }
             $version = trim((string) $theme->get('Version'));
-            if ($version === '') {
+            if (!$includeVersionless && $version === '') {
                 continue;
             }
             $themes[] = [

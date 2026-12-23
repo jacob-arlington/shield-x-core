@@ -7,6 +7,7 @@ namespace ShieldX\Core;
 defined('ABSPATH') || exit;
 
 use ShieldX\Maintenance\LogRotationSettings;
+use ShieldX\Maintenance\LogRotator;
 use ShieldX\Maintenance\HardeningOptionChange;
 use ShieldX\Maintenance\LockdownChangeBackup;
 use ShieldX\Maintenance\RestorePointSettings;
@@ -14,6 +15,7 @@ use ShieldX\Maintenance\ScopedOptionChange;
 use ShieldX\Maintenance\SetupDatabaseSnapshot;
 use ShieldX\Maintenance\SetupProfileBackup;
 use ShieldX\Maintenance\SetupOptionBackupFailure;
+use ShieldX\Scanner\ScheduledScanRunner;
 use ShieldX\Scanner\ScheduledScanSettings;
 use ShieldX\Security\Hardening;
 use ShieldX\Security\HardeningSettings;
@@ -193,7 +195,7 @@ final class SetupModeManager
         $settings = isset($profile['settings']) && is_array($profile['settings']) ? $profile['settings'] : [];
         $challenge = HumanChallengeSettings::fromWordPress();
         $challengeConfigured = $challenge->isConfigured();
-        $applyLockdown = !empty($settings['lockdown_available']) && !empty($options['apply_lockdown']);
+        $applyLockdown = !empty($settings['lockdown_available']) && filter_var($options['apply_lockdown'] ?? false, FILTER_VALIDATE_BOOLEAN);
         $changes = [];
         $warnings = [];
 
@@ -216,16 +218,37 @@ final class SetupModeManager
                 !empty($settings['anomaly_threshold_enabled']) ? __('On', 'xerotact-shield-x-security') : __('Off', 'xerotact-shield-x-security')
             );
         }
+        $plannedRate = self::rateUpdates($settings);
         $changes[__('Rate Limiting', 'xerotact-shield-x-security')] = [
+            $this->changeLine(
+                __('Request rate limiting', 'xerotact-shield-x-security'),
+                $rate['request_rate_enabled'] ? __('On', 'xerotact-shield-x-security') : __('Off', 'xerotact-shield-x-security'),
+                $plannedRate['request_rate_enabled'] ? __('On', 'xerotact-shield-x-security') : __('Off', 'xerotact-shield-x-security')
+            ),
             $this->changeLine(
                 __('Global request rate', 'xerotact-shield-x-security'),
                 sprintf('%d / %ds (%s)', (int) ($rate['request_limit'] ?? 120), (int) ($rate['request_window_seconds'] ?? 60), (string) ($rate['request_rate_mode'] ?? 'log_only')),
                 sprintf('%d / 60s (%s)', (int) ($settings['request_limit'] ?? 120), (string) ($settings['request_rate_mode'] ?? $rate['request_rate_mode']))
             ),
             $this->changeLine(
+                __('Burst limit', 'xerotact-shield-x-security'),
+                sprintf('%d / %ds', $rate['burst_limit'], $rate['burst_window_seconds']),
+                sprintf('%d / %ds', $plannedRate['burst_limit'], $plannedRate['burst_window_seconds'])
+            ),
+            $this->changeLine(
+                __('Login throttling', 'xerotact-shield-x-security'),
+                $rate['login_protection_enabled'] ? __('On', 'xerotact-shield-x-security') : __('Off', 'xerotact-shield-x-security'),
+                $plannedRate['login_protection_enabled'] ? __('On', 'xerotact-shield-x-security') : __('Off', 'xerotact-shield-x-security')
+            ),
+            $this->changeLine(
+                __('Login failure window', 'xerotact-shield-x-security'),
+                sprintf('%d failures / %s', $rate['login_failure_limit'], self::durationLabel($rate['login_window_seconds'])),
+                sprintf('%d failures / %s', $plannedRate['login_failure_limit'], self::durationLabel($plannedRate['login_window_seconds']))
+            ),
+            $this->changeLine(
                 __('Login lockout', 'xerotact-shield-x-security'),
-                sprintf('%d failures / %d minutes', (int) ($rate['login_failure_limit'] ?? 5), max(1, (int) (($rate['login_lockout_seconds'] ?? 900) / 60))),
-                sprintf('%d failures / %d minutes', (int) ($settings['login_failure_limit'] ?? 5), max(1, (int) (($settings['login_lockout_seconds'] ?? 900) / 60)))
+                self::durationLabel($rate['login_lockout_seconds']),
+                self::durationLabel($plannedRate['login_lockout_seconds'])
             ),
         ];
 
@@ -239,44 +262,103 @@ final class SetupModeManager
         ];
 
         $challengeEnabled = !empty($settings['challenge_login']);
-        $changes[__('Human Challenge', 'xerotact-shield-x-security')] = [
-            $challengeEnabled
-                ? ($challengeConfigured
-                    ? __('Challenge is enabled for the selected login and firewall surfaces.', 'xerotact-shield-x-security')
-                    : __('Local Challenge credentials will be created only because none are configured.', 'xerotact-shield-x-security'))
-                : __('Login, reset, and WAF Challenge placements are disabled without changing configured credentials.', 'xerotact-shield-x-security'),
-        ];
+        $challengeLabel = __('Human Challenge', 'xerotact-shield-x-security');
+        $changes[$challengeLabel] = [];
+        if ($challengeEnabled && !$challengeConfigured && HumanChallengeSettings::secretStorageReady()) {
+            $changes[$challengeLabel][] = __('Local Challenge credentials will be created only because none are configured.', 'xerotact-shield-x-security');
+        }
+        $placements = self::challengeUpdates($settings, $challengeConfigured || ($challengeEnabled && HumanChallengeSettings::secretStorageReady()));
+        $currentChallenge = $challenge->all();
+        foreach ([
+            'login_enabled' => __('Login', 'xerotact-shield-x-security'),
+            'login_fullscreen_enabled' => __('Full-screen login', 'xerotact-shield-x-security'),
+            'password_reset_enabled' => __('Password reset', 'xerotact-shield-x-security'),
+            'waf_enabled' => __('Firewall challenge', 'xerotact-shield-x-security'),
+        ] as $field => $label) {
+            $changes[$challengeLabel][] = $this->changeLine(
+                $label,
+                !empty($currentChallenge[$field]) ? __('On', 'xerotact-shield-x-security') : __('Off', 'xerotact-shield-x-security'),
+                $placements[$field] ? __('On', 'xerotact-shield-x-security') : __('Off', 'xerotact-shield-x-security')
+            );
+        }
         if ($challengeEnabled && !$challengeConfigured && !HumanChallengeSettings::secretStorageReady()) {
             $warnings[] = __('Challenge credentials cannot be created until WordPress salts and OpenSSL are available. WAF rules will block instead of challenging.', 'xerotact-shield-x-security');
         }
 
+        $currentHardening = HardeningSettings::fromWordPress();
+        $plannedHardening = new HardeningSettings($this->hardeningUpdates($currentHardening, $settings));
+        $enableSsl = !$currentHardening->forceSslEnabled() && $plannedHardening->forceSslEnabled();
         $changes[__('Hardening', 'xerotact-shield-x-security')] = [
-            __('Security headers, file-editor protection, generic login errors, pingback protection, author-scan blocking, bot protection, direct-core protection, sensitive-file protection, directory-browsing protection, and data PHP execution protection are enabled.', 'xerotact-shield-x-security'),
+            sprintf(
+                /* translators: 1: enabled header count, 2: total header count. */
+                __('Security headers remain unchanged (%1$d of %2$d enabled).', 'xerotact-shield-x-security'),
+                count(array_filter($plannedHardening->responseHeaders())),
+                count($plannedHardening->responseHeaders())
+            ),
+            __('File-editor protection, generic login errors, pingback protection, author-scan blocking, bot protection, direct-core protection, sensitive-file protection, directory-browsing protection, and data PHP execution protection are enabled.', 'xerotact-shield-x-security'),
             (string) ($settings['xmlrpc_policy'] ?? 'preserve') === 'block'
-                ? __('XML-RPC is blocked.', 'xerotact-shield-x-security')
+                ? ($plannedHardening->xmlRpcMode() === 'trusted'
+                    ? __('XML-RPC is blocked except for verified Jetpack requests.', 'xerotact-shield-x-security')
+                    : __('XML-RPC is blocked.', 'xerotact-shield-x-security'))
                 : __('XML-RPC remains unchanged.', 'xerotact-shield-x-security'),
+            $this->changeLine(
+                __('Admin script concatenation', 'xerotact-shield-x-security'),
+                $currentHardening->disableAdminScriptsConcatenation() ? __('Off', 'xerotact-shield-x-security') : __('On', 'xerotact-shield-x-security'),
+                $plannedHardening->disableAdminScriptsConcatenation() ? __('Off', 'xerotact-shield-x-security') : __('On', 'xerotact-shield-x-security')
+            ),
             __('Admin gate is unchanged.', 'xerotact-shield-x-security'),
         ];
 
-        $scans = ScheduledScanSettings::fromWordPress()->sections();
-        $recurrence = (string) ($settings['scan_recurrence'] ?? 'daily');
-        $changes[__('Scans and Logs', 'xerotact-shield-x-security')] = [
-            $this->changeLine(
-                __('Scheduled file scans', 'xerotact-shield-x-security'),
-                (string) (($scans['file']['recurrence'] ?? 'daily')),
-                $recurrence
-            ),
-            $this->changeLine(
-                __('Scheduled database scans', 'xerotact-shield-x-security'),
-                (string) (($scans['database']['recurrence'] ?? 'daily')),
-                $recurrence
-            ),
-            $this->changeLine(
-                __('Log retention', 'xerotact-shield-x-security'),
-                sprintf('%d %s', (int) (LogRotationSettings::fromWordPress()->all()['retention_days'] ?? 90), __('days', 'xerotact-shield-x-security')),
-                sprintf('%d %s', (int) ($settings['log_retention_days'] ?? 90), __('days', 'xerotact-shield-x-security'))
-            ),
+        if ($currentHardening->hideWordPressSignature() !== $plannedHardening->hideWordPressSignature()) {
+            $changes[__('Hardening', 'xerotact-shield-x-security')][] = $this->changeLine(
+                __('WordPress signature', 'xerotact-shield-x-security'),
+                __('Visible', 'xerotact-shield-x-security'),
+                __('Hidden', 'xerotact-shield-x-security')
+            );
+        }
+
+        if ($enableSsl) {
+            $changes[__('Hardening', 'xerotact-shield-x-security')][] = __('Force SSL is enabled.', 'xerotact-shield-x-security');
+        }
+
+        $scans = ScheduledScanSettings::fromWordPress(false)->sections();
+        $plannedScans = $this->scanScheduleSections($scans, $settings, $warnings);
+        $scanChanges = [];
+        $labels = [
+            'file' => __('Scheduled file scans', 'xerotact-shield-x-security'),
+            'database' => __('Scheduled database scans', 'xerotact-shield-x-security'),
+            'vulnerability' => __('Scheduled vulnerability scans', 'xerotact-shield-x-security'),
         ];
+        foreach ($labels as $type => $label) {
+            $scanChanges[] = $this->changeLine($label, $this->scanDescription($scans[$type], $type), $this->scanDescription($plannedScans[$type], $type));
+        }
+        $rotation = LogRotationSettings::fromWordPress()->all();
+        $plannedRotation = $rotation;
+        if (!empty($rotation['invalid_targets'])) {
+            $warnings[] = __('Correct the log rotation settings before applying rotation changes.', 'xerotact-shield-x-security');
+        } else {
+            $plannedRotation = self::logRotationUpdates($rotation, $settings);
+        }
+        if (empty($rotation['enabled']) && $plannedRotation['enabled']) {
+            $catalog = LogRotator::targetCatalog();
+            $targets = [];
+            foreach ($plannedRotation['targets'] as $target) {
+                $targets[] = $catalog[$target]['label'];
+            }
+            $scanChanges[] = $targets
+                ? sprintf(
+                    /* translators: %s: selected log categories. */
+                    __('Log rotation will be enabled for %s.', 'xerotact-shield-x-security'),
+                    implode(', ', $targets)
+                )
+                : __('Log rotation will be enabled with no targets selected.', 'xerotact-shield-x-security');
+        }
+        $scanChanges[] = $this->changeLine(
+            __('Log retention', 'xerotact-shield-x-security'),
+            sprintf('%d %s', (int) ($rotation['retention_days'] ?? 90), __('days', 'xerotact-shield-x-security')),
+            sprintf('%d %s', (int) ($plannedRotation['retention_days'] ?? 90), __('days', 'xerotact-shield-x-security'))
+        );
+        $changes[__('Scans and Logs', 'xerotact-shield-x-security')] = $scanChanges;
 
         $changes[__('Privacy and Lockdown', 'xerotact-shield-x-security')] = [
             !empty($settings['visitor_profiler'])
@@ -294,7 +376,7 @@ final class SetupModeManager
             'label' => (string) ($profile['label'] ?? $mode),
             'profile_version' => self::PROFILE_VERSION,
             'will_change' => $changes,
-            'will_preserve' => self::preservedAreas(),
+            'will_preserve' => self::preservedAreas($enableSsl),
             'warnings' => $warnings,
             'lockdown_requested' => $applyLockdown,
         ];
@@ -315,7 +397,7 @@ final class SetupModeManager
         $warnings = [];
         $appliedAreas = [];
         $createRestorePoint = !array_key_exists('create_restore_point', $options) || !empty($options['create_restore_point']);
-        $applyLockdown = !empty($settings['lockdown_available']) && !empty($options['apply_lockdown']);
+        $applyLockdown = !empty($settings['lockdown_available']) && filter_var($options['apply_lockdown'] ?? false, FILTER_VALIDATE_BOOLEAN);
         $setupNonce = isset($options['setup_nonce']) && is_string($options['setup_nonce']) ? $options['setup_nonce'] : '';
         $fileReceipt = isset($options['setup_file_receipt']) && is_callable($options['setup_file_receipt']) ? $options['setup_file_receipt'] : null;
         $visitorCutover = isset($options['setup_visitor_cutover']) && is_callable($options['setup_visitor_cutover']) ? $options['setup_visitor_cutover'] : null;
@@ -367,9 +449,9 @@ final class SetupModeManager
             $this->applyHardening($settings, $warnings, $setupNonce, $fileReceipt);
         }, $warnings, $appliedAreas, null, false, $fileReceipt !== null);
 
-        $this->applySafely(__('Scheduled Scans', 'xerotact-shield-x-security'), function () use ($settings, &$warnings): void {
-            $this->applySchedules($settings, $warnings);
-        }, $warnings, $appliedAreas);
+        $this->applySafely(__('Scheduled Scans', 'xerotact-shield-x-security'), function () use ($settings, &$warnings): bool {
+            return $this->applySchedules($settings, $warnings);
+        }, $warnings, $appliedAreas, false, true);
 
         $this->applySafely(__('Log Rotation', 'xerotact-shield-x-security'), function () use ($settings): void {
             $this->applyLogRotation($settings);
@@ -393,7 +475,10 @@ final class SetupModeManager
 
         if (function_exists('update_option')) {
             try {
-                update_option(self::OPTION_NAME, $state, false);
+                $updated = update_option(self::OPTION_NAME, $state, false);
+                if (!RequestCache::confirmOptionWrite(self::OPTION_NAME, $state, $updated)) {
+                    throw new \RuntimeException(esc_html__('The saved profile could not be verified.', 'xerotact-shield-x-security'));
+                }
             } catch (SetupOptionBackupFailure $error) {
                 throw $error;
             } catch (\Throwable $error) {
@@ -484,13 +569,18 @@ final class SetupModeManager
             }
         }
 
-        $scan = ScheduledScanSettings::fromWordPress()->sections();
+        $scan = ScheduledScanSettings::fromWordPress(false)->sections();
+        $blockedScans = [];
         $scanNormalize = static function (array $raw): array { return ['sections' => (new ScheduledScanSettings($raw))->sections()]; };
         $add(ScopedOptionChange::plan(ScheduledScanSettings::OPTION_NAME, ['sections' => $scan],
-            $scanNormalize(['sections' => $this->scanScheduleSections($scan, $updates)]), $scanNormalize));
+            $scanNormalize(['sections' => $this->scanScheduleSections($scan, $updates, $warnings, $blockedScans)]), $scanNormalize));
         $rotation = LogRotationSettings::fromWordPress()->all();
-        $add(ScopedOptionChange::plan(LogRotationSettings::OPTION_NAME, $rotation,
-            self::logRotationUpdates($rotation, $updates), [LogRotationSettings::class, 'normalize']));
+        if (!empty($rotation['invalid_targets'])) {
+            $warnings[] = __('Correct the log rotation settings before applying rotation changes.', 'xerotact-shield-x-security');
+        } else {
+            $add(ScopedOptionChange::plan(LogRotationSettings::OPTION_NAME, $rotation,
+                self::logRotationUpdates($rotation, $updates), [LogRotationSettings::class, 'normalize']));
+        }
 
         $profilerName = UserProfiler::OPTION_NAME;
         $profiler = ScopedOptionChange::currentValues($profilerName);
@@ -514,6 +604,12 @@ final class SetupModeManager
             __('Hardening', 'xerotact-shield-x-security'), __('Scheduled Scans', 'xerotact-shield-x-security'),
             __('Log Rotation', 'xerotact-shield-x-security'), __('Visitor Profiler', 'xerotact-shield-x-security'),
         ];
+        if (!empty($rotation['invalid_targets'])) {
+            $managed = array_values(array_diff($managed, [__('Log Rotation', 'xerotact-shield-x-security')]));
+        }
+        if (count($blockedScans) === count(ScheduledScanSettings::types())) {
+            $managed = array_values(array_diff($managed, [__('Scheduled Scans', 'xerotact-shield-x-security')]));
+        }
         if ($lockdown !== null) {
             $managed[] = __('Filesystem Lockdown', 'xerotact-shield-x-security');
         }
@@ -555,7 +651,7 @@ final class SetupModeManager
     /**
      * @return array<string,array<int,string>>
      */
-    private static function preservedAreas(): array
+    private static function preservedAreas(bool $enableSsl = false): array
     {
         return [
             __('Firewall and Rate Limiting', 'xerotact-shield-x-security') => [
@@ -565,7 +661,9 @@ final class SetupModeManager
                 __('2FA role requirements, session policies, magic login, configured recovery details, and existing recovery tokens.', 'xerotact-shield-x-security'),
             ],
             __('Hardening', 'xerotact-shield-x-security') => [
-                __('Admin-gate state and key, Force SSL, HSTS, strict cookies, and deployment-specific web-server configuration.', 'xerotact-shield-x-security'),
+                $enableSsl
+                    ? __('Admin-gate state and key, HSTS, strict cookies, and deployment-specific web-server configuration.', 'xerotact-shield-x-security')
+                    : __('Admin-gate state and key, Force SSL, HSTS, strict cookies, and deployment-specific web-server configuration.', 'xerotact-shield-x-security'),
             ],
             __('Scans, Backups, and Storage', 'xerotact-shield-x-security') => [
                 __('Selected scan scopes and limits, database scan depth, recipients, runner tokens, Backup file types, backup storage, restore-point retention, and backup schedules.', 'xerotact-shield-x-security'),
@@ -595,7 +693,9 @@ final class SetupModeManager
     private function applyLoginSecurity(array &$warnings): void
     {
         $settings = LoginSecuritySettings::fromWordPress();
-        $settings->save(['enabled' => true]);
+        if (!$settings->save(['enabled' => true])) {
+            throw new \RuntimeException(esc_html__('Login security settings could not be saved.', 'xerotact-shield-x-security'));
+        }
 
         try {
             $settings->ensureEmergencyRecoveryToken();
@@ -629,6 +729,9 @@ final class SetupModeManager
                 }
                 $settings = HumanChallengeSettings::fromWordPress();
                 $configured = $settings->isConfigured();
+                if (!$configured) {
+                    $warnings[] = __('Human Challenge is still unconfigured. Login challenges were not enabled.', 'xerotact-shield-x-security');
+                }
             } catch (SetupOptionBackupFailure $error) {
                 throw $error;
             } catch (\Throwable $throwable) {
@@ -640,7 +743,9 @@ final class SetupModeManager
             }
         }
 
-        $settings->save(self::challengeUpdates($profile, $configured));
+        if (!$settings->save(self::challengeUpdates($profile, $configured))) {
+            throw new \RuntimeException(esc_html__('Human Challenge settings could not be saved.', 'xerotact-shield-x-security'));
+        }
 
         return !$enable || $configured;
     }
@@ -717,7 +822,25 @@ final class SetupModeManager
         $current = RateLimitSettings::fromWordPress()->all();
         $updates = self::rateUpdates($profile);
         $updates['endpoint_profiles'] = (array) ($current['endpoint_profiles'] ?? []);
-        RateLimitSettings::fromWordPress()->save($updates);
+        $settings = RateLimitSettings::fromWordPress();
+        $settings->save($updates);
+        RequestCache::forgetOption(RateLimitSettings::OPTION_NAME);
+        if (RateLimitSettings::fromWordPress()->all() !== $settings->all()) {
+            throw new \RuntimeException(esc_html__('Rate limiting settings could not be saved.', 'xerotact-shield-x-security'));
+        }
+    }
+
+    private static function durationLabel(int $seconds): string
+    {
+        if ($seconds % 60 !== 0) {
+            /* translators: %d is a duration in seconds. */
+            return sprintf(__('%d seconds', 'xerotact-shield-x-security'), $seconds);
+        }
+        if ($seconds === 60) {
+            return __('1 minute', 'xerotact-shield-x-security');
+        }
+        /* translators: %d is a duration in minutes. */
+        return sprintf(__('%d minutes', 'xerotact-shield-x-security'), intdiv($seconds, 60));
     }
 
     /** @return array<string,bool|int|string> */
@@ -752,7 +875,7 @@ final class SetupModeManager
     {
         $settings = HardeningSettings::fromWordPress();
         $desired = $this->hardeningUpdates($settings, $profile);
-        $settings->save(
+        $saved = $settings->save(
             $desired['hide_wordpress_signature'],
             $desired['admin_gate_enabled'],
             $desired['admin_gate_key'],
@@ -761,6 +884,10 @@ final class SetupModeManager
             $desired['response_headers'],
             $desired
         );
+        RequestCache::forgetOption(HardeningSettings::OPTION_NAME);
+        if (!$saved || HardeningSettings::fromWordPress()->all() !== $settings->all()) {
+            throw new \RuntimeException(esc_html__('Hardening settings could not be saved.', 'xerotact-shield-x-security'));
+        }
 
         try {
             $fileEdit = Hardening::syncFileEditConfig(true, '', 'shieldx_apply_setup_mode', $setupNonce, $fileReceipt);
@@ -822,9 +949,11 @@ final class SetupModeManager
             'response_headers' => $current['response_headers'] ?? HardeningSettings::defaultResponseHeaders(),
             'generic_login_errors' => true,
             'block_xmlrpc' => (string) ($profile['xmlrpc_policy'] ?? 'preserve') === 'block' || !empty($current['block_xmlrpc']),
+            'allow_jetpack_xmlrpc' => $settings->xmlRpcMode() === 'trusted',
             'disable_pingbacks' => true,
             'disable_admin_scripts_concatenation' => !empty($profile['disable_admin_scripts_concatenation']) || !empty($current['disable_admin_scripts_concatenation']),
             'block_author_scans' => true,
+            'block_user_enumeration' => $settings->blockUserEnumeration(),
             'bot_protection_enabled' => true,
             'direct_core_access_protection' => true,
             'sensitive_file_protection' => true,
@@ -850,13 +979,60 @@ final class SetupModeManager
      * @param array<string,mixed> $profile
      * @param array<int,string> $warnings
      */
-    private function applySchedules(array $profile, array &$warnings): void
+    private function applySchedules(array $profile, array &$warnings): bool
     {
         $settings = ScheduledScanSettings::fromWordPress();
-        $settings->save(['sections' => $this->scanScheduleSections($settings->sections(), $profile)]);
+        $blocked = [];
+        $sections = $this->scanScheduleSections($settings->sections(), $profile, $warnings, $blocked);
+        $sections = array_diff_key($sections, $blocked);
+        if (!$sections) {
+            return false;
+        }
+        if (!$settings->save(['sections' => $sections])) {
+            throw new \RuntimeException(esc_html__('The scan schedule could not be saved.', 'xerotact-shield-x-security'));
+        }
 
         try {
             SchedulerBridge::refresh();
+            if (SchedulerBridge::active() && function_exists('wp_get_scheduled_event')) {
+                $intervals = ['hourly' => 3600, 'twicedaily' => 43200, 'daily' => 86400, 'weekly' => 604800];
+                foreach (ScheduledScanSettings::types() as $type) {
+                    if (!isset($sections[$type])) {
+                        continue;
+                    }
+                    $expected = $settings->recurrence($type);
+                    $seconds = $intervals[$expected] ?? 0;
+                    $events = ScheduledScanRunner::recurringEvents($type);
+                    $event = reset($events);
+                    if (count($events) > 1) {
+                        $warnings[] = sprintf(
+                            /* translators: %s is a scan type. */
+                            __('Multiple recurring %s scans were found. Check Scheduler.', 'xerotact-shield-x-security'),
+                            $type
+                        );
+                    } elseif (!$event || empty($event->schedule)) {
+                        $warnings[] = sprintf(
+                            /* translators: %s is a scan type. */
+                            __('No recurring %s scan was found. Check Scheduler.', 'xerotact-shield-x-security'),
+                            $type
+                        );
+                    } elseif ($event->schedule !== $expected || ($event->interval ?? null) !== $seconds) {
+                        $warnings[] = sprintf(
+                            /* translators: 1: scan type, 2: effective interval in minutes. */
+                            __('Scheduler runs the %1$s scan every %2$d minutes. This differs from the selected profile.', 'xerotact-shield-x-security'),
+                            $type,
+                            is_numeric($event->interval ?? null) ? (int) ($event->interval / 60) : 0
+                        );
+                    } elseif (!is_numeric($event->timestamp ?? null) || $event->timestamp > time() + $seconds + 60
+                        || $event->timestamp < time() - 60) {
+                        $warnings[] = sprintf(
+                            /* translators: %s is a scan type. */
+                            __('The next %s scan is outside the selected profile schedule. Check Scheduler.', 'xerotact-shield-x-security'),
+                            $type
+                        );
+                    }
+                }
+            }
         } catch (\Throwable $throwable) {
             $warnings[] = sprintf(
                 /* translators: %s is an error message from scheduled scan setup. */
@@ -864,14 +1040,40 @@ final class SetupModeManager
                 $throwable->getMessage()
             );
         }
+        return true;
     }
 
-    private function scanScheduleSections(array $sections, array $profile): array
+    private static function invalidFileScopeWarning(): string
+    {
+        return __('Scheduled file scans remain paused. Correct the saved file scopes before enabling scans.', 'xerotact-shield-x-security');
+    }
+
+    private function scanScheduleSections(array $sections, array $profile, array &$warnings = [], array &$blocked = []): array
     {
         $recurrence = (string) ($profile['scan_recurrence'] ?? 'daily');
 
         foreach (['file', 'database', 'vulnerability'] as $type) {
             $section = isset($sections[$type]) && is_array($sections[$type]) ? $sections[$type] : [];
+            if (!empty($section['unreadable_section'])) {
+                /* translators: %s is the scan type. */
+                $warnings[] = sprintf(__('The saved %s scan schedule is unreadable. Repair it before applying this schedule.', 'xerotact-shield-x-security'), $type);
+                $blocked[$type] = true;
+                continue;
+            }
+            if ($type === 'file' && !is_array($section['scopes'] ?? null)) {
+                $warnings[] = self::invalidFileScopeWarning();
+                $blocked[$type] = true;
+                continue;
+            }
+            if (!NotificationSettings::validRecipientList($section['recipients'] ?? null, true)) {
+                $warnings[] = sprintf(
+                    /* translators: %s: scan type. */
+                    __('The %s scan schedule will remain unchanged. Correct its report recipients before applying this schedule.', 'xerotact-shield-x-security'),
+                    $type
+                );
+                $blocked[$type] = true;
+                continue;
+            }
             $changes = [
                 'enabled' => true,
                 'recurrence' => $recurrence,
@@ -890,11 +1092,16 @@ final class SetupModeManager
     private function applyLogRotation(array $profile): void
     {
         $settings = LogRotationSettings::fromWordPress();
-        $settings->save(self::logRotationUpdates($settings->all(), $profile));
+        if (!$settings->save(self::logRotationUpdates($settings->all(), $profile))) {
+            throw new \RuntimeException(esc_html__('The log rotation settings could not be saved.', 'xerotact-shield-x-security'));
+        }
     }
 
     private static function logRotationUpdates(array $current, array $profile): array
     {
+        if (!empty($current['invalid_targets'])) {
+            throw new \RuntimeException(esc_html__('Correct the invalid log rotation settings before enabling cleanup.', 'xerotact-shield-x-security'));
+        }
         return [
             'enabled' => true,
             'retention_days' => (int) ($profile['log_retention_days'] ?? 90),
@@ -1007,6 +1214,22 @@ final class SetupModeManager
 
             return $fallback;
         }
+    }
+
+    private function scanDescription(array $section, string $type): string
+    {
+        $frequencies = [
+            'hourly' => __('hourly', 'xerotact-shield-x-security'),
+            'twicedaily' => __('twice daily', 'xerotact-shield-x-security'),
+            'daily' => __('daily', 'xerotact-shield-x-security'),
+            'weekly' => __('weekly', 'xerotact-shield-x-security'),
+        ];
+        $status = !empty($section['enabled']) ? __('enabled', 'xerotact-shield-x-security') : __('disabled', 'xerotact-shield-x-security');
+        $description = $status . ' (' . $frequencies[$section['recurrence']] . ')';
+        if ($type === 'file' && !empty($section['enabled']) && is_array($section['scopes'])) {
+            $description .= ' - ' . ($section['scopes'] ? implode(', ', $section['scopes']) : __('all file locations', 'xerotact-shield-x-security'));
+        }
+        return $description;
     }
 
     private function changeLine(string $label, string $from, string $to): string
