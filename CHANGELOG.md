@@ -4,6 +4,14 @@ The WordPress.org-formatted `readme.txt` remains the release-notes source used
 by WordPress. This file provides the same concise history for source-package
 reviewers.
 
+## 2.7.13
+
+- Removing Early WAF no longer takes the site down when the server still loads its file.
+- Recheck and scans keep reporting malware hidden in images and text files. Findings close when the file is gone, and large sites scan faster and within low memory limits.
+- Correct two-factor sign-ins no longer count as failed logins. Author pages, new-user emails, protected pages and reset links work with login protection on.
+- Fix false firewall blocks, unclear restore progress, scheduled jobs after a restore, the Google Drive backup list, command-line updates and licences on their last day.
+- Settings imports keep the current login address, and exports no longer include recovery or cron tokens.
+
 ## 2.7.12
 
 - Restore full databases on busy sites and without primary keys, behind a short maintenance page. Improve multisite, large table and interrupted job safety.

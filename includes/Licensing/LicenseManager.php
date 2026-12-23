@@ -514,8 +514,7 @@ final class LicenseManager
         $summary = $this->settings->summary();
         $status = LicenseSettings::sanitizeStatus((string) ($summary['status'] ?? LicenseSettings::STATUS_INACTIVE));
         $message = $this->redactMessage($message, '');
-        $expiresAt = self::savedExpiryTime($summary);
-        if ($status === LicenseSettings::STATUS_ACTIVE && $expiresAt > 0 && $expiresAt < time()) {
+        if ($status === LicenseSettings::STATUS_ACTIVE && self::hasExpired((string) ($summary['expires'] ?? ''))) {
             $status = LicenseSettings::STATUS_EXPIRED;
             // The server did not answer, so the time of the last check stays as it is.
             if (!$this->settings->save(['status' => $status, 'last_message' => $message], true)) {
@@ -531,18 +530,30 @@ final class LicenseManager
     }
 
     /**
-     * A date without a time is valid until the end of that day. 0 means no end date.
-     *
-     * @param array<string,mixed> $summary
+     * The only reading of an expiry date, whether saved or just received.
+     * A date without a time is valid until the end of that day. 0 means no usable end date.
      */
-    private static function savedExpiryTime(array $summary): int
+    private static function expiryTime(string $expires): int
     {
-        $expires = trim((string) ($summary['expires'] ?? ''));
-        if ($expires === '' || strtolower($expires) === 'never') {
+        $expires = trim($expires);
+        $time = $expires === '' || strtolower($expires) === 'never' ? false : strtotime($expires);
+        if ($time === false) {
             return 0;
         }
 
-        return (int) strtotime(strlen($expires) === 10 ? $expires . ' 23:59:59' : $expires);
+        if (date_parse($expires)['hour'] !== false) {
+            return $time;
+        }
+        $endOfDay = strtotime($expires . ' 23:59:59');
+
+        return $endOfDay === false ? $time : $endOfDay;
+    }
+
+    private static function hasExpired(string $expires): bool
+    {
+        $time = self::expiryTime($expires);
+
+        return $time !== 0 && $time < time();
     }
 
     /**
@@ -557,7 +568,7 @@ final class LicenseManager
 
         return ($summary['status'] ?? '') === LicenseSettings::STATUS_EXPIRED
             && $lastChecked !== false
-            && $lastChecked <= self::savedExpiryTime($summary);
+            && $lastChecked <= self::expiryTime((string) ($summary['expires'] ?? ''));
     }
 
     private function sessionValidationCacheKey(): string
@@ -1076,9 +1087,7 @@ final class LicenseManager
             return true;
         }
 
-        $expiresAt = strtotime($expires);
-
-        return $expiresAt !== false && $expiresAt >= time();
+        return self::expiryTime($expires) >= time();
     }
 
     private function activationInstanceMatches(string $requestedInstance, string $responseInstance): bool
@@ -1142,18 +1151,7 @@ final class LicenseManager
      */
     private function payloadExpired(array $payload): bool
     {
-        if (!isset($payload['expires']) || !is_scalar($payload['expires'])) {
-            return false;
-        }
-
-        $expires = trim((string) $payload['expires']);
-        if ($expires === '' || strtolower($expires) === 'never') {
-            return false;
-        }
-
-        $timestamp = strtotime($expires);
-
-        return $timestamp !== false && $timestamp < time();
+        return isset($payload['expires']) && is_scalar($payload['expires']) && self::hasExpired((string) $payload['expires']);
     }
 
     /**
