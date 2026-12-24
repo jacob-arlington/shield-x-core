@@ -4,6 +4,13 @@ The WordPress.org-formatted `readme.txt` remains the release-notes source used
 by WordPress. This file provides the same concise history for source-package
 reviewers.
 
+## 2.7.15
+
+- Fix the refresh of the Recovery files after an update on sites that use system cron. It failed and tried again every hour.
+- The log now says when cron or WP-CLI runs as a different system user than the website, which Recovery refuses.
+- Scheduled tasks keep the HTTPS address of the full restore page and leave cache clearing after a restore to the website.
+- Fix early firewall alerts from scheduled tasks when a site only had no visitors for some hours.
+
 ## 2.7.14
 
 - Restore points finish only when every file is saved. An unreadable file is named, and old restore points are removed by your retention settings.
