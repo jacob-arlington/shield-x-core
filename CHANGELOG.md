@@ -4,6 +4,15 @@ The WordPress.org-formatted `readme.txt` remains the release-notes source used
 by WordPress. This file provides the same concise history for source-package
 reviewers.
 
+## 2.7.14
+
+- Restore points finish only when every file is saved. An unreadable file is named, and old restore points are removed by your retention settings.
+- The full restore page stays signed in while you use it, and an unfinished restore can be continued from the admin area.
+- The firewall blocks fewer ordinary messages, quote forms and checkouts, and recognises more hidden database attacks.
+- Scans no longer report SHIELD-X's own unchanged files as malware, or ordinary cache changes. Findings have totals and pages.
+- Fix scans, storage and database tables when WordPress is in its own folder.
+- Fix fixed-version advice, "Clear all" for blocked addresses, mail outage reports and Cloudflare drift.
+
 ## 2.7.13
 
 - Removing Early WAF no longer takes the site down when the server still loads its file.
