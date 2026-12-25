@@ -4,6 +4,15 @@ The WordPress.org-formatted `readme.txt` remains the release-notes source used
 by WordPress. This file provides the same concise history for source-package
 reviewers.
 
+## 2.7.16
+
+- Sites beside each other on one hosting account no longer share a Recovery folder. The second site moves to its own folder on the next admin page, and existing backups stay in place.
+- An action on one site can no longer change or remove the Recovery files of another site.
+- A full restore that brings back an older SHIELD-X version can still be finished or rolled back.
+- An unfinished restore of a deleted site, or of a site with its own backups, no longer stops the backup cleanup of another site.
+- Deleting SHIELD-X also removes the Recovery program files and secrets from a folder that only this site uses.
+- Fix an error when SHIELD-X changes the early firewall line and WordPress uses FTP without saved login details.
+
 ## 2.7.15
 
 - Fix the refresh of the Recovery files after an update on sites that use system cron. It failed and tried again every hour.
