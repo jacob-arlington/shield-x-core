@@ -4,6 +4,18 @@ The WordPress.org-formatted `readme.txt` remains the release-notes source used
 by WordPress. This file provides the same concise history for source-package
 reviewers.
 
+## 2.8.0
+
+- New admin design with better contrast and phone layouts, and a save bar that shows unsaved changes.
+- Restore points now copy the whole WordPress folder, then only changes. The first backup after updating takes longer and needs more space. Pictures, videos and archives stay optional, and every backup says what it leaves out.
+- Backup limits always keep the newest usable full backup. Encrypted update copies are removed with their restore point.
+- Much faster Google Drive uploads for large sites. Interrupted transfers continue where they stopped, and backups only in Drive can be deleted.
+- Faster, lighter admin pages on large sites.
+- A staging copy beside the live site gets its own backup folder, and every site of a network gets the default protection.
+- Fix two-factor sign-in with special characters, recovery codes lost during a lockout, Magic Login on other devices, and ways to see usernames.
+- Fix full restores on MySQL 8, blocked picture uploads through the REST API, and emergency recovery without HTTPS.
+- Infected files hidden with "Ignore once" are reported again, and ignored vulnerabilities are no longer counted. The first scan after updating reads every file.
+
 ## 2.7.16
 
 - Sites beside each other on one hosting account no longer share a Recovery folder. The second site moves to its own folder on the next admin page, and existing backups stay in place.
