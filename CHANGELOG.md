@@ -4,6 +4,28 @@ The WordPress.org-formatted `readme.txt` remains the release-notes source used
 by WordPress. This file provides the same concise history for source-package
 reviewers.
 
+## 2.8.2
+
+- The Google Drive copy of an update backup finishes much sooner on sites where a server job runs the scheduled tasks every few minutes. An interrupted copy still continues where it stopped.
+- The page selector below the restore point history no longer touches the buttons beside it, on desktop and on phones.
+
+## 2.8.1
+
+- Security fix for WordPress networks: only network administrators can change the files and settings that all sites share.
+- A damaged or missing file of an extension no longer stops the site. Only that extension is switched off, and SHIELD-X says which file to repair.
+- Fix Setup profiles that could not be applied after a scheduled scan had run.
+- Fix database restores with mixed character sets, emoji or unusual column names, and backups made before a move from MySQL 5.7 to 8.
+- Updates no longer wait for Google Drive. SHIELD-X saves the backup on your site first, and sends the copy to Google Drive afterwards.
+- The first SHIELD-X page after an update opens faster on large sites. The check of the newest backup runs in the background where the server allows it.
+- Fix extensions that disappeared for up to an hour when several SHIELD-X pages were opened right after a login.
+- Scheduled database scans finish in far fewer runs. Large downloads run apart from file checks, scans no longer start together, and the log shows the time and memory of each scan.
+- Busy logs and unusual file names no longer stop a backup. Scheduled Google Drive uploads of large backups continue in steps.
+- A copy of settings only no longer counts as a site backup, and an incomplete backup is shown as "Partial".
+- A page that was open while someone else saved can no longer overwrite the newer settings. Reload SHIELD-X pages that were open during the update.
+- Pressing Enter in a field saves the form, the Overview chart counts each blocked request once, and log times use the time zone of the site.
+- Pulse reads larger pages, and its alerts for site words and browser mix can be closed.
+- Fields, tables and cards in the admin pages fit small and large screens, and long addresses are shown in full.
+
 ## 2.8.0
 
 - New admin design with better contrast and phone layouts, and a save bar that shows unsaved changes.

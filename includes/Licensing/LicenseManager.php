@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace ShieldX\Licensing;
 
+use ShieldX\Core\RequestCache;
+
 defined('ABSPATH') || exit;
 
 final class LicenseManager
@@ -32,6 +34,9 @@ final class LicenseManager
 
     /** @var bool */
     private $lastRemoteValidationFailed = false;
+
+    /** @var bool */
+    private $storageFailed = false;
 
     public function __construct(
         LicenseSettings $settings,
@@ -220,7 +225,19 @@ final class LicenseManager
         }
 
         try {
+            $this->storageFailed = false;
             $result = $this->normalizeValidationResult($this->validateStored(true), $summary);
+            if ($this->storageFailed) {
+                // Two pages can check at the same time. The other one saved its result first, and that is not a refused licence.
+                if (function_exists('wp_cache_delete')) {
+                    wp_cache_delete(LicenseSettings::OPTION_NAME, 'options');
+                }
+                RequestCache::forgetOption(LicenseSettings::OPTION_NAME);
+                $current = LicenseSettings::fromWordPress()->summary();
+                if ($current !== $summary) {
+                    return $this->skippedValidationResult($current);
+                }
+            }
             $this->storeSessionValidationResult($sessionKey, $result);
 
             return $result;
@@ -1188,6 +1205,8 @@ final class LicenseManager
      */
     private function storageFailure(): array
     {
+        $this->storageFailed = true;
+
         return ['ok' => false, 'status' => LicenseSettings::STATUS_ERROR,
             'message' => __('License settings changed or could not be saved. Reload and try again.', 'xerotact-shield-x-security')];
     }
