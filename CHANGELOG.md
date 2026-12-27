@@ -4,6 +4,14 @@ The WordPress.org-formatted `readme.txt` remains the release-notes source used
 by WordPress. This file provides the same concise history for source-package
 reviewers.
 
+## 2.8.4
+
+- New optional Hardening setting "Protect paths outside WordPress": the web server itself refuses hidden files, error logs, keys and leftover installers, and answers missing images and .well-known paths without starting WordPress. The setting is off until you turn it on. SHIELD-X puts the earlier rules back when an important address stops working.
+- The download folders of UpdraftPlus, All-in-One WP Migration and BackUpWordPress can be closed for visitors.
+- File scans on large sites need much less memory.
+- Google Drive uploads and scheduled scans share the time of one request, so servers with strict time limits stop them less often.
+- A Hardening restore can test the earlier rules in your browser when the server cannot reach its own website.
+
 ## 2.8.3
 
 - Log rotation also removes old scan result folders that versions before 2.7.0 left behind. On sites with many scans this can free several gigabytes. Unfinished and recent scans are kept.
