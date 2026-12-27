@@ -4,6 +4,10 @@ The WordPress.org-formatted `readme.txt` remains the release-notes source used
 by WordPress. This file provides the same concise history for source-package
 reviewers.
 
+## Unreleased
+
+- Log rotation also removes old scan result folders whose history record is already gone. Unfinished scans and recent folders are kept, and the Log Rotation page says when folders were kept and why.
+
 ## 2.8.2
 
 - The Google Drive copy of an update backup finishes much sooner on sites where a server job runs the scheduled tasks every few minutes. An interrupted copy still continues where it stopped.
