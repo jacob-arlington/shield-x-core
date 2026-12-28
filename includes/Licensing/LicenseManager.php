@@ -86,6 +86,10 @@ final class LicenseManager
             ];
 
             if ($status === LicenseSettings::STATUS_ERROR) {
+                if (empty($response['refused']) && $this->settings->isActive() && $licenseKey === $this->settings->licenseKey()) {
+                    // An unreachable licence server says nothing about the licence that is already active here.
+                    return ['ok' => false, 'status' => $status, 'message' => $message];
+                }
                 $protected = LicenseSettings::protectLicenseKey($licenseKey);
                 if ($protected !== '') {
                     $settings['license_key'] = $protected;
@@ -207,7 +211,9 @@ final class LicenseManager
         if (!$force && $sessionKey !== '' && function_exists('get_transient')) {
             $cached = get_transient($sessionKey);
             if (is_array($cached)) {
-                return $this->normalizeValidationResult($cached, $summary);
+                return self::storedResultIsNewer($cached, $summary)
+                    ? $this->skippedValidationResult($summary)
+                    : $this->normalizeValidationResult($cached, $summary);
             }
         }
 
@@ -269,7 +275,7 @@ final class LicenseManager
         }
 
         $cached = get_transient($sessionKey);
-        if (!is_array($cached)) {
+        if (!is_array($cached) || self::storedResultIsNewer($cached, $summary)) {
             return $summary;
         }
 
@@ -513,11 +519,30 @@ final class LicenseManager
     }
 
     /**
+     * Visitors and scheduled jobs use the saved result, so a check that ran
+     * after this login check must decide here too. An outage leaves the time
+     * of the saved check unchanged and does not get here.
+     *
+     * @param array<string,mixed> $cached
+     * @param array<string,mixed> $summary
+     */
+    private static function storedResultIsNewer(array $cached, array $summary): bool
+    {
+        if (!isset($cached['checked_at'])) {
+            // Up to 2.8.4 no time was saved. A login check that found an active licence also saved it as active.
+            return ($cached['status'] ?? '') === LicenseSettings::STATUS_ACTIVE && ($summary['status'] ?? '') === LicenseSettings::STATUS_ERROR;
+        }
+
+        return $cached['checked_at'] !== (string) ($summary['last_checked_at'] ?? '');
+    }
+
+    /**
      * @param array{ok:bool,status:string,message:string} $result
      */
     private function storeSessionValidationResult(string $sessionKey, array $result): void
     {
         if ($sessionKey !== '' && function_exists('set_transient')) {
+            $result['checked_at'] = (string) ($this->settings->all()['last_checked_at'] ?? '');
             // A later background check can restore the licence, so other results are kept only briefly.
             set_transient($sessionKey, $result, $result['status'] === LicenseSettings::STATUS_ACTIVE ? self::SESSION_CACHE_TTL_SECONDS : self::SAVED_ERROR_RECHECK_SECONDS);
         }

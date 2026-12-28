@@ -4,6 +4,22 @@ The WordPress.org-formatted `readme.txt` remains the release-notes source used
 by WordPress. This file provides the same concise history for source-package
 reviewers.
 
+## 2.9.0
+
+- Security fixes: the hidden login page, the login challenge and the request limits recognize every way to write an address. The firewall checks every file name of an upload with several files. On a network, the administrator of one site can no longer switch off the 2FA check of a network administrator.
+- When two WordPress sites share one database, backups and restores leave out the tables of the other site. Back up each site separately.
+- Fix full restores after a Setup profile was applied, with emoji on older database settings, and after a slow step or a short connection drop. A missing table no longer blocks a database restore.
+- Fix full backups that stopped, and database backups that could not be restored, on sites with many medium-sized tables. Make a new database backup after updating.
+- Full restores of large sites need far fewer requests and finish much sooner. The restore page shows during every step that it still works.
+- File scans find more backdoors, upload scripts and hidden administrators. A file that only mentions a risky function, for example in a comment, is shown as Medium instead of High. The first scan after updating reads every file again.
+- File scans need less memory, and a scheduled scan that the server stopped continues by itself.
+- New optional setting "Keep shop pages open during cart refreshes" under Hardening, Rate Limiting: WooCommerce cart refreshes in many open tabs no longer use up the whole request limit. The setting is off until you turn it on.
+- Switching Lockdown off on WordPress 7.0 makes all files writable again.
+- "Block sensitive files" no longer blocks compressed pages of a page cache, and "Block direct core access" works when WordPress has its own folder.
+- Authors and editors can save relative links and code examples while the firewall is in Enforce mode.
+- Scheduled backups stay small while Google Drive is full or signed out, and show the real reason.
+- One failing advisory no longer stops the vulnerability check, and short severity letters are understood.
+
 ## 2.8.4
 
 - New optional Hardening setting "Protect paths outside WordPress": the web server itself refuses hidden files, error logs, keys and leftover installers, and answers missing images and .well-known paths without starting WordPress. The setting is off until you turn it on. SHIELD-X puts the earlier rules back when an important address stops working.
