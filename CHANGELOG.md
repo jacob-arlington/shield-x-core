@@ -4,6 +4,19 @@ The WordPress.org-formatted `readme.txt` remains the release-notes source used
 by WordPress. This file provides the same concise history for source-package
 reviewers.
 
+## 2.9.5
+
+- The firewall finds many more attacks: hidden or split SQL, script and command attacks, attacks in long addresses, cookies and headers, and attacks inside WordPress batch requests.
+- The firewall no longer stops many ordinary requests, such as order notes with numbers, "--" or "#", backticks used as apostrophes, passwords like "Cat@123", media uploads by editors, and visits with advertising cookies.
+- XML-RPC: when XML-RPC is set to "Allow all", which is also the setting when nothing was chosen, the firewall no longer refuses it. Pingbacks and multicall stay blocked, and wrong passwords still lock the login. To close XML-RPC, choose this under Hardening.
+- The request limits recognize WooCommerce logins, password resets and more ways to log in. A new limit for WooCommerce checkout and coupons is off until you turn it on.
+- The Firewall page warns when the site sees a proxy instead of its visitors, and offers one button for Cloudflare. Automatic blocks no longer hit a shared proxy.
+- The warning that LiteSpeed protection for plugin updates could not be verified no longer appears by mistake right after the rules were written.
+- The Hardening page can test more server rules while Lockdown keeps folders read-only. When a rule cannot be tested, the page says why.
+- Google Drive copies of update backups finish sooner on sites where a server job runs the scheduled tasks every few minutes, and the upload of a full backup shows its progress.
+- WP-CLI: "wp plugin install --force" and "wp theme install --force" work again, with a SHIELD-X backup first.
+- When the firewall stops a request because its check took too long, the log shows where the time went.
+
 ## 2.9.0
 
 - Security fixes: the hidden login page, the login challenge and the request limits recognize every way to write an address. The firewall checks every file name of an upload with several files. On a network, the administrator of one site can no longer switch off the 2FA check of a network administrator.
