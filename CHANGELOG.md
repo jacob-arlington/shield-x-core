@@ -4,6 +4,23 @@ The WordPress.org-formatted `readme.txt` remains the release-notes source used
 by WordPress. This file provides the same concise history for source-package
 reviewers.
 
+## 3.0.0
+
+- The firewall checks requests from visitors before other plugins run, finds PHP code hidden in uploaded pictures and files, and stops redirects to other sites that start with "//".
+- Requests that another site sends through the browser of a signed-in administrator are now checked. Work on your own admin pages is not affected, except for a virtual patch for a plugin with a known hole.
+- Comments and messages about PHP or jQuery, PayPal buttons and newsletter placeholders no longer count as attacks.
+- The rules for the uploads folder also refuse to run PHP files there, on servers that read .htaccess.
+- File scans compare themes from WordPress.org with the original files, find PHP code inside pictures, and know more ways to hide malicious code. Database scans know more ways too. The first scan after updating reads every file again.
+- SHIELD-X checks the newest database backup and restore point once a week, reports damage, and can send an email about it.
+- New WP-CLI commands save an encrypted copy of a backup that can be read without the site: "wp shield-x db keygen" and "wp shield-x db export-encrypted".
+- Long firewall lists and the vulnerability status no longer slow the site down. Each list of a reputation feed is limited to 10,000 entries. Your own lists have no limit.
+- If a cookie consent plugin is active, visitor profiles need the visitor's consent for statistics.
+- A recovery link stays valid after failed attempts with a wrong link.
+- After a plugin update, the progress window shows a link to your dashboard.
+- Extensions: You can connect an AI assistant to your site through MCP. It is off until you set it up, you choose what each assistant may do, and changes that can affect the site wait for your approval.
+- Extensions: The AI ranks long lists of plugin vulnerabilities in groups, so models with a smaller limit can be used too.
+- Extensions: AI cleanup suggestions are checked for PHP errors and for new code that runs other code, the Cloudflare rules cover more file names, and a task of the server can only be changed with fixed commands.
+
 ## 2.9.5
 
 - The firewall finds many more attacks: hidden or split SQL, script and command attacks, attacks in long addresses, cookies and headers, and attacks inside WordPress batch requests.
